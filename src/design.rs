@@ -210,6 +210,29 @@ pub(super) fn inspector_heading(text: &str) -> RichText {
     RichText::new(text).size(14.0).strong().color(TEXT)
 }
 
+/// Reflow a Title slider's existing role without constructing another widget.
+/// The same galley goes through Slider::text, so its original full caption
+/// still names the stock rail and numeric editor. Keep the widget's normal ink
+/// (including its disabled foreground) via the symbolic text colour.
+pub(super) fn title_slider_role(
+    ui: &egui::Ui,
+    caption: &str,
+    wrap_width: f32,
+) -> Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = wrap_width.max(0.0);
+    job.append(
+        caption,
+        0.0,
+        egui::TextFormat {
+            font_id: FontId::proportional(11.0),
+            color: C::PLACEHOLDER,
+            ..Default::default()
+        },
+    );
+    ui.fonts(|fonts| fonts.layout_job(job))
+}
+
 pub(super) fn brand(ui: &mut egui::Ui, compact: bool) {
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(egui::vec2(24.0, 26.0), Sense::hover());
@@ -1060,6 +1083,110 @@ mod tests {
         for expected in ["Поиск", "Search", "Инспектор", "Inspector"] {
             assert!(output.shapes.iter().any(|entry| matches!(&entry.shape,
                 egui::Shape::Text(text) if text.galley.text() == expected && !text.galley.elided)));
+        }
+    }
+
+    #[test]
+    fn title_slider_wrap_keeps_real_stock_value_and_focus_after_resize() {
+        use egui::{Event, Key, Modifiers, PointerButton};
+        const ROLE: &str = "Размер текста";
+        for scale in [1.0, 1.5] {
+            for start in [0.078_f32, 0.115, 0.25] {
+                let ctx = egui::Context::default();
+                configure(&ctx);
+                let mut value = start;
+                let draw = |value: &mut f32, t, width, events| {
+                    let mut raw = egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, 120.0),
+                        )),
+                        time: Some(t),
+                        events,
+                        ..egui::RawInput::default()
+                    };
+                    raw.viewports
+                        .get_mut(&egui::ViewportId::ROOT)
+                        .unwrap()
+                        .native_pixels_per_point = Some(scale);
+                    let mut id = egui::Id::NULL;
+                    let output = ctx.run(raw, |ctx| {
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::NONE)
+                            .show(ctx, |ui| {
+                                assert_eq!(ctx.pixels_per_point(), scale);
+                                assert_eq!(ui.spacing().slider_width, 100.0);
+                                ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
+                                let role =
+                                    title_slider_role(ui, ROLE, ui.available_width() - 166.0);
+                                assert_eq!(role.text(), ROLE);
+                                id = ui.add(egui::Slider::new(value, 0.02..=0.25).text(role)).id;
+                            });
+                    });
+                    let widths_and_rows: Vec<_> = output
+                        .shapes
+                        .iter()
+                        .filter_map(|s| match &s.shape {
+                            egui::Shape::Text(text) => Some((
+                                text.galley.text().to_owned(),
+                                text.galley.rows.len(),
+                                text.pos.x + text.galley.rect.max.x,
+                            )),
+                            _ => None,
+                        })
+                        .collect();
+                    assert!(widths_and_rows.iter().all(|(_, _, right)| *right <= width));
+                    (id, widths_and_rows)
+                };
+                let at = egui::pos2(125.0, 12.0);
+                let click = |pressed| Event::PointerButton {
+                    pos: at,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                };
+                let key = |key, modifiers| Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                };
+                let (rail_id, idle) = draw(&mut value, 0.1, 216.0, vec![]);
+                assert!(idle.iter().any(|(s, rows, _)| s == ROLE && *rows == 2));
+                assert!(idle.iter().any(|(s, _, _)| s == &format!("{start:.3}")));
+                assert_eq!(value.to_bits(), start.to_bits());
+                draw(
+                    &mut value,
+                    0.2,
+                    216.0,
+                    vec![Event::PointerMoved(at), click(true)],
+                );
+                draw(&mut value, 0.3, 216.0, vec![click(false)]);
+                let (editor_id, _) = draw(&mut value, 0.4, 216.0, vec![]);
+                assert_ne!(editor_id, rail_id);
+                assert_eq!(ctx.memory(|m| m.focused()), Some(editor_id));
+                for (time, width, rows) in [(0.5, 211.0, 2), (0.6, 260.0, 1)] {
+                    let (still_editing, labels) = draw(&mut value, time, width, vec![]);
+                    assert_eq!(still_editing, editor_id);
+                    assert_eq!(ctx.memory(|m| m.focused()), Some(editor_id));
+                    assert!(labels.iter().any(|(s, n, _)| s == ROLE && *n == rows));
+                    assert_eq!(value.to_bits(), start.to_bits());
+                }
+                draw(
+                    &mut value,
+                    0.7,
+                    211.0,
+                    vec![key(Key::A, Modifiers::COMMAND), Event::Text("0.115".into())],
+                );
+                draw(
+                    &mut value,
+                    0.8,
+                    211.0,
+                    vec![key(Key::Enter, Modifiers::NONE)],
+                );
+                assert_eq!(value.to_bits(), 0.115_f32.to_bits());
+            }
         }
     }
 

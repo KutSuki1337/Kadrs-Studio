@@ -3667,15 +3667,43 @@ impl Studio {
                     }
                     Some(Edit::Title(c)) => {
                         section(ui, "T / ТЕКСТ", GOLD);
+                        // A short viewport can spend one fewer blank editor row.
+                        // This remains the original multiline editor and buffer.
+                        let title_rows = if ui.ctx().screen_rect().height() < 530.0 { 2 } else { 3 };
                         ui.add(
                             egui::TextEdit::multiline(&mut c.text)
-                                .desired_rows(3)
+                                .desired_rows(title_rows)
                                 .desired_width(f32::INFINITY),
                         );
                         number(ui, "Начало, мс", &mut c.start_ms, 0, 86_400_000);
                         number(ui, "Конец, мс", &mut c.end_ms, 1, 86_400_000);
-                        coords(ui, &mut c.x, &mut c.y);
-                        ui.add(egui::Slider::new(&mut c.size, 0.02..=0.25).text("Размер текста"));
+                        // This is the same stock Slider triplet, with unchanged rail
+                        // width, numeric bounds, auto-ID order and Apply/Edit action.
+                        // Shaping only the role caption prevents the compact inspector
+                        // from shaving off the Russian label or narrowing the arrow
+                        // and DragValue gradient that depends on the inherited rail.
+                        let item_spacing = ui.spacing().item_spacing;
+                        ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
+                        let role = |caption: &str| {
+                            let min_word = ui.fonts(|fonts| {
+                                caption.split_whitespace().map(|word| {
+                                    fonts.layout_no_wrap(word.to_owned(), FontId::proportional(11.0), C::WHITE)
+                                        .size().x
+                                }).fold(0.0_f32, f32::max)
+                            });
+                            let wrap_width = liquid_glass_layout::inspector_slider_role_budget(
+                                ui.available_width(), ui.spacing().slider_width, 56.0,
+                                ui.spacing().item_spacing.x, min_word,
+                            ).unwrap_or(min_word.ceil());
+                            design::title_slider_role(ui, caption, wrap_width)
+                        };
+                        let x_role = role("X position");
+                        let y_role = role("Y position");
+                        let size_role = role("Размер текста");
+                        ui.add(egui::Slider::new(&mut c.x, 0.0..=0.98).text(x_role));
+                        ui.add(egui::Slider::new(&mut c.y, 0.0..=0.98).text(y_role));
+                        ui.add(egui::Slider::new(&mut c.size, 0.02..=0.25).text(size_role));
+                        ui.spacing_mut().item_spacing = item_spacing;
                         ui.horizontal(|ui| {
                             ui.label("Цвет текста");
                             ui.color_edit_button_srgb(&mut c.color);

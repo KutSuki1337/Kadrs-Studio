@@ -455,6 +455,107 @@ pub(crate) fn timeline_label_width(
     Ok(ideal.max(min).min(width - ruler))
 }
 
+/// Natural widths of one existing stock inspector slider, in logical
+/// points. Caption and numeric editor include any host-side padding;
+/// preferred_rail is the exact current egui spacing.slider_width.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct InspectorSliderMeasure {
+    pub label_width: f32,
+    pub value_width: f32,
+    pub preferred_rail: f32,
+    pub gap: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum InspectorSliderLayout {
+    Inline { rail_width: f32 },
+    LabelAbove { rail_width: f32 },
+}
+
+/// Reflow the visual caption without shortening the existing slider or
+/// its numeric field. Stock egui derives the keyboard increment, numeric
+/// DragValue gradient and pointer mapping from this rail, so squeezing it
+/// to make room for text would change actual editing behavior.
+/// Both successful paths return the input rail width exactly.
+pub(crate) fn partition_inspector_slider(
+    width: f32,
+    measure: InspectorSliderMeasure,
+) -> Result<InspectorSliderLayout, ResponsiveLayoutError> {
+    let (caption, controls, gap) = inspector_slider_widths(width, measure)?;
+    let required = controls.max(caption);
+    if width < required {
+        return Err(ResponsiveLayoutError::NeedsReflow {
+            required_width: required,
+        });
+    }
+    let rail_width = measure.preferred_rail;
+    if width >= controls + gap + caption {
+        Ok(InspectorSliderLayout::Inline { rail_width })
+    } else {
+        Ok(InspectorSliderLayout::LabelAbove { rail_width })
+    }
+}
+
+/// Width for a wrapping caption shaped beforehand and supplied to the
+/// *same* stock Slider. Reserve the existing rail, numeric field and both
+/// inter-widget gaps, plus a two-point paint inset at the right edge.
+/// min_role_width is the measured widest whole word: never wrap by
+/// shortening a word, or accidentally reduce the numerical control.
+pub(crate) fn inspector_slider_role_budget(
+    width: f32,
+    stock_rail: f32,
+    value_width: f32,
+    gap: f32,
+    min_role_width: f32,
+) -> Result<f32, ResponsiveLayoutError> {
+    let measure = InspectorSliderMeasure {
+        label_width: min_role_width,
+        value_width,
+        preferred_rail: stock_rail,
+        gap,
+    };
+    let (min_role, controls, gap) = inspector_slider_widths(width, measure)?;
+    let fixed = controls + gap + 2.0;
+    let required = fixed + min_role;
+    if width < required {
+        return Err(ResponsiveLayoutError::NeedsReflow {
+            required_width: required,
+        });
+    }
+    Ok((width - fixed).floor())
+}
+
+fn inspector_slider_widths(
+    width: f32,
+    measure: InspectorSliderMeasure,
+) -> Result<(f32, f32, f32), ResponsiveLayoutError> {
+    let InspectorSliderMeasure {
+        label_width,
+        value_width,
+        preferred_rail,
+        gap,
+    } = measure;
+    // At 24pt standard interaction height a stock round handle takes
+    // 19.2pt of the rail. Never endorse an accidentally tiny slider.
+    const MIN_RAIL: f32 = 72.0;
+    if ![width, label_width, value_width, preferred_rail, gap]
+        .into_iter()
+        .all(bounded)
+        || width == 0.0
+        || label_width == 0.0
+        || value_width < MIN_ACTION_WIDTH
+        || preferred_rail < MIN_RAIL
+    {
+        return Err(ResponsiveLayoutError::InvalidMeasurement);
+    }
+    // Reserve outward to whole points but never actually resize the rail.
+    let caption = label_width.ceil();
+    let value = value_width.ceil();
+    let gap = gap.ceil();
+    let controls = preferred_rail.ceil() + gap + value;
+    Ok((caption, controls, gap))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -937,5 +1038,200 @@ mod responsive_tests {
             Err(ResponsiveLayoutError::InvalidMeasurement)
         );
         eprintln!("{cases} exact fractional case budgets, including positive fit/refusal boundary");
+    }
+}
+
+#[cfg(test)]
+mod inspector_slider_tests {
+    use super::*;
+
+    const TITLE: InspectorSliderMeasure = InspectorSliderMeasure {
+        label_width: 65.75,
+        value_width: 51.5,
+        preferred_rail: 100.0,
+        gap: 4.0,
+    };
+
+    #[test]
+    fn stock_role_budget_reserves_real_slider_value_and_two_gaps() {
+        assert_eq!(
+            inspector_slider_role_budget(216.0, 100.0, 56.0, 4.0, 42.0),
+            Ok(50.0)
+        );
+        assert_eq!(
+            inspector_slider_role_budget(216.875, 100.0, 56.0, 4.0, 42.0),
+            Ok(50.0)
+        );
+        assert_eq!(
+            inspector_slider_role_budget(208.0, 100.0, 56.0, 4.0, 42.0),
+            Ok(42.0)
+        );
+        assert_eq!(
+            inspector_slider_role_budget(207.875, 100.0, 56.0, 4.0, 42.0),
+            Err(ResponsiveLayoutError::NeedsReflow {
+                required_width: 208.0
+            })
+        );
+        assert_eq!(
+            inspector_slider_role_budget(216.0, 100.0, 56.0, 4.0, 50.125),
+            Err(ResponsiveLayoutError::NeedsReflow {
+                required_width: 217.0
+            })
+        );
+        // Fractional measured widths are rounded outward individually.
+        assert_eq!(
+            inspector_slider_role_budget(221.25, 100.125, 56.25, 4.125, 42.0),
+            Ok(51.0)
+        );
+        assert_eq!(
+            inspector_slider_role_budget(216.0, 100.0, 56.0, 4.0, f32::NAN),
+            Err(ResponsiveLayoutError::InvalidMeasurement)
+        );
+    }
+
+    #[test]
+    fn exact_inline_boundary_reflows_caption_and_never_resizes_numeric_rail() {
+        let inline = InspectorSliderLayout::Inline { rail_width: 100.0 };
+        let reflow = InspectorSliderLayout::LabelAbove { rail_width: 100.0 };
+        // ceil(title)66 + ceil(value)52 + rail100 +2*gap4 = 226.
+        assert_eq!(partition_inspector_slider(226.0, TITLE), Ok(inline));
+        assert_eq!(partition_inspector_slider(225.875, TITLE), Ok(reflow));
+        assert_eq!(partition_inspector_slider(156.0, TITLE), Ok(reflow));
+        assert_eq!(
+            partition_inspector_slider(155.875, TITLE),
+            Err(ResponsiveLayoutError::NeedsReflow {
+                required_width: 156.0
+            })
+        );
+        let long = InspectorSliderMeasure {
+            label_width: 192.125,
+            ..TITLE
+        };
+        assert_eq!(partition_inspector_slider(193.0, long), Ok(reflow));
+        assert_eq!(
+            partition_inspector_slider(192.875, long),
+            Err(ResponsiveLayoutError::NeedsReflow {
+                required_width: 193.0
+            })
+        );
+    }
+
+    #[test]
+    fn actual_client_size_cases_are_width_budgets_not_clock_or_slider_values() {
+        let mut cases = 0;
+        for (client_w, client_h) in [
+            (900.0, 500.0),
+            (960.0, 540.0),
+            (1280.0, 720.0),
+            (1536.0, 864.0),
+        ] {
+            let outer = partition_workspace(client_w, client_h, 48.0, 20.0).unwrap();
+            let available = outer.inspector.width() - 18.0;
+            for (scale, base_caption, base_value) in
+                [(1.0, 65.75, 35.5), (1.25, 68.5, 37.125), (1.5, 70.0, 38.25)]
+            {
+                // Synthetic shaped body widths and explicit outer number
+                // padding: this is not a galley, DPI, or screenshot test.
+                let label = base_caption * scale;
+                let numeric = base_value * scale + 16.0;
+                let m = InspectorSliderMeasure {
+                    label_width: label,
+                    value_width: numeric,
+                    ..TITLE
+                };
+                let expected = if available >= 100.0 + label.ceil() + numeric.ceil() + 8.0 {
+                    InspectorSliderLayout::Inline { rail_width: 100.0 }
+                } else {
+                    InspectorSliderLayout::LabelAbove { rail_width: 100.0 }
+                };
+                assert_eq!(partition_inspector_slider(available, m).unwrap(), expected);
+                cases += 1;
+            }
+        }
+        eprintln!("{cases} compact/ordinary client point budgets with unchanged rail");
+    }
+
+    #[test]
+    fn fractional_stock_rail_is_bit_exact_and_bad_measurements_fail_closed() {
+        let rail = 100.375_f32;
+        let m = InspectorSliderMeasure {
+            preferred_rail: rail,
+            gap: 4.125,
+            ..TITLE
+        };
+        let mut tested = 0;
+        for whole in 109..260 {
+            for step in 0..8 {
+                let w = whole as f32 + step as f32 / 8.0;
+                let result = partition_inspector_slider(w, m);
+                match (w >= 158.0, w >= 229.0, result) {
+                    (false, false, Err(ResponsiveLayoutError::NeedsReflow { required_width })) => {
+                        assert_eq!(required_width, 158.0);
+                    }
+                    (true, false, Ok(InspectorSliderLayout::LabelAbove { rail_width }))
+                    | (true, true, Ok(InspectorSliderLayout::Inline { rail_width })) => {
+                        assert_eq!(rail_width.to_bits(), rail.to_bits());
+                    }
+                    state => panic!("{w}: {state:?}"),
+                }
+                tested += 1;
+            }
+        }
+        assert_eq!(
+            partition_inspector_slider(
+                230.0,
+                InspectorSliderMeasure {
+                    preferred_rail: 71.875,
+                    ..TITLE
+                }
+            ),
+            Err(ResponsiveLayoutError::InvalidMeasurement)
+        );
+        assert_eq!(
+            partition_inspector_slider(
+                230.0,
+                InspectorSliderMeasure {
+                    value_width: 23.875,
+                    ..TITLE
+                }
+            ),
+            Err(ResponsiveLayoutError::InvalidMeasurement)
+        );
+        for val in [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -0.5,
+            MAX_LAYOUT_POINTS + 0.25,
+        ] {
+            for r in [
+                partition_inspector_slider(val, TITLE),
+                partition_inspector_slider(
+                    230.0,
+                    InspectorSliderMeasure {
+                        label_width: val,
+                        ..TITLE
+                    },
+                ),
+                partition_inspector_slider(
+                    230.0,
+                    InspectorSliderMeasure {
+                        value_width: val,
+                        ..TITLE
+                    },
+                ),
+                partition_inspector_slider(
+                    230.0,
+                    InspectorSliderMeasure {
+                        preferred_rail: val,
+                        ..TITLE
+                    },
+                ),
+                partition_inspector_slider(230.0, InspectorSliderMeasure { gap: val, ..TITLE }),
+            ] {
+                assert_eq!(r, Err(ResponsiveLayoutError::InvalidMeasurement));
+            }
+        }
+        eprintln!("{tested} fractional compact thresholds and bit-identical stock rail checks");
     }
 }
