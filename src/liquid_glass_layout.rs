@@ -509,6 +509,78 @@ pub(crate) fn program_transport_capsule(
     })
 }
 
+/// Place only the timeline readout paint, in an existing, already
+/// intersected toolbar row. The same guard protects stock controls and
+/// the row's upper/lower edges. The host chooses logical points from its
+/// device scale. Invalid or clipped blocker measurements suppress paint.
+pub(crate) fn timeline_readout_box(
+    row_x: Span,
+    row_y: Span,
+    blocked_left_end: f32,
+    blocked_right_start: f32,
+    width: f32,
+    height: f32,
+    guard: f32,
+) -> Option<(Span, Span)> {
+    let checked = |span: Span| bounded(span.start) && bounded(span.end) && span.start < span.end;
+    if !checked(row_x)
+        || !checked(row_y)
+        || ![blocked_left_end, blocked_right_start, width, height, guard]
+            .into_iter()
+            .all(bounded)
+        || width == 0.0
+        || height == 0.0
+        || guard == 0.0
+        || !(row_x.start <= blocked_left_end
+            && blocked_left_end <= blocked_right_start
+            && blocked_right_start <= row_x.end)
+    {
+        return None;
+    }
+
+    // Work in f64, then express the paint extent on a fine dyadic grid.
+    // These grid points are f32-exact within the bounded viewport. Round
+    // left inward, but round the actual painted extent outward so no part
+    // of a measured galley is lost. For Y, the ideal center is the row's
+    // exact midpoint, with at most a sub-grid outward correction per edge.
+    const GRID: f64 = 1024.0;
+    let down = |value: f64| (value * GRID).floor() / GRID;
+    let up = |value: f64| (value * GRID).ceil() / GRID;
+    let left = f64::from(blocked_left_end);
+    let right = f64::from(blocked_right_start);
+    let top = f64::from(row_y.start);
+    let bottom = f64::from(row_y.end);
+    let guard = f64::from(guard);
+    let height = f64::from(height);
+    let center = (top + bottom) * 0.5;
+    let x0 = up(left + guard);
+    let x1 = up(x0 + f64::from(width));
+    let y0 = down(center - height * 0.5);
+    let y1 = up(center + height * 0.5);
+    if x0 <= left
+        || x1 >= right
+        || x1 <= x0
+        || x1 > right - guard
+        || y0 <= top
+        || y1 >= bottom
+        || y1 <= y0
+        || y0 < top + guard
+        || y1 > bottom - guard
+    {
+        return None;
+    }
+    Some((
+        Span {
+            start: x0 as f32,
+            end: x1 as f32,
+        },
+        Span {
+            start: y0 as f32,
+            end: y1 as f32,
+        },
+    ))
+}
+
 /// Keep the existing timeline's preferred label width, expanding it only
 /// as much as needed for the largest measured *role* label. Arbitrary user
 /// names may still be shortened by the host. The existing text starts
@@ -1503,6 +1575,167 @@ mod transport_capsule_tests {
         }
         eprintln!(
             "{cases} same-row geometric cases across fractional widths/scales; no native DPI claim"
+        );
+    }
+}
+
+#[cfg(test)]
+mod timeline_readout_tests {
+    use super::*;
+
+    fn span(start: f32, end: f32) -> Span {
+        Span { start, end }
+    }
+
+    fn assert_inside(
+        row_x: Span,
+        row_y: Span,
+        blockers: (f32, f32),
+        dimensions: (f32, f32),
+        guard: f32,
+        plate: (Span, Span),
+    ) {
+        let f = f64::from;
+        let (x, y) = plate;
+        let (left, right) = blockers;
+        let (width, height) = dimensions;
+        assert!(row_x.start <= x.start && x.end <= row_x.end);
+        assert!(f(x.start) - f(left) >= f(guard));
+        assert!(f(right) - f(x.end) >= f(guard));
+        assert!(f(y.start) - f(row_y.start) >= f(guard));
+        assert!(f(row_y.end) - f(y.end) >= f(guard));
+        assert!(f(x.end) - f(x.start) >= f(width));
+        assert!(f(y.end) - f(y.start) >= f(height));
+        assert!(f(x.start) - f(left) - f(guard) <= 1.0 / 1024.0);
+        let y_mid = |s: Span| (f(s.start) + f(s.end)) * 0.5;
+        assert!((y_mid(row_y) - y_mid(y)).abs() <= 0.5 / 1024.0);
+    }
+
+    #[test]
+    fn readout_uses_existing_toolbar_gap_at_compact_and_wide_nominal_sizes() {
+        for (window, toolbar_y, left, zoom_left) in [
+            (900.0, 291.0, 505.0, 730.0),
+            (960.0, 318.0, 505.0, 790.0),
+            (1280.0, 438.0, 505.0, 1110.0),
+            (1536.0, 528.0, 505.0, 1366.0),
+        ] {
+            // Conservative fixture budgets; not actual live Response bounds.
+            let row_x = span(9.0, window - 9.0);
+            let row_y = span(toolbar_y, toolbar_y + 26.0);
+            let plate =
+                timeline_readout_box(row_x, row_y, left, zoom_left, 94.0, 17.0, 2.0).unwrap();
+            assert_inside(row_x, row_y, (left, zoom_left), (94.0, 17.0), 2.0, plate);
+            assert_eq!(plate.0.start, left + 2.0);
+            assert_eq!(plate.1, span(toolbar_y + 4.5, toolbar_y + 21.5));
+        }
+    }
+
+    #[test]
+    fn half_open_exact_fit_and_smaller_row_or_blocker_gap_refuses() {
+        let row_x = span(12.0, 269.0);
+        let row_y = span(21.0, 42.0);
+        let plate = timeline_readout_box(row_x, row_y, 95.0, 193.0, 94.0, 17.0, 2.0);
+        assert_eq!(plate, Some((span(97.0, 191.0), span(23.0, 40.0))));
+        assert_eq!(
+            timeline_readout_box(row_x, row_y, 95.0, 192.999, 94.0, 17.0, 2.0),
+            None
+        );
+        assert_eq!(
+            timeline_readout_box(row_x, span(21.0, 41.998), 95.0, 193.0, 94.0, 17.0, 2.0),
+            None
+        );
+        assert_eq!(
+            timeline_readout_box(row_x, row_y, 95.0, 193.0, 94.0001, 17.0, 2.0),
+            None
+        );
+        // After clipping, malformed blocker input isn't nudged or guessed.
+        assert_eq!(
+            timeline_readout_box(row_x, row_y, 11.99, 210.0, 94.0, 17.0, 2.0),
+            None
+        );
+        assert_eq!(
+            timeline_readout_box(row_x, row_y, 95.0, 270.0, 94.0, 17.0, 2.0),
+            None
+        );
+        assert!(timeline_readout_box(row_x, row_y, 12.0, 269.0, 94.0, 17.0, 2.0).is_some());
+    }
+
+    #[test]
+    fn fractional_measured_widths_and_physical_guard_are_never_rounded_in() {
+        let mut cases = 0;
+        for whole in 300..1700 {
+            for substep in 0..4 {
+                let left = whole as f32 * 0.1367 + substep as f32 * 0.081;
+                let right = left + 133.911;
+                let a = span(4.5, f32::max(right + 2.331, 274.5));
+                let b = span(left + 8.729, left + 35.681);
+                let width = 90.34 + (whole % 40) as f32 * 0.157;
+                let height = 16.0 + substep as f32 * 0.211;
+                for scale in [0.75, 1.0, 1.25, 1.5, 2.0] {
+                    let guard = 2.0_f32 / scale;
+                    let plate =
+                        timeline_readout_box(a, b, left, right, width, height, guard).unwrap();
+                    assert_inside(a, b, (left, right), (width, height), guard, plate);
+                    cases += 1;
+                }
+            }
+        }
+        let a = span(MAX_LAYOUT_POINTS - 208.0, MAX_LAYOUT_POINTS);
+        let b = span(MAX_LAYOUT_POINTS - 26.125, MAX_LAYOUT_POINTS);
+        let left = a.start + 9.125;
+        let right = a.end - 3.125;
+        let guard = 2.0 / 1.5;
+        let plate = timeline_readout_box(a, b, left, right, 98.625, 17.625, guard).unwrap();
+        assert_inside(a, b, (left, right), (98.625, 17.625), guard, plate);
+        eprintln!("{cases} fractional measured-geometry cases; not a native DPI run");
+    }
+
+    #[test]
+    fn rejects_nonfinite_reversed_nonpositive_and_extreme_bounds() {
+        let a = span(8.0, 900.0);
+        let b = span(290.0, 316.0);
+        for bad in [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -0.5,
+            MAX_LAYOUT_POINTS + 0.25,
+        ] {
+            for result in [
+                timeline_readout_box(span(bad, 900.0), b, 400.0, 740.0, 94.0, 17.0, 2.0),
+                timeline_readout_box(a, span(290.0, bad), 400.0, 740.0, 94.0, 17.0, 2.0),
+                timeline_readout_box(a, b, bad, 740.0, 94.0, 17.0, 2.0),
+                timeline_readout_box(a, b, 400.0, bad, 94.0, 17.0, 2.0),
+                timeline_readout_box(a, b, 400.0, 740.0, bad, 17.0, 2.0),
+                timeline_readout_box(a, b, 400.0, 740.0, 94.0, bad, 2.0),
+                timeline_readout_box(a, b, 400.0, 740.0, 94.0, 17.0, bad),
+            ] {
+                assert_eq!(result, None);
+            }
+        }
+        assert_eq!(
+            timeline_readout_box(span(940.0, 900.0), b, 400.0, 740.0, 94.0, 17.0, 2.0),
+            None
+        );
+        assert_eq!(
+            timeline_readout_box(a, b, 741.0, 740.0, 94.0, 17.0, 2.0),
+            None
+        );
+        assert_eq!(
+            timeline_readout_box(a, b, 740.0, 740.0, 94.0, 17.0, 2.0),
+            None
+        );
+        assert_eq!(
+            timeline_readout_box(a, b, 400.0, 740.0, 0.0, 17.0, 2.0),
+            None
+        );
+        assert_eq!(
+            timeline_readout_box(a, b, 400.0, 740.0, 94.0, 0.0, 2.0),
+            None
+        );
+        assert_eq!(
+            timeline_readout_box(a, b, 400.0, 740.0, 94.0, 17.0, 0.0),
+            None
         );
     }
 }

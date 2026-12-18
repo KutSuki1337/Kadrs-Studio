@@ -198,6 +198,85 @@ pub(super) fn program_timecode_galley(
     ui.fonts(|fonts| fonts.layout_job(job))
 }
 
+/// Paint only the complete existing held Program label in the actual unused
+/// timeline toolbar gap. The caller owns clock/pixel readiness and interaction.
+pub(super) fn paint_timeline_readout(
+    painter: &egui::Painter,
+    row: Rect,
+    left_end: f32,
+    right_start: f32,
+    label: &str,
+) {
+    use super::liquid_glass_layout::{timeline_readout_box, Span};
+
+    if !row.is_finite() || label.len() > 64 {
+        return;
+    }
+    let mut fields = label.split(':');
+    for field in 0..4 {
+        let Some(digits) = fields.next() else {
+            return;
+        };
+        if digits.len() < 2
+            || (matches!(field, 1 | 2) && digits.len() != 2)
+            || !digits.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return;
+        }
+    }
+    if fields.next().is_some() {
+        return;
+    }
+    let visible = row.intersect(painter.clip_rect());
+    let pixels_per_point = painter.ctx().pixels_per_point();
+    if !visible.is_finite()
+        || !visible.is_positive()
+        || !left_end.is_finite()
+        || !right_start.is_finite()
+        || !pixels_per_point.is_finite()
+        || pixels_per_point <= 0.0
+    {
+        return;
+    }
+    const FILL: C = C::from_rgb(255, 236, 215);
+    const INK: C = C::from_rgb(113, 44, 0);
+    const EDGE: C = C::from_rgb(185, 78, 4);
+    let galley = painter.layout_no_wrap(label.to_owned(), FontId::monospace(11.0), INK);
+    let pad = egui::vec2(5.0, 2.0);
+    let size = galley.size() + 2.0 * pad;
+    // Keep 6pt from neighboring controls where possible, not 6pt vertically:
+    // the existing row also has to fit the complete glyph and its padding.
+    let guard = 2.0_f32.max(2.0 / pixels_per_point);
+    let extra_horizontal = (6.0 - guard).max(0.0);
+    let Some((x, y)) = timeline_readout_box(
+        Span {
+            start: visible.left(),
+            end: visible.right(),
+        },
+        Span {
+            start: visible.top(),
+            end: visible.bottom(),
+        },
+        left_end + extra_horizontal,
+        right_start - extra_horizontal,
+        size.x,
+        size.y,
+        guard,
+    ) else {
+        return;
+    };
+    let badge = Rect::from_min_max(egui::pos2(x.start, y.start), egui::pos2(x.end, y.end));
+    let p = painter.with_clip_rect(visible);
+    p.rect(
+        badge,
+        4.0,
+        FILL,
+        Stroke::new(1.0_f32, EDGE),
+        egui::StrokeKind::Inside,
+    );
+    p.galley(badge.min + pad, galley, INK);
+}
+
 /// Visible role for the existing search field, not a second focus target. The
 /// caller supplies the existing locale's text and owns the TextEdit response.
 pub(super) fn media_search_label(text: &str) -> RichText {
@@ -1363,6 +1442,114 @@ mod tests {
         let key = draw(0.9, vec![enter], false, Icon::Pause);
         assert_eq!((key.0, key.1, key.2), (id, rect, true));
         assert!(!draw(1.0, vec![], false, Icon::Play).2);
+    }
+
+    fn draw_test_readout(
+        label: &str,
+        scale: f32,
+        toolbar: Rect,
+        clip: Rect,
+        left: f32,
+        right: f32,
+    ) -> egui::FullOutput {
+        let ctx = egui::Context::default();
+        configure(&ctx);
+        let mut raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(420.0, 90.0),
+            )),
+            ..Default::default()
+        };
+        raw.viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(scale);
+        ctx.run(raw, |ctx| {
+            assert_eq!(ctx.pixels_per_point(), scale);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let next_id = ui.next_auto_id();
+                let cursor = ui.cursor();
+                paint_timeline_readout(
+                    &ui.painter().with_clip_rect(clip),
+                    toolbar,
+                    left,
+                    right,
+                    label,
+                );
+                assert_eq!(ui.next_auto_id(), next_id);
+                assert_eq!(ui.cursor(), cursor);
+            });
+        })
+    }
+
+    #[test]
+    fn timeline_readout_paints_full_existing_clock_inside_clip_without_layout() {
+        let toolbar = Rect::from_min_max(egui::pos2(16.0, 20.0), egui::pos2(390.0, 46.0));
+        let clip = Rect::from_min_max(egui::pos2(20.0, 18.0), egui::pos2(365.0, 48.0));
+        for scale in [1.0, 1.5] {
+            for label in ["00:00:01:119", "1234:02:03:118"] {
+                let out = draw_test_readout(label, scale, toolbar, clip, 124.0, 295.0);
+                let mut boxes = out.shapes.iter().filter_map(|s| match &s.shape {
+                    egui::Shape::Rect(r) if r.fill == C::from_rgb(255, 236, 215) => Some((s, r)),
+                    _ => None,
+                });
+                let (shape, background) = boxes.next().expect("exact passive readout plate");
+                assert!(boxes.next().is_none());
+                assert_eq!(shape.clip_rect, toolbar.intersect(clip));
+                assert_eq!(background.blur_width, 0.0);
+                assert_eq!(
+                    background.stroke,
+                    Stroke::new(1.0_f32, C::from_rgb(185, 78, 4))
+                );
+                assert!(background.rect.left() >= 130.0 && background.rect.right() <= 289.0);
+                let mut clocks = out.shapes.iter().filter_map(|s| match &s.shape {
+                    egui::Shape::Text(g) => Some((s, g)),
+                    _ => None,
+                });
+                let (shape, clock) = clocks.next().expect("real readout text shape");
+                assert!(clocks.next().is_none());
+                assert_eq!(clock.galley.text(), label);
+                assert!(!clock.galley.elided);
+                assert_eq!(clock.galley.rows.len(), 1);
+                assert_eq!(
+                    clock.galley.job.sections[0].format.color,
+                    C::from_rgb(113, 44, 0)
+                );
+                assert_eq!(shape.clip_rect, toolbar.intersect(clip));
+                assert!(background
+                    .rect
+                    .contains_rect(clock.galley.rect.translate(clock.pos.to_vec2())));
+            }
+        }
+    }
+
+    #[test]
+    fn timeline_readout_omits_invalid_labels_and_any_partial_fit() {
+        let toolbar = Rect::from_min_max(egui::pos2(16.0, 20.0), egui::pos2(390.0, 46.0));
+        let normal_clip = Rect::from_min_max(egui::pos2(20.0, 18.0), egui::pos2(365.0, 48.0));
+        let narrow_clip = Rect::from_min_max(egui::pos2(20.0, 18.0), egui::pos2(156.0, 48.0));
+        let short_clip = Rect::from_min_max(egui::pos2(20.0, 19.0), egui::pos2(365.0, 30.0));
+        for (label, clip, left, right) in [
+            ("--:--:--:--", normal_clip, 110.0, 295.0),
+            ("", normal_clip, 110.0, 295.0),
+            ("0:00:00:05", normal_clip, 110.0, 295.0),
+            ("00:00:00:05\n", normal_clip, 110.0, 295.0),
+            ("00:00:01:119", normal_clip, 110.0, 175.0),
+            ("00:00:01:119", normal_clip, f32::NAN, 295.0),
+            ("00:00:01:119", narrow_clip, 110.0, 295.0),
+            ("00:00:01:119", short_clip, 110.0, 295.0),
+        ] {
+            let frame = draw_test_readout(label, 1.5, toolbar, clip, left, right);
+            assert!(
+                !frame.shapes.iter().any(|s| match &s.shape {
+                    egui::Shape::Text(_) => true,
+                    egui::Shape::Rect(r) => r.fill == C::from_rgb(255, 236, 215),
+                    _ => false,
+                }),
+                "paint leaked for {label:?}"
+            );
+        }
     }
 
     #[test]

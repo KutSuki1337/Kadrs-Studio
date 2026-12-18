@@ -3892,7 +3892,12 @@ impl Studio {
             self.pip_chroma_open(id, ui.ctx());
         }
     }
-    fn monitor(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn monitor(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        readout_surface: Option<studio03::TimelineReadoutSurface>,
+    ) {
         let mins = egui::vec2(20.0, 30.0);
         let feedback = self.tools.is_err()
             || self.paused_error().is_some()
@@ -3912,6 +3917,12 @@ impl Studio {
         let at = displayed.map_or_else(|| "--:--:--:--".to_string(), |frame| frame_time_label(frame, fps));
         let len = clock.map_or_else(|| "--:--:--:--".to_string(), |clock| {
             frame_time_label(u128::from(clock.frames()), fps)
+        });
+        let readout = readout_surface.and_then(|surface| {
+            if playing || surface.cursor != (self.rev, self.at) || self.program_texture().is_none() {
+                return None;
+            }
+            self.paused_goal().map(|goal| (surface, goal))
         });
         let line = design::program_timecode_galley(ui, &at, &len, false);
         let pair = design::program_timecode_galley(ui, &at, &len, true);
@@ -4204,6 +4215,20 @@ impl Studio {
                     .on_hover_text(msg);
             });
         }
+        // Program rendered its old label above, but a tool or transport
+        // command later in the same pass can already change the held frame.
+        if let Some((surface, goal)) = readout {
+            if self.stream.is_none()
+                && !self.autoplay
+                && surface.cursor == (self.rev, self.at)
+                && self.paused_goal() == Some(goal)
+                && self.program_texture().is_some()
+            {
+                design::paint_timeline_readout(
+                    &surface.painter, surface.row, surface.left_end, surface.right_start, &at,
+                );
+            }
+        }
     }
 }
 
@@ -4394,12 +4419,14 @@ impl eframe::App for Studio {
                     .on_hover_text(&self.note.0);
                 });
             });
-        egui::TopBottomPanel::bottom("tracks")
+        let timeline_readout = egui::TopBottomPanel::bottom("tracks")
             .exact_height(layout.timeline_height)
             .frame(design::panel_frame())
             .show(ctx, |ui| {
-                ui.add_enabled_ui(active, |ui| self.timeline(ui));
-            });
+                ui.add_enabled_ui(active, |ui| self.timeline(ui)).inner
+            })
+            .inner
+            .filter(|_| active);
         let bin = egui::SidePanel::left("bin")
             .exact_width(layout.media_width)
             .frame(liquid_glass_view::sidebar_frame(design::panel_frame()))
@@ -4422,7 +4449,7 @@ impl eframe::App for Studio {
         egui::CentralPanel::default()
             .frame(design::monitor_frame())
             .show(ctx, |ui| {
-                ui.add_enabled_ui(active, |ui| self.monitor(ui, ctx));
+                ui.add_enabled_ui(active, |ui| self.monitor(ui, ctx, timeline_readout));
             });
         if let Some(s) = self.pending {
             egui::Window::new("Unsaved project")

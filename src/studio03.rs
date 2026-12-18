@@ -922,9 +922,20 @@ fn observation_in_ruler(mark: &EventMarker, end_ms: u64) -> bool {
     mark.fps != 0 && u128::from(mark.frame) * 1000 < u128::from(end_ms) * u128::from(mark.fps)
 }
 
+/// Geometry and cursor identity from this paint pass only. Carries neither a
+/// time calculation nor an interactive widget to the later Program painter.
+pub(super) struct TimelineReadoutSurface {
+    pub(super) painter: egui::Painter,
+    pub(super) row: Rect,
+    pub(super) left_end: f32,
+    pub(super) right_start: f32,
+    pub(super) cursor: (u64, u64),
+}
+
 impl Studio {
-    pub(super) fn timeline(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn timeline(&mut self, ui: &mut egui::Ui) -> Option<TimelineReadoutSurface> {
         use design::Icon;
+        let mut visible_cursor = None;
         let mut remove_observation = None;
         let mut observation_seek = None;
         let timeline_width = ui.available_width();
@@ -937,7 +948,7 @@ impl Studio {
         let label_width = crate::liquid_glass_layout::timeline_label_width(
             timeline_width, role_width, 280.0,
         ).unwrap_or_else(|_| (timeline_width * 0.125).clamp(115.0, 198.0));
-        ui.horizontal(|ui| {
+        let toolbar = ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             if ui.available_width() >= 610.0 {
                 ui.label(egui::RichText::new("Таймлайн").size(13.0).strong());
@@ -1055,11 +1066,14 @@ impl Studio {
                         });
                 });
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let left_end = ui.available_rect_before_wrap().left();
+            let right_start = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().slider_width = ui.available_width().clamp(46.0, 108.0);
                 ui.add(egui::Slider::new(&mut self.zoom, 1.0..=8.0).suffix("×"))
-                    .on_hover_text("Масштаб таймлайна");
-            });
+                    .on_hover_text("Масштаб таймлайна")
+                    .rect.left()
+            }).inner;
+            (ui.painter().clone(), left_end, right_start)
         });
         // Presentation colors only. Rows, hot zones, frame positions and
         // source thumbnail data are still owned by the original geometry.
@@ -2091,6 +2105,13 @@ impl Studio {
                                 }
                             }
                             let at = x(self.at);
+                            let ruler_head = egui::pos2(at, r.top() + 17.0);
+                            let visible_ruler = p.clip_rect().intersect(r);
+                            // The fixed toolbar readout is not a locator for a
+                            // scrolled-away cursor. Read the old head's real clip.
+                            if visible_ruler.contains(ruler_head) {
+                                visible_cursor = Some((self.rev, self.at));
+                            }
                             let line = [egui::pos2(at, r.top() + 15.0), egui::pos2(at, r.bottom())];
                             // An opaque pale rim keeps the orange axis
                             // distinct over dark and saturated thumbnail pixels.
@@ -2207,6 +2228,14 @@ impl Studio {
         if let Some(d) = moved {
             self.commit_drag(d);
         }
+        let (painter, left_end, right_start) = toolbar.inner;
+        visible_cursor.map(|cursor| TimelineReadoutSurface {
+            painter,
+            row: toolbar.response.rect,
+            left_end,
+            right_start,
+            cursor,
+        })
     }
 
     fn commit_drag(&mut self, d: Drag) {
