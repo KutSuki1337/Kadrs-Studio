@@ -927,7 +927,16 @@ impl Studio {
         use design::Icon;
         let mut remove_observation = None;
         let mut observation_seek = None;
-        let label_width = (ui.available_width() * 0.125).clamp(115.0, 198.0);
+        let timeline_width = ui.available_width();
+        let role_width = ui.fonts(|fonts| {
+            ["Текст", "Субтитры", "3D-сцены", "Наложение", "Видео", "Аудио"]
+                .iter().map(|text| fonts.layout_no_wrap((*text).to_owned(),
+                    FontId::proportional(11.0), C::BLACK).size().x)
+                .fold(0.0_f32, f32::max)
+        });
+        let label_width = crate::liquid_glass_layout::timeline_label_width(
+            timeline_width, role_width, 280.0,
+        ).unwrap_or_else(|_| (timeline_width * 0.125).clamp(115.0, 198.0));
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             if ui.available_width() >= 610.0 {

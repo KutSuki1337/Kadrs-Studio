@@ -249,6 +249,212 @@ pub(crate) fn partition_workspace(
     })
 }
 
+/// A reflow never hides or gives less width to existing interactive widgets.
+/// The host can handle a smaller viewport explicitly using its existing
+/// controls, rather than drawing a clipped but interactive substitute.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum ResponsiveLayoutError {
+    InvalidMeasurement,
+    NeedsReflow { required_width: f32 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MediaSearchLayout {
+    pub inline: bool,
+    pub import: Span,
+    pub search: Span,
+}
+
+/// Arrange the existing Import and Search widgets inline only when the full
+/// required Search role can be shown. Otherwise use the same widgets in two
+/// rows, with Search taking the useful width of the second row. Measurements
+/// are **outer** widths, including TextEdit padding and input minimum.
+pub(crate) fn partition_media_search(
+    width: f32,
+    import_width: f32,
+    search_min_width: f32,
+    gap: f32,
+) -> Result<MediaSearchLayout, ResponsiveLayoutError> {
+    if ![width, import_width, search_min_width, gap]
+        .into_iter()
+        .all(bounded)
+        || width == 0.0
+        || import_width < MIN_ACTION_WIDTH
+        || search_min_width < MIN_ACTION_WIDTH
+    {
+        return Err(ResponsiveLayoutError::InvalidMeasurement);
+    }
+    let import = import_width.ceil();
+    let search = search_min_width.ceil();
+    let gap = gap.ceil();
+    let min = import.max(search);
+    if width < min {
+        return Err(ResponsiveLayoutError::NeedsReflow {
+            required_width: min,
+        });
+    }
+    let inline = width >= import + gap + search;
+    Ok(MediaSearchLayout {
+        inline,
+        import: Span {
+            start: 0.0,
+            end: import,
+        },
+        search: Span {
+            start: if inline { import + gap } else { 0.0 },
+            end: width,
+        },
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ProgramFooterMeasure {
+    /// Full shaped current / total text, including any padding/separator.
+    pub both_clocks: f32,
+    /// Larger of the two independently shaped complete fields, including
+    /// any existing role labels and padding when shown on separate lines.
+    pub max_single_clock: f32,
+    /// Width of the existing transport group including all of its gaps.
+    pub transport: f32,
+    /// Width of the existing tail actions including Quality and Fullscreen.
+    pub trailing: f32,
+    /// Logical separation between neighboring groups.
+    pub gap: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClockPlacement {
+    Inline,
+    OwnRow,
+    SeparateRows,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ProgramFooterLayout {
+    pub clocks: Span,
+    pub transport: Span,
+    pub trailing: Span,
+    pub clock_placement: ClockPlacement,
+}
+
+/// Reserve complete clock text and both measured control groups. When
+/// possible they share one row, with the playback group centered subject
+/// to those reservations. Otherwise the clock fields go above the two
+/// control groups. Even a very long clock is either shown whole or reports
+/// explicit insufficient width, never "fit" by eliding frame numbers.
+pub(crate) fn partition_program_footer(
+    width: f32,
+    measure: ProgramFooterMeasure,
+) -> Result<ProgramFooterLayout, ResponsiveLayoutError> {
+    let ProgramFooterMeasure {
+        both_clocks,
+        max_single_clock,
+        transport,
+        trailing,
+        gap,
+    } = measure;
+    if ![
+        width,
+        both_clocks,
+        max_single_clock,
+        transport,
+        trailing,
+        gap,
+    ]
+    .into_iter()
+    .all(bounded)
+        || width == 0.0
+        || max_single_clock == 0.0
+        || both_clocks < max_single_clock
+        || transport < MIN_ACTION_WIDTH
+        || trailing < MIN_ACTION_WIDTH
+    {
+        return Err(ResponsiveLayoutError::InvalidMeasurement);
+    }
+
+    // Round reservations up in local logical points. No selected action
+    // uses a smaller slot than that admitted by the original widgets.
+    let both = both_clocks.ceil();
+    let single = max_single_clock.ceil();
+    let transport = transport.ceil();
+    let trailing = trailing.ceil();
+    let gap = gap.ceil();
+    let min = (transport + gap + trailing).max(single);
+    if width < min {
+        return Err(ResponsiveLayoutError::NeedsReflow {
+            required_width: min,
+        });
+    }
+    let clock_placement = if width >= both + gap + transport + gap + trailing {
+        ClockPlacement::Inline
+    } else if width >= both {
+        ClockPlacement::OwnRow
+    } else {
+        ClockPlacement::SeparateRows
+    };
+    let trailing_start = width - trailing;
+    let transport_min = if clock_placement == ClockPlacement::Inline {
+        both + gap
+    } else {
+        0.0
+    };
+    let transport_max = trailing_start - gap - transport;
+    // Snap only the *layout* anchor to a logical point when centered.
+    // The integer reservation can then be added without shaving a
+    // fractional ULP from an originally integral action width.
+    let ideal = ((width - transport) * 0.5).round();
+    let start = ideal.max(transport_min).min(transport_max);
+    Ok(ProgramFooterLayout {
+        clocks: Span {
+            start: 0.0,
+            end: if clock_placement == ClockPlacement::Inline {
+                both
+            } else {
+                width
+            },
+        },
+        transport: Span {
+            start,
+            end: start + transport,
+        },
+        trailing: Span {
+            start: trailing_start,
+            end: width,
+        },
+        clock_placement,
+    })
+}
+
+/// Keep the existing timeline's preferred label width, expanding it only
+/// as much as needed for the largest measured *role* label. Arbitrary user
+/// names may still be shortened by the host. The existing text starts
+/// 51pt from the left; lock and mute reserve up to 49pt at right, plus 2pt
+/// of breathing room. The caller budgets its unchanged ruler, separator and
+/// relevant scrollbars in `ruler_reserve`.
+pub(crate) fn timeline_label_width(
+    width: f32,
+    role_width: f32,
+    ruler_reserve: f32,
+) -> Result<f32, ResponsiveLayoutError> {
+    if ![width, role_width, ruler_reserve].into_iter().all(bounded)
+        || width == 0.0
+        || role_width == 0.0
+        || ruler_reserve < MIN_ACTION_WIDTH
+    {
+        return Err(ResponsiveLayoutError::InvalidMeasurement);
+    }
+    const TEXT_AND_TRAILING: f32 = 51.0 + 49.0 + 2.0;
+    let min = (role_width.ceil() + TEXT_AND_TRAILING).max(115.0);
+    let ruler = ruler_reserve.ceil();
+    if width < min + ruler {
+        return Err(ResponsiveLayoutError::NeedsReflow {
+            required_width: min + ruler,
+        });
+    }
+    let ideal = (width * 0.125).clamp(115.0, 198.0);
+    Ok(ideal.max(min).min(width - ruler))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -482,5 +688,254 @@ mod tests {
             );
         }
         eprintln!("{count} fractional viewport geometries checked for command/floor containment");
+    }
+}
+
+#[cfg(test)]
+mod responsive_tests {
+    use super::*;
+
+    const FOOTER: ProgramFooterMeasure = ProgramFooterMeasure {
+        both_clocks: 174.5,
+        max_single_clock: 83.25,
+        transport: 98.75,
+        trailing: 136.5,
+        gap: 7.5,
+    };
+
+    fn check_search(l: MediaSearchLayout, w: f32, import: f32, search: f32, gap: f32) {
+        assert_eq!(l.import.start, 0.0);
+        assert!(l.import.width() >= import);
+        assert_eq!(l.search.end, w);
+        assert!(l.search.width() >= search);
+        if l.inline {
+            assert!(l.search.start - l.import.end >= gap);
+        } else {
+            assert_eq!(l.search.start, 0.0);
+        }
+    }
+
+    fn check_footer(l: ProgramFooterLayout, w: f32, m: ProgramFooterMeasure) {
+        assert_eq!(l.clocks.start, 0.0);
+        assert_eq!(l.trailing.end, w);
+        assert!(l.transport.start >= 0.0);
+        assert!(l.transport.end <= l.trailing.start - m.gap);
+        assert!(l.transport.width() >= m.transport, "{l:?}, {m:?}");
+        assert!(l.trailing.width() >= m.trailing, "{l:?}, {m:?}");
+        let reserv =
+            m.both_clocks.ceil() + m.transport.ceil() + m.trailing.ceil() + 2.0 * m.gap.ceil();
+        assert_eq!(
+            l.clock_placement,
+            if w >= reserv {
+                ClockPlacement::Inline
+            } else if w >= m.both_clocks.ceil() {
+                ClockPlacement::OwnRow
+            } else {
+                ClockPlacement::SeparateRows
+            }
+        );
+        if l.clock_placement == ClockPlacement::Inline {
+            assert!(l.clocks.end <= l.transport.start - m.gap);
+        } else {
+            assert_eq!(l.clocks.end, w);
+        }
+        let required = if l.clock_placement == ClockPlacement::SeparateRows {
+            m.max_single_clock
+        } else {
+            m.both_clocks
+        };
+        assert!(l.clocks.width() >= required);
+    }
+
+    #[test]
+    fn search_keeps_complete_outer_width_and_falls_back_to_two_rows() {
+        let import = 65.625;
+        let search = 83.125;
+        let gap = 7.125;
+        let w = 158.0;
+        let inline = partition_media_search(w, import, search, gap).unwrap();
+        assert!(inline.inline);
+        check_search(inline, w, import, search, gap);
+        let narrower = partition_media_search(w - 0.25, import, search, gap).unwrap();
+        assert!(!narrower.inline);
+        check_search(narrower, w - 0.25, import, search, gap);
+        let stacked = partition_media_search(103.5, import, search, gap).unwrap();
+        assert!(!stacked.inline);
+        check_search(stacked, 103.5, import, search, gap);
+        assert_eq!(
+            partition_media_search(83.75, import, search, gap),
+            Err(ResponsiveLayoutError::NeedsReflow {
+                required_width: 84.0
+            })
+        );
+        assert_eq!(
+            partition_media_search(110.0, 0.5, search, gap),
+            Err(ResponsiveLayoutError::InvalidMeasurement)
+        );
+    }
+
+    #[test]
+    fn footer_reserves_both_clocks_or_explicitly_moves_full_fields() {
+        let m = FOOTER;
+        let inline = partition_program_footer(427.0, m).unwrap();
+        check_footer(inline, 427.0, m);
+        assert_eq!(inline.clock_placement, ClockPlacement::Inline);
+        assert_eq!(inline.transport.start, 183.0);
+        let stacked = partition_program_footer(426.875, m).unwrap();
+        check_footer(stacked, 426.875, m);
+        assert_eq!(stacked.clock_placement, ClockPlacement::OwnRow);
+        let max_labels = ProgramFooterMeasure {
+            both_clocks: 490.25,
+            max_single_clock: 267.625,
+            ..m
+        };
+        let two = partition_program_footer(476.125, max_labels).unwrap();
+        check_footer(two, 476.125, max_labels);
+        assert_eq!(two.clock_placement, ClockPlacement::SeparateRows);
+        assert_eq!(
+            partition_program_footer(267.75, max_labels),
+            Err(ResponsiveLayoutError::NeedsReflow {
+                required_width: 268.0
+            })
+        );
+
+        let wide = partition_program_footer(720.0, m).unwrap();
+        check_footer(wide, 720.0, m);
+        assert!(((wide.transport.start + wide.transport.end) * 0.5 - 360.0).abs() <= 0.5);
+        assert_eq!(wide.trailing.width(), 137.0);
+    }
+
+    #[test]
+    fn timeline_role_preserves_ruler_and_keeps_wide_legacy_preference() {
+        let role = 59.625;
+        let ruler = 202.125;
+        assert_eq!(timeline_label_width(900.0, role, ruler).unwrap(), 162.0);
+        assert_eq!(timeline_label_width(1536.0, role, ruler).unwrap(), 192.0);
+        assert_eq!(timeline_label_width(2100.0, role, ruler).unwrap(), 198.0);
+        assert_eq!(timeline_label_width(365.0, role, ruler).unwrap(), 162.0);
+        assert_eq!(
+            timeline_label_width(364.875, role, ruler),
+            Err(ResponsiveLayoutError::NeedsReflow {
+                required_width: 365.0
+            })
+        );
+        // Long, real role labels can exceed the old *preference* cap; do
+        // not game this by shrinking the glyph measurement after the fact.
+        assert_eq!(timeline_label_width(960.0, 112.625, ruler).unwrap(), 215.0);
+    }
+
+    #[test]
+    fn compact_viewports_and_scaled_width_budgets_are_geometry_only() {
+        let mut cases = 0;
+        for (client_w, client_h) in [
+            (900.0, 500.0),
+            (960.0, 540.0),
+            (1280.0, 720.0),
+            (1536.0, 864.0),
+        ] {
+            let outer = partition_workspace(client_w, client_h, 48.0, 20.0).unwrap();
+            let media = outer.media.width() - 18.0;
+            let search_w = media - if media < 255.0 { 44.0 } else { 78.0 };
+            let footer_w = outer.program.width() - 10.0;
+            for text_scale in [1.0, 1.25, 1.5] {
+                // A fixed synthetic width workload, not live OS-DPI or
+                // font measurements. Text padding and icon response widths
+                // are kept separate from the model's enlarged text.
+                let import = 44.0 * text_scale + 16.0;
+                let query = 51.0 * text_scale + 8.0;
+                check_search(
+                    partition_media_search(search_w, import, query, 8.0).unwrap(),
+                    search_w,
+                    import,
+                    query,
+                    8.0,
+                );
+                let m = ProgramFooterMeasure {
+                    both_clocks: 164.5 * text_scale + 10.0,
+                    max_single_clock: 78.25 * text_scale + 5.0,
+                    transport: if footer_w >= 530.0 { 178.0 } else { 96.0 },
+                    trailing: 94.5 * text_scale + 34.0,
+                    gap: 8.0,
+                };
+                check_footer(partition_program_footer(footer_w, m).unwrap(), footer_w, m);
+                let role = 54.0 * text_scale;
+                let width = timeline_label_width(client_w - 18.0, role, 203.0).unwrap();
+                assert!(width >= role.ceil() + 102.0 && client_w - 18.0 - width >= 203.0);
+                cases += 1;
+            }
+        }
+        eprintln!(
+            "{cases} compact size/width-scale workloads with complete clocks and input roles"
+        );
+    }
+
+    #[test]
+    fn small_fractional_widths_and_malformed_inputs_never_fake_a_fit() {
+        let mut cases = 0;
+        for integer in 220..1000 {
+            for substep in 0..8 {
+                let w = integer as f32 + substep as f32 / 8.0;
+                let m = ProgramFooterMeasure {
+                    both_clocks: 500.0 - (integer % 80) as f32 * 0.231,
+                    max_single_clock: 260.0 - (integer % 33) as f32 * 0.321,
+                    transport: 137.0,
+                    trailing: 98.0,
+                    gap: 8.0,
+                };
+                let expected_min = m.max_single_clock.ceil().max(243.0);
+                match partition_program_footer(w, m) {
+                    Ok(x) => check_footer(x, w, m),
+                    Err(ResponsiveLayoutError::NeedsReflow { required_width }) => {
+                        assert_eq!(required_width, expected_min);
+                        assert!(w < expected_min);
+                    }
+                    x => panic!("{x:?}"),
+                }
+                cases += 1;
+            }
+        }
+        assert!(partition_program_footer(MAX_LAYOUT_POINTS, FOOTER).is_ok());
+        for v in [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -0.5,
+            MAX_LAYOUT_POINTS + 0.25,
+        ] {
+            assert_eq!(
+                partition_media_search(320.0, 84.0, v, 8.0),
+                Err(ResponsiveLayoutError::InvalidMeasurement)
+            );
+            assert_eq!(
+                partition_program_footer(v, FOOTER),
+                Err(ResponsiveLayoutError::InvalidMeasurement)
+            );
+            assert_eq!(
+                partition_program_footer(
+                    480.0,
+                    ProgramFooterMeasure {
+                        trailing: v,
+                        ..FOOTER
+                    }
+                ),
+                Err(ResponsiveLayoutError::InvalidMeasurement)
+            );
+            assert_eq!(
+                timeline_label_width(900.0, v, 200.0),
+                Err(ResponsiveLayoutError::InvalidMeasurement)
+            );
+        }
+        assert_eq!(
+            partition_program_footer(
+                480.0,
+                ProgramFooterMeasure {
+                    both_clocks: 81.0,
+                    max_single_clock: 82.0,
+                    ..FOOTER
+                }
+            ),
+            Err(ResponsiveLayoutError::InvalidMeasurement)
+        );
+        eprintln!("{cases} exact fractional case budgets, including positive fit/refusal boundary");
     }
 }

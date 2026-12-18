@@ -2898,30 +2898,58 @@ impl Studio {
             ui.vertical(|ui| {
                 ui.set_width(ui.available_width());
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    let import = if compact {
-                        "Импорт"
-                    } else {
-                        "Импорт…"
-                    };
-                    if ui
-                        .add_enabled(!self.importing, egui::Button::new(import))
+                let import = if compact { "Импорт" } else { "Импорт…" };
+                let search = if compact { "Поиск" } else { "Поиск медиа…" };
+                let gap = ui.spacing().item_spacing.x;
+                let measure = |text: &str, style: egui::TextStyle| {
+                    ui.fonts(|fonts| {
+                        fonts.layout_no_wrap(text.to_owned(), style.resolve(ui.style()), WHITE)
+                            .size().x
+                    })
+                };
+                let import_width = (measure(import, egui::TextStyle::Button)
+                    + ui.spacing().button_padding.x * 2.0 + 2.0)
+                    .max(ui.spacing().interact_size.x).ceil();
+                // TextEdit desires its inner span; its normal left/right margins
+                // add 8 logical points. Keep the same field and command on resize.
+                let search_min = (measure(search, egui::TextStyle::Body) + 10.0).max(42.0);
+                let available = ui.available_width();
+                let placement = liquid_glass_layout::partition_media_search(
+                    available, import_width, search_min, gap,
+                ).ok();
+                let inline = placement.as_ref().is_some_and(|p| p.inline);
+                let outer_search = placement.as_ref().map_or(available, |p| p.search.width());
+                let import_enabled = !self.importing;
+                let draw_import = |ui: &mut egui::Ui| {
+                    ui.add_enabled(import_enabled, egui::Button::new(import))
                         .on_hover_text("Импорт локальных файлов (Ctrl+I)")
                         .clicked()
-                    {
-                        self.import_picker(ctx);
-                    }
-                    let width = ui.available_width().max(42.0);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.query)
-                            .hint_text(if compact {
-                                "Поиск"
-                            } else {
-                                "Поиск медиа…"
-                            })
-                            .desired_width(width),
-                    );
-                });
+                };
+                let draw_search = |ui: &mut egui::Ui, query: &mut String, search_id: egui::Id| {
+                    ui.add(egui::TextEdit::singleline(query)
+                        .id(search_id)
+                        .hint_text(design::media_search_label(search))
+                        .desired_width((outer_search - 8.0).max(24.0)))
+                        .on_hover_text(search);
+                };
+                let clicked = if inline {
+                    ui.horizontal(|ui| {
+                        let clicked = draw_import(ui);
+                        let search_id = ui.next_auto_id();
+                        draw_search(ui, &mut self.query, search_id);
+                        clicked
+                    }).inner
+                } else {
+                    // Capture the same ID under the Import row and submit the
+                    // same field one row below without dropping its keyboard focus.
+                    let (clicked, search_id) = ui.horizontal(|ui| {
+                        let clicked = draw_import(ui);
+                        (clicked, ui.next_auto_id())
+                    }).inner;
+                    draw_search(ui, &mut self.query, search_id);
+                    clicked
+                };
+                if clicked { self.import_picker(ctx); }
                 ui.add_space(design::SPACE);
                 let query = self.query.to_lowercase();
                 let content = ui.available_width().max(18.0);
@@ -2941,7 +2969,15 @@ impl Studio {
                 } else {
                     6.0
                 };
-                let scroll_height = (ui.available_height() - reserve).max(56.0);
+                let wrapped_footer = if !inline && self.bin_selection.is_some() {
+                    // On the narrow stack both existing media action labels
+                    // may span two text lines, beside the original asset count.
+                    // Reserve that live group; the thumbnail list yields first.
+                    2.0 * ui.spacing().interact_size.y + ui.spacing().item_spacing.y
+                } else { 0.0 };
+                let thumbnail_floor = if wrapped_footer > 0.0 { 40.0 } else { 56.0 };
+                let scroll_height = (ui.available_height() - reserve - wrapped_footer)
+                    .max(thumbnail_floor);
                 let visible: Vec<_> = self
                     .assets
                     .iter()
@@ -3835,13 +3871,65 @@ impl Studio {
             || self.draft_error.is_some()
             || self.audio_warning.is_some()
             || self.tools.as_ref().is_ok_and(|t| t.ffplay().is_none());
-        let footer = if feedback { 70.0 } else { 42.0 };
+        use liquid_glass_layout::{partition_program_footer, ClockPlacement, ProgramFooterMeasure};
+        let playing = self.stream.is_some() || self.autoplay;
+        let clock = self.program_draft().map(|d| d.clock);
+        let fps = clock.map_or(self.cut.base.fps.max(1), ProgramClock::fps);
+        let ordinal = clock.map(|clock| clock.frame_at_ms(self.at));
+        let displayed = if playing {
+            Some(program_frame(self.at, fps, self.cut.native_v1.is_some()))
+        } else {
+            ordinal.map(u128::from)
+        };
+        let at = displayed.map_or_else(|| "--:--:--:--".to_string(), |frame| frame_time_label(frame, fps));
+        let len = clock.map_or_else(|| "--:--:--:--".to_string(), |clock| {
+            frame_time_label(u128::from(clock.frames()), fps)
+        });
+        let line = design::program_timecode_galley(ui, &at, &len, false);
+        let pair = design::program_timecode_galley(ui, &at, &len, true);
+        let w = ui.available_width();
+        // Sizes come from the existing 30×26 transport buttons and the
+        // quality selector's existing compact/regular width, not frame data.
+        let center_width = if w >= 530.0 { 182.0 } else { 107.0 };
+        let actual_proxies = self
+            .draft
+            .as_ref()
+            .filter(|draft| draft.rev == self.rev && self.visible_rev == self.rev)
+            .map_or(0, |draft| draft.proxy_clips);
+        let quality_label = match self.preview_quality {
+            PreviewQuality::Draft if actual_proxies != 0 => format!("Прокси {actual_proxies}"),
+            PreviewQuality::Draft if w > 515.0 => "Черновик".to_owned(),
+            PreviewQuality::Draft => "Draft".to_owned(),
+            PreviewQuality::Full if w > 515.0 => "Полный".to_owned(),
+            PreviewQuality::Full => "Full".to_owned(),
+        };
+        let quality_width = if w > 515.0 { 84.0_f32 } else { 50.0_f32 };
+        let quality_text = ui.fonts(|fonts| {
+            fonts.layout_no_wrap(quality_label.clone(), egui::TextStyle::Button.resolve(ui.style()), WHITE)
+                .size().x
+        });
+        let spacing = ui.spacing();
+        let quality_natural = quality_text + spacing.icon_width + spacing.icon_spacing
+            + 2.0 * spacing.button_padding.x;
+        let trailing_width = (30.0 + 4.0 + quality_width.max(quality_natural) + 5.0).max(96.0);
+        let layout = partition_program_footer(w, ProgramFooterMeasure {
+            both_clocks: line.size().x + 3.0,
+            max_single_clock: pair.size().x + 3.0,
+            transport: center_width,
+            trailing: trailing_width,
+            gap: 5.0,
+        }).ok();
+        let placement = layout.as_ref().map_or(ClockPlacement::SeparateRows, |p| p.clock_placement);
+        let clock_height = match placement {
+            ClockPlacement::Inline => 0.0,
+            ClockPlacement::OwnRow => line.size().y + 3.0,
+            ClockPlacement::SeparateRows => pair.size().y + 3.0,
+        };
+        let footer = (if feedback { 70.0 } else { 42.0 }) + clock_height;
         let room = (ui.available_size() - egui::vec2(0.0, footer)).max(mins);
         let (r, _) = ui.allocate_exact_size(room, Sense::hover());
         let p = ui.painter_at(r);
         p.rect_filled(r, 2.0, MON);
-        let playing = self.stream.is_some() || self.autoplay;
-        let clock = self.program_draft().map(|d| d.clock);
         let showed_pixels = self.program_texture().is_some();
         if let Some(t) = self.program_texture() {
             let dim = t.size_vec2();
@@ -3904,40 +3992,29 @@ impl Studio {
                 design::PREVIEW_MUTED,
             );
         }
-        let fps = clock.map_or(self.cut.base.fps.max(1), ProgramClock::fps);
-        let ordinal = clock.map(|clock| clock.frame_at_ms(self.at));
-        let displayed = if playing {
-            Some(program_frame(self.at, fps, self.cut.native_v1.is_some()))
-        } else {
-            ordinal.map(u128::from)
+        let (bar, _) = ui.allocate_exact_size(egui::vec2(w, 32.0 + clock_height), Sense::hover());
+        let row = Rect::from_min_max(bar.min + egui::vec2(0.0, clock_height), bar.max);
+        let fallback_center = Rect::from_min_size(row.min, egui::vec2(center_width.min(w), row.height()));
+        let span_rect = |span: liquid_glass_layout::Span, r: Rect| {
+            Rect::from_min_max(egui::pos2(r.left() + span.start, r.top()),
+                egui::pos2(r.left() + span.end, r.bottom()))
         };
-        let w = ui.available_width();
-        let (bar, _) = ui.allocate_exact_size(egui::vec2(w, 32.0), Sense::hover());
-        let center_width = if w >= 530.0 { 182.0 } else { 107.0 };
-        let center = Rect::from_center_size(bar.center(), egui::vec2(center_width, bar.height()));
+        let center = layout.as_ref().map_or(fallback_center, |s| span_rect(s.transport, row));
         self.glass_view
             .paint_footer(ui, bar, center.expand2(egui::vec2(6.0, 0.0)).intersect(bar));
-        let left = Rect::from_min_max(bar.min, egui::pos2(center.left() - 3.0, bar.bottom()));
-        let right = Rect::from_min_max(egui::pos2(center.right() + 3.0, bar.top()), bar.max);
+        let clock_row = if clock_height > 0.0 {
+            Rect::from_min_max(bar.min, egui::pos2(bar.right(), row.top()))
+        } else { row };
+        let left = layout.as_ref().map_or(clock_row, |s| span_rect(s.clocks, clock_row));
+        let right = layout.as_ref().map_or_else(
+            || Rect::from_min_max(egui::pos2(center.right() + 3.0, row.top()), row.max),
+            |s| span_rect(s.trailing, row));
         ui.scope_builder(
             egui::UiBuilder::new()
                 .max_rect(left)
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
             |ui| {
-                let at = displayed.map_or_else(|| "--:--:--:--".to_string(), |frame| frame_time_label(frame, fps));
-                let len = clock.map_or_else(|| "--:--:--:--".to_string(), |clock| {
-                    frame_time_label(u128::from(clock.frames()), fps)
-                });
-                let mut label = egui::text::LayoutJob::default();
-                let span = |color| egui::TextFormat {
-                    font_id: FontId::monospace(11.0),
-                    color,
-                    ..Default::default()
-                };
-                label.append(&at, 0.0, span(BLUE));
-                if w > 422.0 {
-                    label.append(&format!("  /  {len}"), 0.0, span(SOFT));
-                }
+                let label = if placement == ClockPlacement::SeparateRows { pair } else { line };
                 let info = match (clock, ordinal) {
                     (Some(clock), Some(ordinal)) => {
                         let description = if playing { "Позиция воспроизведения (мс)" }
@@ -3947,7 +4024,7 @@ impl Studio {
                     }
                     _ => "Количество кадров пока не проверено; линейка сохраняет позицию в мс.".into(),
                 };
-                ui.add(egui::Label::new(label).truncate()).on_hover_text(info);
+                ui.add(egui::Label::new(label).extend()).on_hover_text(info);
             },
         );
         ui.scope_builder(
@@ -4035,23 +4112,9 @@ impl Studio {
                 }
                 if ui.available_width() > 56.0 {
                     let mut quality = self.preview_quality;
-                    let actual_proxies = self
-                        .draft
-                        .as_ref()
-                        .filter(|draft| draft.rev == self.rev && self.visible_rev == self.rev)
-                        .map_or(0, |draft| draft.proxy_clips);
-                    let label = match quality {
-                        PreviewQuality::Draft if actual_proxies != 0 => {
-                            format!("Прокси {actual_proxies}")
-                        }
-                        PreviewQuality::Draft if w > 515.0 => "Черновик".to_owned(),
-                        PreviewQuality::Draft => "Draft".to_owned(),
-                        PreviewQuality::Full if w > 515.0 => "Полный".to_owned(),
-                        PreviewQuality::Full => "Full".to_owned(),
-                    };
                     egui::ComboBox::from_id_salt("kadrs12.preview-quality")
-                        .width(if w > 515.0 { 84.0 } else { 50.0 })
-                        .selected_text(label)
+                        .width(quality_width)
+                        .selected_text(quality_label)
                         .show_ui(ui, |ui| {
                             ui.selectable_value(
                                 &mut quality,
@@ -4554,7 +4617,7 @@ fn nice_tick(ms: u64) -> u64 {
     ms.max(1)
 }
 fn heading(ui: &mut egui::Ui, _code: &str, name: &str) {
-    ui.label(Rich::new(name).size(14.0).strong().color(WHITE));
+    ui.label(design::inspector_heading(name));
 }
 fn section(ui: &mut egui::Ui, label: &str, color: C) {
     ui.label(Rich::new(label).size(10.0).strong().color(color));

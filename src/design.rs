@@ -177,6 +177,39 @@ pub(super) fn primary_button(label: &str) -> egui::Button<'_> {
         .corner_radius(9)
 }
 
+/// Shape both already formatted Program timecodes without eliding digits.
+/// The footer chooses a measured slot; the only supported break is between
+/// the complete clocks. No formatting of frame counts or input handling here.
+pub(super) fn program_timecode_galley(
+    ui: &egui::Ui,
+    current: &str,
+    total: &str,
+    stacked: bool,
+) -> Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::default();
+    let span = |color| egui::TextFormat {
+        font_id: FontId::monospace(11.0),
+        color,
+        ..Default::default()
+    };
+    job.append(current, 0.0, span(MINT));
+    job.append(if stacked { "\n/ " } else { "  /  " }, 0.0, span(MUTED));
+    job.append(total, 0.0, span(MUTED));
+    ui.fonts(|fonts| fonts.layout_job(job))
+}
+
+/// Visible role for the existing search field, not a second focus target. The
+/// caller supplies the existing locale's text and owns the TextEdit response.
+pub(super) fn media_search_label(text: &str) -> RichText {
+    RichText::new(text).size(11.0).strong().color(TEXT)
+}
+
+/// One heading treatment for real inspector sections. Content and locale are
+/// supplied by the existing inspector; the helper introduces no new roles.
+pub(super) fn inspector_heading(text: &str) -> RichText {
+    RichText::new(text).size(14.0).strong().color(TEXT)
+}
+
 pub(super) fn brand(ui: &mut egui::Ui, compact: bool) {
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(egui::vec2(24.0, 26.0), Sense::hover());
@@ -947,6 +980,87 @@ mod tests {
         draw(0.90, vec![], false, false);
         let (_, static_feedback) = draw(0.91, vec![Event::PointerMoved(at)], false, false);
         assert!(shadow(&static_feedback).is_none());
+    }
+
+    #[test]
+    fn stage_b_timecode_shapes_and_paints_full_ordinals_and_placeholders() {
+        let cases = [
+            ("00:00:01:119", "00:00:03:104"),
+            ("--:--:--:--", "--:--:--:--"),
+            ("12345:12:34:118", "12345:12:48:119"),
+        ];
+        for scale in [1.0, 1.5] {
+            for (current, total) in cases {
+                let ctx = egui::Context::default();
+                configure(&ctx);
+                let mut raw = egui::RawInput::default();
+                raw.viewports
+                    .get_mut(&egui::ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(scale);
+                let output = ctx.run(raw, |ctx| {
+                    assert_eq!(ctx.pixels_per_point(), scale);
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let same = program_timecode_galley(ui, current, total, false);
+                        let split = program_timecode_galley(ui, current, total, true);
+                        assert_eq!(same.text(), format!("{current}  /  {total}"));
+                        assert_eq!(split.text(), format!("{current}\n/ {total}"));
+                        assert_eq!(same.rows.len(), 1);
+                        assert_eq!(split.rows.len(), 2);
+                        assert!(split.size().x < same.size().x && split.size().y > same.size().y);
+                        assert!(!same.elided && !split.elided);
+                        assert_eq!(same.job.sections[0].format.color, MINT);
+                        assert_eq!(same.job.sections[2].format.color, MUTED);
+                        let original_sense = ui.add(egui::Label::new(current).truncate()).sense;
+                        for (galley, expected_width) in [
+                            (same.clone(), same.size().x),
+                            (split.clone(), split.size().x),
+                        ] {
+                            let shown = ui.add(egui::Label::new(galley).extend());
+                            assert!(shown.rect.width() >= expected_width);
+                            assert_eq!(shown.sense, original_sense);
+                        }
+                    });
+                });
+                for expected in [
+                    format!("{current}  /  {total}"),
+                    format!("{current}\n/ {total}"),
+                ] {
+                    assert!(output.shapes.iter().any(|entry| matches!(&entry.shape,
+                        egui::Shape::Text(text) if text.galley.text() == expected
+                        && !text.galley.elided
+                        && entry.clip_rect.contains_rect(text.galley.rect.translate(text.pos.to_vec2())))));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stage_b_role_and_heading_keep_supplied_locale_on_real_labels() {
+        let ctx = egui::Context::default();
+        configure(&ctx);
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                for (text, heading) in [
+                    ("Поиск", false),
+                    ("Search", false),
+                    ("Инспектор", true),
+                    ("Inspector", true),
+                ] {
+                    let display = if heading {
+                        inspector_heading(text)
+                    } else {
+                        media_search_label(text)
+                    };
+                    let r = ui.add(egui::Label::new(display).extend().selectable(false));
+                    assert!(r.rect.width() > 0.0 && !r.sense.senses_click());
+                }
+            });
+        });
+        for expected in ["Поиск", "Search", "Инспектор", "Inspector"] {
+            assert!(output.shapes.iter().any(|entry| matches!(&entry.shape,
+                egui::Shape::Text(text) if text.galley.text() == expected && !text.galley.elided)));
+        }
     }
 
     #[test]
