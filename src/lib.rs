@@ -111,6 +111,8 @@ pub mod track_locks;
 mod track_sync;
 pub mod transform;
 pub mod vector_blur;
+mod vector_color709;
+mod vector_color_route;
 
 pub mod catalog_assets;
 pub mod catalog_portable;

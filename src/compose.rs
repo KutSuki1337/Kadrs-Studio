@@ -3717,6 +3717,7 @@ fn render_timeline(
     let mut projective_spool_bytes = 0_u64;
     let mut temporal_spool_bytes = 0_u64;
     let mut previous_video: Option<ClipVideo> = None;
+    let mut proved_vector709 = None;
     let mut sent = 0.0_f32;
     on_progress(0.0);
     let mut report = |value: f32| {
@@ -3848,6 +3849,7 @@ fn render_timeline(
             // through to the embedded audio branch.
             _ => None,
         };
+        let original_streams = (video, audio);
         let audio = audio.filter(|_| {
             detached.is_none()
                 && clip.media.has_audio
@@ -4016,6 +4018,32 @@ fn render_timeline(
                     PRIVATE_MKV,
                 )
             } else if let Some(settings) = vector {
+                // The old motion analysis always receives precisely the same
+                // fitted RGB. Only the return from a proved RGB spool can use
+                // the explicit output matrix and limited-range tagging.
+                let color = if fps == authored_fps {
+                    crate::vector_color_route::certify(
+                        tools,
+                        timeline,
+                        clip,
+                        total_frames,
+                        span.start,
+                        length,
+                        proxies.is_some(),
+                        cancel,
+                    )?
+                } else {
+                    None
+                };
+                if let Some(witness) = &color {
+                    ensure!(
+                        witness.streams() == original_streams
+                            && witness.streams().0 == video
+                            && source_path == clip.media.path,
+                        "Vector Motion Blur SDR: the renderer selected a different video source"
+                    );
+                    witness.revalidate_media(&clip.media)?;
+                }
                 let (name, bytes) = prepare_vector_source(
                     tools,
                     &timeline.base,
@@ -4042,6 +4070,14 @@ fn render_timeline(
                         clip.media.path.display()
                     )
                 })?;
+                let baked_picture = if let Some(witness) = color {
+                    check_cancel(cancel)?;
+                    witness.revalidate_media(&clip.media)?;
+                    proved_vector709 = Some(witness);
+                    crate::vector_color709::BT709_BAKED_PICTURE
+                } else {
+                    crate::vector_color709::LEGACY_BAKED_PICTURE
+                };
                 spool_bytes += bytes;
                 prepared += length;
                 report(prep_share * (prepared as f64 / prepared_frames as f64) as f32);
@@ -4055,7 +4091,7 @@ fn render_timeline(
                     PRIVATE_MKV,
                 );
                 (
-                    String::from("[0:v:0]format=yuv420p"),
+                    String::from(baked_picture),
                     baked,
                     PathBuf::from(name),
                     0,
@@ -4854,6 +4890,10 @@ fn render_timeline(
         proxies.check_current()?;
     }
     let mut launch = |render: &mut Command| {
+        if let Some(witness) = &proved_vector709 {
+            check_cancel(cancel)?;
+            witness.revalidate()?;
+        }
         if let Some((_, witness)) = &pinned_original {
             check_cancel(cancel)?;
             witness.revalidate()?;
@@ -4967,6 +5007,10 @@ fn render_timeline(
         prepared.revalidate()?;
     }
     check_cancel(cancel)?;
+    if let Some(witness) = &proved_vector709 {
+        witness.revalidate()?;
+        check_cancel(cancel)?;
+    }
     pending
         .persist_noclobber(&out)
         .with_context(|| format!("Cannot publish MP4 without replacing {}", out.display()))?;
