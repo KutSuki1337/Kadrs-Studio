@@ -631,6 +631,23 @@ pub(super) fn icon_action(
     compact: bool,
     selected: bool,
 ) -> egui::Response {
+    icon_action_impl(ui, icon, label, compact, selected, false)
+}
+
+/// The existing compact transport button with more legible ink. Its single
+/// Response, face, colours, focus and response-driven spring are unchanged.
+pub(super) fn program_play_pause(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Response {
+    icon_action_impl(ui, icon, label, true, true, true)
+}
+
+fn icon_action_impl(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    label: &str,
+    compact: bool,
+    selected: bool,
+    emphasize_program_glyph: bool,
+) -> egui::Response {
     let size = if compact {
         egui::vec2(30.0, 26.0)
     } else {
@@ -725,12 +742,21 @@ pub(super) fn icon_action(
     } else {
         face.center() - egui::vec2(0.0, 7.0)
     };
-    glyph(
-        &p,
-        Rect::from_center_size(center, egui::Vec2::splat(18.0 * spring.scale)),
-        icon,
-        color,
-    );
+    if emphasize_program_glyph && primary && enabled {
+        glyph(
+            &p.with_clip_rect(r),
+            Rect::from_center_size(center, egui::Vec2::splat(21.0 * spring.scale)),
+            icon,
+            color,
+        );
+    } else {
+        glyph(
+            &p,
+            Rect::from_center_size(center, egui::Vec2::splat(18.0 * spring.scale)),
+            icon,
+            color,
+        );
+    }
     if !compact {
         p.text(
             r.center_bottom() - egui::vec2(0.0, 6.0),
@@ -1188,6 +1214,155 @@ mod tests {
                 assert_eq!(value.to_bits(), 0.115_f32.to_bits());
             }
         }
+    }
+
+    #[test]
+    fn program_glyph_is_larger_inside_the_exact_hit_and_rest_stays_flat() {
+        fn draw(
+            icon: Icon,
+            program: bool,
+            enabled: bool,
+            scale: f32,
+        ) -> (egui::Response, egui::FullOutput) {
+            let ctx = egui::Context::default();
+            configure(&ctx);
+            let mut raw = egui::RawInput::default();
+            raw.viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(scale);
+            let mut shown = None;
+            let out = ctx.run(raw, |ctx| {
+                assert_eq!(ctx.pixels_per_point(), scale);
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.add_enabled_ui(enabled, |ui| {
+                        shown = Some(if program {
+                            program_play_pause(ui, icon, "Воспроизвести / пауза")
+                        } else {
+                            icon_action(ui, icon, "Воспроизвести / пауза", true, true)
+                        });
+                    });
+                });
+            });
+            (shown.unwrap(), out)
+        }
+        let marks = |out: &egui::FullOutput| {
+            out.shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Path(path) if path.fill == PRIMARY_INK => {
+                        Some((s.shape.visual_bounding_rect(), s.clip_rect))
+                    }
+                    egui::Shape::LineSegment { stroke, .. } if stroke.color == PRIMARY_INK => {
+                        Some((s.shape.visual_bounding_rect(), s.clip_rect))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let face = |out: &egui::FullOutput| {
+            out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.fill == PRIMARY => Some(r.clone()),
+                _ => None,
+            })
+        };
+        for scale in [1.0, 1.5] {
+            for icon in [Icon::Play, Icon::Pause] {
+                let (old, legacy) = draw(icon, false, true, scale);
+                let (new, program) = draw(icon, true, true, scale);
+                assert_eq!((new.id, new.rect, new.sense), (old.id, old.rect, old.sense));
+                assert_eq!(new.rect.size(), egui::vec2(30.0, 26.0));
+                assert_eq!(new.sense, Sense::click());
+                let program_face = face(&program).unwrap();
+                assert_eq!(Some(&program_face), face(&legacy).as_ref());
+                assert_eq!(program_face.rect.size(), egui::Vec2::splat(26.0));
+                assert_eq!(
+                    (program_face.blur_width, program_face.stroke.width),
+                    (0.0, 0.0)
+                );
+                assert!(!program.shapes.iter().any(|s| matches!(&s.shape,
+                    egui::Shape::Rect(r) if r.blur_width > 0.0)));
+                let old_ink = marks(&legacy);
+                let new_ink = marks(&program);
+                let expect = if matches!(icon, Icon::Play) { 1 } else { 2 };
+                assert_eq!((old_ink.len(), new_ink.len()), (expect, expect));
+                for ((was, _), (now, clip)) in old_ink.into_iter().zip(new_ink) {
+                    assert!(now.height() > was.height());
+                    assert!(new.rect.contains_rect(now));
+                    assert_eq!(clip, new.rect);
+                }
+                let (_, old_disabled) = draw(icon, false, false, scale);
+                let (disabled, new_disabled) = draw(icon, true, false, scale);
+                assert!(!disabled.enabled());
+                assert_eq!(new_disabled.shapes, old_disabled.shapes);
+            }
+        }
+    }
+
+    #[test]
+    fn program_play_pause_keeps_real_release_enter_and_outside_cancel() {
+        use egui::{Event, Key, Modifiers, PointerButton};
+        let ctx = egui::Context::default();
+        configure(&ctx);
+        let draw = |t, events, focus, icon| {
+            let mut observed = None;
+            let _ = ctx.run(
+                egui::RawInput {
+                    time: Some(t),
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(240.0, 80.0),
+                    )),
+                    events,
+                    ..egui::RawInput::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let label = if matches!(icon, Icon::Play) {
+                            "Воспроизвести"
+                        } else {
+                            "Пауза"
+                        };
+                        let r = program_play_pause(ui, icon, label);
+                        if focus {
+                            r.request_focus();
+                        }
+                        observed = Some((r.id, r.rect, r.clicked(), r.is_pointer_button_down_on()));
+                    });
+                },
+            );
+            observed.unwrap()
+        };
+        let (id, rect, _, _) = draw(0.0, vec![], false, Icon::Play);
+        let at = rect.center();
+        let outside = egui::pos2(185.0, 65.0);
+        let pointer = |pos, pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        draw(0.1, vec![Event::PointerMoved(at)], false, Icon::Play);
+        let press = draw(0.2, vec![pointer(at, true)], false, Icon::Play);
+        assert!(press.3 && !press.2);
+        draw(0.3, vec![Event::PointerMoved(outside)], false, Icon::Play);
+        assert!(!draw(0.4, vec![pointer(outside, false)], false, Icon::Play).2);
+        draw(0.5, vec![Event::PointerMoved(at)], false, Icon::Play);
+        assert!(!draw(0.6, vec![pointer(at, true)], false, Icon::Play).2);
+        let release = draw(0.7, vec![pointer(at, false)], false, Icon::Play);
+        assert!(release.2 && !release.3);
+        let paused = draw(0.8, vec![], true, Icon::Pause);
+        assert_eq!((paused.0, paused.1, paused.2), (id, rect, false));
+        let enter = Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let key = draw(0.9, vec![enter], false, Icon::Pause);
+        assert_eq!((key.0, key.1, key.2), (id, rect, true));
+        assert!(!draw(1.0, vec![], false, Icon::Play).2);
     }
 
     #[test]

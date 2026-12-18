@@ -345,13 +345,13 @@ impl GlassView {
         }
     }
 
-    /// Call immediately after allocating the existing footer and before
-    /// drawing its existing controls. The clip is restricted even for the
-    /// shadow/antialiasing and the caller never supplies the image area.
-    pub(crate) fn paint_footer(&self, ui: &egui::Ui, footer_bounds: Rect, capsule: Rect) {
+    /// Paint only the existing transport's protective lane and only before
+    /// drawing its original controls. The caller budgets space separately
+    /// from Program, clock and trailing controls; this is not a layout hook.
+    pub(crate) fn paint_footer(&self, ui: &egui::Ui, paint_lane: Rect, capsule: Rect) {
         if self.context.as_ref() != Some(ui.ctx())
             || ui.ctx().viewport_id() != egui::ViewportId::ROOT
-            || !valid(footer_bounds)
+            || !valid(paint_lane)
             || !valid(capsule)
         {
             return;
@@ -359,12 +359,13 @@ impl GlassView {
         let Some(screen) = self.screen else {
             return;
         };
-        let clip = ui.clip_rect().intersect(footer_bounds).intersect(screen);
-        let face = capsule.intersect(clip);
-        if valid(clip) && valid(face) {
+        let clip = ui.clip_rect().intersect(paint_lane).intersect(screen);
+        // Never paint a partly cut face or reconstruct its corners against
+        // a clipped edge. The lane also clips the antialias fringe.
+        if valid(clip) && clip.contains_rect(capsule) {
             ui.painter()
                 .with_clip_rect(clip)
-                .add(self.pane(face, screen, GlassTier::Float));
+                .add(self.pane(capsule, screen, GlassTier::Float));
         }
     }
 
@@ -376,18 +377,6 @@ impl GlassView {
             GlassTier::Float => (rect.height() * 0.5).clamp(0.0, 24.0) as u8,
         });
         let mut shapes = Vec::with_capacity(4);
-        if tier == GlassTier::Float {
-            shapes.push(
-                Shadow {
-                    offset: [0, 2],
-                    blur: 6,
-                    spread: 0,
-                    color: Color32::from_rgba_unmultiplied(32, 55, 90, 20),
-                }
-                .as_shape(rect, radius)
-                .into(),
-            );
-        }
         if let Some((layers, layer)) = layers.zip(paint.layer) {
             shapes.push(
                 RectShape::filled(rect, radius, Color32::WHITE)
@@ -396,11 +385,17 @@ impl GlassView {
             );
         }
         shapes.push(RectShape::filled(rect, radius, glow_overlay(paint.tint_rgba)).into());
+        // A restrained Float keyline replaces its ambient shadow. This
+        // defines the face without painting over adjacent controls.
+        let keyline = match tier {
+            GlassTier::Frost => [255, 255, 255, 166],
+            GlassTier::Float => [164, 187, 220, 146],
+        };
         shapes.push(
             RectShape::stroke(
                 rect,
                 radius,
-                Stroke::new(1.0_f32, glow_overlay([255, 255, 255, 166])),
+                Stroke::new(1.0_f32, glow_overlay(keyline)),
                 StrokeKind::Inside,
             )
             .into(),

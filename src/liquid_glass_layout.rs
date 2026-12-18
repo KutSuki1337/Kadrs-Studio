@@ -425,6 +425,90 @@ pub(crate) fn partition_program_footer(
     })
 }
 
+/// Paint-only horizontal geometry in the existing Program control row.
+/// Translate at the row's origin and intersect both intervals with that
+/// same row. The clock rows, responsive layout and all widgets stay put.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ProgramCapsule {
+    pub face_x: Span,
+    pub clip_x: Span,
+}
+
+/// Center the visual Float plate on the unchanged transport reservation.
+/// Protect same-row clocks and trailing controls by the given logical
+/// distance (the host uses two physical pixels). An optional one-pixel
+/// antialias allowance is clipped to the same guarded interval. No
+/// horizontal overhang is required; unaudited layouts yield no capsule.
+pub(crate) fn program_transport_capsule(
+    layout: ProgramFooterLayout,
+    protect: f32,
+) -> Option<ProgramCapsule> {
+    let ProgramFooterLayout {
+        clocks,
+        transport,
+        trailing,
+        clock_placement,
+    } = layout;
+    let valid = |span: Span| bounded(span.start) && bounded(span.end) && span.end > span.start;
+    if !bounded(protect)
+        || protect == 0.0
+        || ![clocks, transport, trailing].into_iter().all(valid)
+        || clocks.start != 0.0
+        || transport.width() < MIN_ACTION_WIDTH
+        || trailing.width() < MIN_ACTION_WIDTH
+        || transport.end > trailing.start
+        || clocks.end > trailing.end
+    {
+        return None;
+    }
+
+    // Round toward the protected interval on a 1/1024pt grid. Inside our
+    // extent limit the grid points are f32-exact. At extreme fractional
+    // inputs this cannot round the clip back into protected text.
+    const GRID: f64 = 1024.0;
+    let protect = f64::from(protect);
+    let lo = if clock_placement == ClockPlacement::Inline {
+        let clock_end = f64::from(clocks.end);
+        ((clock_end + protect) * GRID)
+            .ceil()
+            .max((clock_end * GRID).floor() + 1.0)
+            / GRID
+    } else {
+        if clocks.end != trailing.end {
+            return None;
+        }
+        // The separate clock rows are above the host's control-row clip.
+        0.0
+    };
+    let trailing_start = f64::from(trailing.start);
+    let hi = ((trailing_start - protect) * GRID)
+        .floor()
+        .min((trailing_start * GRID).ceil() - 1.0)
+        / GRID;
+    let start = f64::from(transport.start);
+    let end = f64::from(transport.end);
+    if start < lo || end > hi {
+        return None;
+    }
+
+    const MAX_WING: f64 = 36.0;
+    let aa = protect * 0.5;
+    let free = (start - lo).min(hi - end);
+    let wing = (free - aa).clamp(0.0, MAX_WING);
+    let face_start = start - wing;
+    let face_end = end + wing;
+    Some(ProgramCapsule {
+        face_x: Span {
+            start: face_start as f32,
+            end: face_end as f32,
+        },
+        clip_x: Span {
+            start: (face_start - aa).max(lo) as f32,
+            end: (face_end + aa).min(hi) as f32,
+        },
+    })
+}
+
 /// Keep the existing timeline's preferred label width, expanding it only
 /// as much as needed for the largest measured *role* label. Arbitrary user
 /// names may still be shortened by the host. The existing text starts
@@ -1233,5 +1317,192 @@ mod inspector_slider_tests {
             }
         }
         eprintln!("{tested} fractional compact thresholds and bit-identical stock rail checks");
+    }
+}
+
+#[cfg(test)]
+mod transport_capsule_tests {
+    use super::*;
+
+    const D_COMPACT: ProgramFooterMeasure = ProgramFooterMeasure {
+        both_clocks: 192.0,
+        max_single_clock: 96.0,
+        transport: 107.0,
+        trailing: 103.0,
+        gap: 5.0,
+    };
+    const D_WIDE: ProgramFooterMeasure = ProgramFooterMeasure {
+        transport: 182.0,
+        trailing: 132.0,
+        ..D_COMPACT
+    };
+
+    fn valid(layout: ProgramFooterLayout, protect: f32, plate: ProgramCapsule) {
+        let x = plate.face_x;
+        let clip = plate.clip_x;
+        let center = layout.transport;
+        assert!(x.start <= center.start && x.end >= center.end);
+        assert!(x.start >= clip.start && x.end <= clip.end);
+        assert!(clip.start >= 0.0);
+        // Keep inequality checks on the exact represented f32 inputs in f64;
+        // testing with f32 differences could hide a rounded-in clip.
+        assert!(f64::from(clip.end) <= f64::from(layout.trailing.start) - f64::from(protect));
+        if layout.clock_placement == ClockPlacement::Inline {
+            assert!(f64::from(clip.start) >= f64::from(layout.clocks.end) + f64::from(protect));
+        }
+        let left = f64::from(center.start) - f64::from(x.start);
+        let right = f64::from(x.end) - f64::from(center.end);
+        assert!((left - right).abs() <= 0.002, "left={left} right={right}");
+        assert!((0.0..=36.001).contains(&left) && (0.0..=36.001).contains(&right));
+    }
+
+    #[test]
+    fn roomy_plate_widens_symmetrically_without_changing_original_control_size() {
+        let layout = partition_program_footer(829.0, D_WIDE).unwrap();
+        let plate = program_transport_capsule(layout, 2.0).unwrap();
+        valid(layout, 2.0, plate);
+        assert_eq!(
+            layout.transport,
+            Span {
+                start: 324.0,
+                end: 506.0
+            }
+        );
+        assert_eq!(
+            plate.face_x,
+            Span {
+                start: 288.0,
+                end: 542.0
+            }
+        );
+        assert_eq!(
+            plate.clip_x,
+            Span {
+                start: 287.0,
+                end: 543.0
+            }
+        );
+        assert_eq!(plate.face_x.width(), 254.0);
+    }
+
+    #[test]
+    fn compact_and_long_clocks_stay_in_their_existing_rows() {
+        let compact = partition_program_footer(466.0, D_COMPACT).unwrap();
+        let capsule = program_transport_capsule(compact, 2.0).unwrap();
+        valid(compact, 2.0, capsule);
+        assert_eq!(compact.clock_placement, ClockPlacement::Inline);
+        assert_eq!(
+            compact.transport,
+            Span {
+                start: 197.0,
+                end: 304.0
+            }
+        );
+        assert_eq!(
+            capsule.face_x,
+            Span {
+                start: 195.0,
+                end: 306.0
+            }
+        );
+        assert_eq!(capsule.clip_x.start, 194.0);
+
+        let long = ProgramFooterMeasure {
+            both_clocks: 260.0,
+            ..D_COMPACT
+        };
+        let minimum = partition_program_footer(215.0, long).unwrap();
+        let capsule = program_transport_capsule(minimum, 2.0).unwrap();
+        valid(minimum, 2.0, capsule);
+        assert_eq!(minimum.clock_placement, ClockPlacement::SeparateRows);
+        assert_eq!(minimum.transport, capsule.face_x);
+        assert_eq!(capsule.clip_x.start, 0.0);
+        assert_eq!(capsule.clip_x.end, 108.0);
+        let stacked = partition_program_footer(355.0, long).unwrap();
+        assert_eq!(stacked.clock_placement, ClockPlacement::OwnRow);
+        valid(
+            stacked,
+            2.0,
+            program_transport_capsule(stacked, 2.0).unwrap(),
+        );
+    }
+
+    #[test]
+    fn rejects_missing_or_inconsistent_reservations_instead_of_overpainting() {
+        let layout = partition_program_footer(466.0, D_COMPACT).unwrap();
+        for protect in [0.0, f32::NAN, f32::INFINITY, -1.0, 5.125, MAX_LAYOUT_POINTS] {
+            assert_eq!(program_transport_capsule(layout, protect), None);
+        }
+        for bad in [
+            ProgramFooterLayout {
+                clocks: Span {
+                    start: 0.0,
+                    end: layout.transport.start + 1.0,
+                },
+                ..layout
+            },
+            ProgramFooterLayout {
+                transport: Span {
+                    start: 203.0,
+                    end: layout.trailing.start + 0.5,
+                },
+                ..layout
+            },
+            ProgramFooterLayout {
+                trailing: Span {
+                    start: 360.0,
+                    end: f32::INFINITY,
+                },
+                ..layout
+            },
+            ProgramFooterLayout {
+                trailing: Span {
+                    start: 360.0,
+                    end: 360.0,
+                },
+                ..layout
+            },
+            ProgramFooterLayout {
+                clock_placement: ClockPlacement::OwnRow,
+                ..layout
+            },
+        ] {
+            assert_eq!(program_transport_capsule(bad, 2.0), None);
+        }
+    }
+
+    #[test]
+    fn fractional_guards_and_long_labels_preserve_untouched_compact_and_wide_slots() {
+        let mut cases = 0;
+        for whole in 290..1500 {
+            for substep in 0..4 {
+                let w = whole as f32 + substep as f32 * 0.127;
+                let standard = if w >= 530.0 { D_WIDE } else { D_COMPACT };
+                let layout = partition_program_footer(
+                    w,
+                    ProgramFooterMeasure {
+                        both_clocks: 176.0 + (whole % 78) as f32 * 1.319,
+                        trailing: standard.trailing + (whole % 10) as f32,
+                        ..standard
+                    },
+                )
+                .unwrap();
+                for protect in [1.0, 2.0 / 1.5, 2.0, 2.0 / 0.75] {
+                    valid(
+                        layout,
+                        protect,
+                        program_transport_capsule(layout, protect).unwrap(),
+                    );
+                    cases += 1;
+                }
+            }
+        }
+        let max = partition_program_footer(MAX_LAYOUT_POINTS, D_WIDE).unwrap();
+        for guard in [f32::MIN_POSITIVE, 2.0 / 1.75, 38.125, 128.0] {
+            valid(max, guard, program_transport_capsule(max, guard).unwrap());
+        }
+        eprintln!(
+            "{cases} same-row geometric cases across fractional widths/scales; no native DPI claim"
+        );
     }
 }

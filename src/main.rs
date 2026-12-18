@@ -4028,8 +4028,6 @@ impl Studio {
                 egui::pos2(r.left() + span.end, r.bottom()))
         };
         let center = layout.as_ref().map_or(fallback_center, |s| span_rect(s.transport, row));
-        self.glass_view
-            .paint_footer(ui, bar, center.expand2(egui::vec2(6.0, 0.0)).intersect(bar));
         let clock_row = if clock_height > 0.0 {
             Rect::from_min_max(bar.min, egui::pos2(bar.right(), row.top()))
         } else { row };
@@ -4037,6 +4035,18 @@ impl Studio {
         let right = layout.as_ref().map_or_else(
             || Rect::from_min_max(egui::pos2(center.right() + 3.0, row.top()), row.max),
             |s| span_rect(s.trailing, row));
+        // A decoration only: stay on the original transport row, behind
+        // the unchanged controls, and keep two physical pixels clear of
+        // the measured timecode and quality/fullscreen reservations.
+        if let Some(capsule) = layout.and_then(|footer| {
+            liquid_glass_layout::program_transport_capsule(
+                footer, 2.0 / ui.ctx().pixels_per_point(),
+            )
+        }) {
+            self.glass_view.paint_footer(
+                ui, span_rect(capsule.clip_x, row), span_rect(capsule.face_x, row),
+            );
+        }
         ui.scope_builder(
             egui::UiBuilder::new()
                 .max_rect(left)
@@ -4081,7 +4091,7 @@ impl Studio {
                         {
                             self.step_program(-1);
                         }
-                        if design::icon_action(
+                        if design::program_play_pause(
                             ui,
                             if playing { Icon::Pause } else { Icon::Play },
                             if playing {
@@ -4089,8 +4099,6 @@ impl Studio {
                             } else {
                                 "Воспроизвести"
                             },
-                            true,
-                            true,
                         )
                         .clicked()
                         {
