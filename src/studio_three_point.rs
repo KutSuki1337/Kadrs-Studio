@@ -1,0 +1,1535 @@
+//! Native V1 three-point edits. Independent Source pixels never participate in Program playback.
+use super::*;
+use kadrs::{
+    three_point::{OverwriteOutcome, OverwritePlan},
+    three_point_insert::{InsertOutcome, InsertPlan},
+    three_point_insert_proof::InsertProof,
+    three_point_source::{SourceProof, SourceStill},
+};
+
+use std::ops::Range;
+
+const POLL: Duration = Duration::from_millis(120);
+const RESEAL: Duration = Duration::from_millis(700);
+
+#[derive(Default)]
+pub(super) struct ThreePointUi {
+    view: Option<View>,
+    worker: Option<Worker>,
+    next_session: u64,
+}
+impl ThreePointUi {
+    fn cancel(&self) {
+        if let Some(worker) = &self.worker {
+            worker.cancel.store(true, Ordering::Release);
+        }
+    }
+
+    fn close(&mut self) {
+        self.cancel();
+        // Keep the worker until polled, including across rapid New/Open.
+        self.view = None;
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct SourceScope {
+    session: u64,
+    project: Option<PathBuf>,
+    bin: usize,
+    media: Media,
+    fps: u32,
+}
+impl SourceScope {
+    fn matches(&self, studio: &Studio) -> bool {
+        self.project == studio.file
+            && studio.bin_selection == Some(self.bin)
+            && studio.cut.native_v1.is_some()
+            && studio.cut.base.fps == self.fps
+            && matches!(studio.assets.get(self.bin), Some(Asset::Video(media)) if media == &self.media)
+    }
+}
+
+/// A real accepted paused Program image, not the floating-point ruler location.
+#[derive(Clone, PartialEq)]
+struct ProgramPoint {
+    rev: u64,
+    target: u64,
+    frame: u64,
+    at_ms: u64,
+    clock: ProgramClock,
+    bake: PathBuf,
+    quality: PreviewQuality,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkKind {
+    VerifySource,
+    SourceFrame(u64),
+    Check,
+}
+struct Worker {
+    session: u64,
+    generation: u64,
+    kind: WorkKind,
+    cancel: Arc<AtomicBool>,
+    rx: mpsc::Receiver<Result<Outcome>>,
+    started: Instant,
+}
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+enum Outcome {
+    Source(Arc<SourceProof>, SourceStill),
+    Frame(SourceStill),
+    Checked(Box<Checked>, SourceStill),
+}
+
+struct SourceImage {
+    frame: u64,
+    pts: i64,
+    tb_num: u32,
+    tb_den: u32,
+    texture: egui::TextureHandle,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    Overwrite,
+    Insert,
+}
+
+impl Mode {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Overwrite => "Источник · трёхточечная замена",
+            Self::Insert => "Источник · трёхточечная вставка",
+        }
+    }
+
+    fn check_label(self) -> &'static str {
+        match self {
+            Self::Overwrite => "Проверить замену",
+            Self::Insert => "Проверить вставку",
+        }
+    }
+
+    fn apply_label(self) -> &'static str {
+        match self {
+            Self::Overwrite => "Применить замену",
+            Self::Insert => "Применить вставку",
+        }
+    }
+
+    fn refused(self) -> &'static str {
+        match self {
+            Self::Overwrite => "Замена недоступна",
+            Self::Insert => "Вставка недоступна",
+        }
+    }
+
+    fn unprepared(self) -> &'static str {
+        match self {
+            Self::Overwrite => "Замена не подготовлена",
+            Self::Insert => "Вставка не подготовлена",
+        }
+    }
+
+    fn match_help(self) -> &'static str {
+        match self {
+            Self::Overwrite => "Зафиксируйте IN и OUT источника (OUT не входит в замену) и показанный кадр Program для IN.",
+            Self::Insert => "Зафиксируйте IN и OUT источника и показанный кадр Program на стыке перед правым V1.",
+        }
+    }
+}
+
+enum Plan {
+    Overwrite(OverwritePlan),
+    Insert(InsertPlan),
+}
+
+impl Plan {
+    fn build(
+        mode: Mode,
+        cut: &Timeline,
+        point: &ProgramPoint,
+        media: &Media,
+        (start, end): (u64, u64),
+    ) -> Result<Self> {
+        Ok(match mode {
+            Mode::Overwrite => Self::Overwrite(OverwritePlan::new(
+                cut,
+                point.target,
+                media,
+                start,
+                end,
+                point.frame,
+            )?),
+            Mode::Insert => Self::Insert(InsertPlan::new(
+                cut,
+                point.target,
+                media,
+                start,
+                end,
+                point.frame,
+            )?),
+        })
+    }
+
+    fn verify(
+        self,
+        tools: &MediaTools,
+        source: Arc<SourceProof>,
+        point: &ProgramPoint,
+        cancel: &AtomicBool,
+    ) -> Result<CheckedEdit> {
+        Ok(match self {
+            Self::Overwrite(plan) => {
+                source.revalidate(plan.incoming_media())?;
+                let target = SourceProof::verify(tools, plan.target_media(), plan.fps(), cancel)?;
+                if source.same_file(&target)? {
+                    bail!("Выберите другой оригинал: источник и цель указывают на один файл.");
+                }
+                if plan.source_range().end > source.frame_count()
+                    || plan.target_range().end > point.clock.frames()
+                {
+                    bail!("Доказанный диапазон не совпадает с текущим источником или программой.");
+                }
+                CheckedEdit::Overwrite {
+                    plan,
+                    source,
+                    target,
+                }
+            }
+            Self::Insert(plan) => {
+                if plan.program_end_before() != point.clock.frames() {
+                    bail!("Текущий декодированный Program не совпадает с длиной нативного V1. Пересчитайте просмотр.");
+                }
+                let proof = InsertProof::verify(tools, &plan, &source, cancel)?;
+                CheckedEdit::Insert { plan, proof }
+            }
+        })
+    }
+}
+
+enum CheckedEdit {
+    Overwrite {
+        plan: OverwritePlan,
+        source: Arc<SourceProof>,
+        target: SourceProof,
+    },
+    Insert {
+        plan: InsertPlan,
+        proof: InsertProof,
+    },
+}
+
+enum Applied {
+    Overwrite(OverwriteOutcome),
+    Insert(InsertOutcome),
+}
+
+impl CheckedEdit {
+    fn source(&self) -> &SourceProof {
+        match self {
+            Self::Overwrite { source, .. } => source,
+            Self::Insert { proof, .. } => &proof.incoming,
+        }
+    }
+
+    fn source_range(&self) -> Range<u64> {
+        match self {
+            Self::Overwrite { plan, .. } => plan.source_range(),
+            Self::Insert { plan, .. } => plan.source_range(),
+        }
+    }
+
+    fn matches(&self, fresh: &Plan) -> bool {
+        match (self, fresh) {
+            (Self::Overwrite { plan, .. }, Plan::Overwrite(fresh)) => plan == fresh,
+            (Self::Insert { plan, .. }, Plan::Insert(fresh)) => plan == fresh,
+            _ => false,
+        }
+    }
+
+    fn revalidate(&self) -> Result<()> {
+        match self {
+            Self::Overwrite {
+                plan,
+                source,
+                target,
+            } => {
+                source.revalidate(plan.incoming_media())?;
+                target.revalidate(plan.target_media())?;
+            }
+            Self::Insert { plan, proof } => {
+                proof.incoming.revalidate(plan.incoming_media())?;
+                proof.left.revalidate(plan.left_media())?;
+                proof.right.revalidate(plan.right_media())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn apply(&self, cut: &mut Timeline) -> Result<Applied> {
+        Ok(match self {
+            Self::Overwrite {
+                plan,
+                source,
+                target,
+            } => Applied::Overwrite(plan.apply(cut, source, target)?),
+            Self::Insert { plan, proof } => {
+                Applied::Insert(plan.apply(cut, &proof.incoming, &proof.left, &proof.right)?)
+            }
+        })
+    }
+}
+
+struct Checked {
+    edit: CheckedEdit,
+    point: ProgramPoint,
+}
+
+struct View {
+    scope: SourceScope,
+    mode: Mode,
+    generation: u64,
+    proof: Option<Arc<SourceProof>>,
+    still: Option<SourceImage>,
+    ordinal: u64,
+    next_frame: bool,
+    marks: SourceMarks,
+    program: Option<ProgramPoint>,
+    checked: Option<Box<Checked>>,
+    status: Option<(String, bool)>,
+    resealed: Instant,
+}
+
+/// Marking a source point is only possible on a still that belongs to the selected ordinal;
+/// EOF is separate and comes exclusively from the verified frame count.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SourceMarks {
+    input: Option<u64>,
+    output: Option<u64>,
+}
+impl SourceMarks {
+    fn range(self, count: u64) -> Option<(u64, u64)> {
+        let (start, end) = (self.input?, self.output?);
+        (start < end && end <= count).then_some((start, end))
+    }
+}
+fn accepted_source_frame(requested: u64, displayed: Option<u64>) -> Option<u64> {
+    (displayed == Some(requested)).then_some(requested)
+}
+
+impl View {
+    fn accepted_source_frame(&self) -> Option<u64> {
+        accepted_source_frame(self.ordinal, self.still.as_ref().map(|still| still.frame))
+    }
+
+    fn set_status(&mut self, text: impl Into<String>) {
+        self.status = Some((text.into(), false));
+    }
+
+    fn fail(&mut self, text: impl Into<String>) {
+        self.status = Some((text.into(), true));
+    }
+
+    fn invalidate_check(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.checked = None;
+    }
+
+    fn set_mode(&mut self, mode: Mode) -> bool {
+        if self.mode == mode {
+            return false;
+        }
+        self.mode = mode;
+        self.checked = None;
+        self.program = None;
+        self.status = None;
+        true
+    }
+
+    fn reset_source(&mut self) {
+        self.invalidate_check();
+        self.proof = None;
+        self.still = None;
+        self.marks = SourceMarks::default();
+        self.next_frame = false;
+        self.ordinal = 0;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Mode(Mode),
+    GoToSeam(u64),
+    RejectPreview,
+    Verify,
+    Frame(u64),
+    SourceIn,
+    SourceOut,
+    SourceEof,
+    ProgramIn,
+    Check,
+    Apply,
+    Stop,
+    Close,
+}
+
+impl Studio {
+    pub(super) fn three_point_entry_refusal(&self, media: &Media) -> Option<&'static str> {
+        if self.cut.native_v1.is_none() {
+            return Some("Сначала включите точные кадры через «Точный монтаж V1». Эта команда не переключает режим.");
+        }
+        if !matches!(self.cut.base.fps, 24 | 60 | 120) {
+            return Some("Трёхточечный монтаж доступен при 24, 60 или 120 кадрах/с.");
+        }
+        if !media.path.is_absolute()
+            || !media
+                .path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("mp4") || ext.eq_ignore_ascii_case("mov")
+                })
+        {
+            return Some("Выберите отдельный локальный MP4/MOV из медиатеки.");
+        }
+        None
+    }
+
+    fn three_point_program(&self) -> Option<ProgramPoint> {
+        let Some(Selection::Video(target)) = self.choice else {
+            return None;
+        };
+        if self.cut.native_v1.is_none()
+            || self.stream.is_some()
+            || self.autoplay
+            || self.program_texture().is_none()
+            || !self.cut.base.clips.iter().any(|clip| clip.id == target)
+        {
+            return None;
+        }
+        let draft = self.program_draft()?;
+        let (rev, frame) = self.paused_goal()?;
+        if draft.clock.fps() != self.cut.base.fps || draft.proxy_clips != 0 || !draft.native {
+            return None;
+        }
+        Some(ProgramPoint {
+            rev,
+            target,
+            frame,
+            at_ms: self.at,
+            clock: draft.clock,
+            bake: draft.media.path.clone(),
+            quality: self.preview_quality,
+        })
+    }
+
+    fn three_point_allowed(&self) -> bool {
+        self.pending.is_none() && !self.closing && !self.exiting && !self.recovery_blocks_editor()
+    }
+
+    pub(super) fn three_point_open(&mut self, media: Media, mode: Mode, ctx: &egui::Context) {
+        if let Some(reason) = self.three_point_entry_refusal(&media) {
+            self.err(reason);
+            return;
+        }
+        let Some(bin) = self.bin_selection.filter(|&bin| {
+            matches!(self.assets.get(bin), Some(Asset::Video(selected)) if selected == &media)
+        }) else {
+            self.err("Сначала выберите исходник в медиатеке.");
+            return;
+        };
+        if !self.three_point_allowed() {
+            return;
+        }
+        if self
+            .three_point
+            .view
+            .as_ref()
+            .is_some_and(|view| view.scope.matches(self) && view.scope.media == media)
+        {
+            self.three_point_set_mode(mode);
+            ctx.request_repaint();
+            return;
+        }
+        self.three_point_close();
+        self.three_point.next_session = self.three_point.next_session.wrapping_add(1);
+        self.three_point.view = Some(View {
+            scope: SourceScope {
+                session: self.three_point.next_session,
+                project: self.file.clone(),
+                bin,
+                media,
+                fps: self.cut.base.fps,
+            },
+            mode,
+            generation: 0,
+            proof: None,
+            still: None,
+            ordinal: 0,
+            next_frame: false,
+            marks: SourceMarks::default(),
+            program: None,
+            checked: None,
+            status: None,
+            resealed: Instant::now(),
+        });
+        if !self.three_point_busy() {
+            self.three_point_verify_source(ctx);
+        } else if let Some(view) = self.three_point.view.as_mut() {
+            view.set_status("Предыдущая работа отменяется. Затем нажмите «Проверить исходник».");
+        }
+        ctx.request_repaint();
+    }
+
+    fn three_point_set_mode(&mut self, mode: Mode) {
+        let checking = self
+            .three_point
+            .worker
+            .as_ref()
+            .is_some_and(|worker| worker.kind == WorkKind::Check);
+        if let Some(view) = self.three_point.view.as_mut() {
+            if view.set_mode(mode) && checking {
+                view.invalidate_check();
+                self.three_point.cancel();
+            }
+        }
+    }
+
+    pub(super) fn three_point_close(&mut self) {
+        self.three_point.close();
+    }
+
+    pub(super) fn three_point_busy(&self) -> bool {
+        self.three_point.worker.is_some()
+    }
+
+    pub(super) fn three_point_tick(&mut self, ctx: &egui::Context) {
+        self.three_point_sync();
+        // Always retire the sole worker, even during project switch or shutdown.
+        let result =
+            self.three_point
+                .worker
+                .as_ref()
+                .and_then(|worker| match worker.rx.try_recv() {
+                    Ok(result) => Some(result),
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        Some(Err(anyhow::anyhow!("Проверка завершилась без результата.")))
+                    }
+                    Err(mpsc::TryRecvError::Empty) => None,
+                });
+        if let Some(result) = result {
+            if let Some(worker) = self.three_point.worker.take() {
+                let current = self.three_point.view.as_ref().is_some_and(|view| {
+                    worker.session == view.scope.session
+                        && worker.generation == view.generation
+                        && !worker.cancel.load(Ordering::Acquire)
+                });
+                if current {
+                    self.three_point_receive(ctx, worker.kind, result);
+                }
+            }
+        }
+        if !self.three_point_busy()
+            && self
+                .three_point
+                .view
+                .as_ref()
+                .is_some_and(|view| view.next_frame)
+        {
+            self.three_point_schedule_frame(ctx);
+        }
+        if let Some(view) = self.three_point.view.as_mut() {
+            if self.three_point.worker.is_none() && view.resealed.elapsed() >= RESEAL {
+                view.resealed = Instant::now();
+                if view
+                    .proof
+                    .as_ref()
+                    .is_some_and(|proof| proof.revalidate(&view.scope.media).is_err())
+                {
+                    view.reset_source();
+                    view.fail("Файл источника изменился или исчез. Укажите точки снова после проверки исходника.");
+                } else if view.mode == Mode::Insert
+                    && view
+                        .checked
+                        .as_ref()
+                        .is_some_and(|checked| checked.edit.revalidate().is_err())
+                {
+                    view.invalidate_check();
+                    view.program = None;
+                    view.fail("Один из оригиналов на стыке изменился. Обновите просмотр Program и проверьте вставку заново.");
+                }
+            }
+        }
+        if self.three_point_busy() {
+            ctx.request_repaint_after(POLL);
+        } else if self.three_point.view.is_some() {
+            ctx.request_repaint_after(RESEAL);
+        }
+    }
+
+    fn three_point_sync(&mut self) {
+        let Some(view) = self.three_point.view.as_ref() else {
+            return;
+        };
+        if !self.three_point_allowed() || !view.scope.matches(self) {
+            self.three_point_close();
+            return;
+        }
+        // Capture belongs to a precise source Program, selection and raw ruler position.
+        // Clicking a different frame, starting playback or any edit releases it, never
+        // substituting a freshly decoded frame as the user's confirmed point.
+        let current = self.three_point_program();
+        let checking = self
+            .three_point
+            .worker
+            .as_ref()
+            .is_some_and(|worker| worker.kind == WorkKind::Check);
+        if let Some(view) = self.three_point.view.as_mut() {
+            if view
+                .program
+                .as_ref()
+                .is_some_and(|point| current.as_ref() != Some(point))
+            {
+                view.program = None;
+                view.checked = None;
+                if checking {
+                    view.invalidate_check();
+                    self.three_point.cancel();
+                }
+                if let Some(view) = self.three_point.view.as_mut() {
+                    view.set_status("Кадр Program, цель или проект изменились. Возьмите Program IN и проверьте снова.");
+                }
+            }
+        }
+    }
+
+    fn three_point_receive(
+        &mut self,
+        ctx: &egui::Context,
+        kind: WorkKind,
+        result: Result<Outcome>,
+    ) {
+        let Some(view) = self.three_point.view.as_mut() else {
+            return;
+        };
+        match (kind, result) {
+            (WorkKind::VerifySource, Ok(Outcome::Source(proof, still))) => {
+                match source_image(ctx, still, 0) {
+                    Ok(image) => {
+                        view.proof = Some(proof);
+                        view.still = Some(image);
+                        view.resealed = Instant::now();
+                        view.status = None;
+                    }
+                    Err(error) => view.fail(format!("{error:#}")),
+                }
+            }
+            (WorkKind::SourceFrame(expected), Ok(Outcome::Frame(still))) => {
+                match source_image(ctx, still, expected) {
+                    Ok(image) => {
+                        view.still = Some(image);
+                        view.resealed = Instant::now();
+                        view.status = None;
+                    }
+                    Err(error) => view.fail(format!("{error:#}")),
+                }
+            }
+            (WorkKind::Check, Ok(Outcome::Checked(checked, still))) => {
+                let source_in = checked.edit.source_range().start;
+                match source_image(ctx, still, source_in) {
+                    Ok(image) => {
+                        view.ordinal = source_in;
+                        view.still = Some(image);
+                        view.checked = Some(checked);
+                        view.resealed = Instant::now();
+                        view.set_status("Проверено. Монтаж пока не изменён.");
+                    }
+                    Err(error) => view.fail(format!("{error:#}")),
+                }
+            }
+            (WorkKind::VerifySource, Err(error)) => {
+                view.fail(format!("Исходник не подтверждён: {error:#}"));
+            }
+            (WorkKind::SourceFrame(_), Err(error)) => {
+                view.fail(format!("Кадр источника недоступен: {error:#}"));
+            }
+            (WorkKind::Check, Err(error)) => {
+                view.fail(format!("{}: {error:#}", view.mode.unprepared()));
+            }
+            _ => view.fail("Неверный результат проверки. Повторите действие."),
+        }
+    }
+
+    fn three_point_spawn(
+        &mut self,
+        ctx: &egui::Context,
+        kind: WorkKind,
+        run: impl FnOnce(MediaTools, &AtomicBool) -> Result<Outcome> + Send + 'static,
+    ) {
+        if self.three_point_busy() || !self.three_point_allowed() {
+            return;
+        }
+        let tools = self.tools();
+        let Some(view) = self.three_point.view.as_mut() else {
+            return;
+        };
+        let tools = match tools {
+            Ok(tools) => tools,
+            Err(error) => {
+                view.fail(format!("Инструменты чтения недоступны: {error:#}"));
+                return;
+            }
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let worker_cancel = Arc::clone(&cancel);
+        let repaint = ctx.clone();
+        let started = Instant::now();
+        match thread::Builder::new()
+            .name("kadrs-three-point".into())
+            .spawn(move || {
+                let result = if worker_cancel.load(Ordering::Acquire) {
+                    Err(anyhow::anyhow!("Проверка отменена."))
+                } else {
+                    run(tools, &worker_cancel)
+                };
+                let _ = tx.send(result);
+                repaint.request_repaint();
+            }) {
+            Ok(_) => {
+                self.three_point.worker = Some(Worker {
+                    session: view.scope.session,
+                    generation: view.generation,
+                    kind,
+                    cancel,
+                    rx,
+                    started,
+                });
+                ctx.request_repaint_after(POLL);
+            }
+            Err(error) => view.fail(format!("Не удалось начать проверку: {error}")),
+        }
+    }
+
+    fn three_point_verify_source(&mut self, ctx: &egui::Context) {
+        if self.three_point_busy() {
+            return;
+        }
+        let Some(view) = self.three_point.view.as_mut() else {
+            return;
+        };
+        view.reset_source();
+        view.status = None;
+        let media = view.scope.media.clone();
+        let fps = view.scope.fps;
+        self.three_point_spawn(ctx, WorkKind::VerifySource, move |tools, cancel| {
+            let proof = Arc::new(SourceProof::verify(&tools, &media, fps, cancel)?);
+            let still = proof.read_frame(&tools, 0, cancel)?;
+            Ok(Outcome::Source(proof, still))
+        });
+    }
+
+    fn three_point_schedule_frame(&mut self, ctx: &egui::Context) {
+        let Some(view) = self.three_point.view.as_mut() else {
+            return;
+        };
+        view.next_frame = false;
+        let Some(proof) = view.proof.clone() else {
+            return;
+        };
+        let ordinal = view.ordinal;
+        self.three_point_spawn(ctx, WorkKind::SourceFrame(ordinal), move |tools, cancel| {
+            Ok(Outcome::Frame(proof.read_frame(&tools, ordinal, cancel)?))
+        });
+    }
+
+    fn three_point_check(&mut self, ctx: &egui::Context) {
+        if self.three_point_busy() {
+            return;
+        }
+        let current = self.three_point_program();
+        let Some(view) = self.three_point.view.as_mut() else {
+            return;
+        };
+        let (Some(proof), Some(point)) = (view.proof.clone(), view.program.clone()) else {
+            return;
+        };
+        if current.as_ref() != Some(&point) {
+            view.program = None;
+            view.fail("Текущий кадр Program не совпадает. Снова возьмите Program IN.");
+            return;
+        }
+        let Some(bounds) = view.marks.range(proof.frame_count()) else {
+            view.fail("Укажите обе точки источника: IN должен быть раньше OUT.");
+            return;
+        };
+        view.invalidate_check();
+        view.status = None;
+        let plan = match Plan::build(view.mode, &self.cut, &point, &view.scope.media, bounds) {
+            Ok(plan) => plan,
+            Err(error) => {
+                view.fail(format!("{}: {error:#}", view.mode.refused()));
+                return;
+            }
+        };
+        let mut candidate = self.cut.clone();
+        self.three_point_spawn(ctx, WorkKind::Check, move |tools, cancel| {
+            let edit = plan.verify(&tools, proof, &point, cancel)?;
+            if cancel.load(Ordering::Acquire) {
+                bail!("Проверка отменена.");
+            }
+            // Exercise the same atomic model on a detached, exact candidate.
+            edit.apply(&mut candidate)?;
+            ensure_repair_fixed_point(&candidate)?;
+            let still = edit.source().read_frame(&tools, bounds.0, cancel)?;
+            edit.revalidate()?;
+            if cancel.load(Ordering::Acquire) {
+                bail!("Проверка отменена.");
+            }
+            Ok(Outcome::Checked(Box::new(Checked { edit, point }), still))
+        });
+    }
+
+    fn three_point_apply(&mut self) {
+        if self.three_point_busy() || !self.three_point_allowed() {
+            return;
+        }
+        let current = self.three_point_program();
+        let Some(view) = self.three_point.view.as_mut() else {
+            return;
+        };
+        let Some(checked) = view.checked.take() else {
+            return;
+        };
+        let Some(bounds) = view.marks.range(checked.edit.source().frame_count()) else {
+            view.fail("Точки источника изменились. Проверьте диапазон снова.");
+            return;
+        };
+        let reconstructed = Plan::build(
+            view.mode,
+            &self.cut,
+            &checked.point,
+            &view.scope.media,
+            bounds,
+        );
+        if current.as_ref() != Some(&checked.point)
+            || !reconstructed
+                .as_ref()
+                .is_ok_and(|fresh| checked.edit.matches(fresh))
+        {
+            view.fail("Проверка устарела. Проверьте точки и выполните проверку заново.");
+            return;
+        }
+        let changed = self.mutate(|timeline| {
+            let output = checked.edit.apply(timeline)?;
+            // Ordinary Studio repair must not change anything beyond the verified candidate.
+            ensure_repair_fixed_point(timeline)?;
+            Ok(output)
+        });
+        if let Some(outcome) = changed {
+            let (id, message) = match outcome {
+                Applied::Overwrite(outcome) => (
+                    outcome.replacement_id,
+                    format!(
+                        "Заменено в V1: #{} · вставка #{} · #{}. Отмена: Ctrl+Z.",
+                        outcome.left_id, outcome.replacement_id, outcome.right_id
+                    ),
+                ),
+                Applied::Insert(outcome) => (
+                    outcome.inserted_id,
+                    format!(
+                        "Вставка #{} в V1; следующие клипы сдвинуты. Отмена: Ctrl+Z.",
+                        outcome.inserted_id
+                    ),
+                ),
+            };
+            self.select(Selection::Video(id));
+            self.three_point_close();
+            self.note(message);
+        } else if let Some(view) = self.three_point.view.as_mut() {
+            view.fail(format!("Монтаж не изменён: {}", self.note.0));
+        }
+    }
+
+    fn three_point_action(&mut self, ctx: &egui::Context, action: Action) {
+        if action == Action::Close {
+            self.three_point_close();
+            return;
+        }
+        self.three_point_sync();
+        if self.three_point.view.is_none() {
+            return;
+        }
+        if let Action::Mode(mode) = action {
+            self.three_point_set_mode(mode);
+            ctx.request_repaint();
+            return;
+        }
+        if action == Action::RejectPreview {
+            if let Some(view) = self.three_point.view.as_mut() {
+                view.invalidate_check();
+                view.set_status("Просмотр отклонён. Монтаж не изменён.");
+            }
+            ctx.request_repaint();
+            return;
+        }
+        if let Action::GoToSeam(frame) = action {
+            if self
+                .three_point
+                .view
+                .as_ref()
+                .is_some_and(|view| view.mode == Mode::Insert)
+                && insert_seam(&self.cut, self.choice) == Ok(frame)
+            {
+                if let Some(clock) = self
+                    .program_draft()
+                    .map(|draft| draft.clock)
+                    .filter(|clock| frame < clock.frames())
+                {
+                    self.seek(clock.ms_for_frame(frame));
+                    self.three_point_sync();
+                    ctx.request_repaint();
+                }
+            }
+            return;
+        }
+        if action == Action::Stop {
+            self.three_point.cancel();
+            if let Some(view) = self.three_point.view.as_mut() {
+                view.invalidate_check();
+                view.next_frame = false;
+                view.set_status("Проверка отменена. Монтаж не изменён.");
+            }
+            return;
+        }
+        if action == Action::Verify {
+            self.three_point_verify_source(ctx);
+            return;
+        }
+        if action == Action::Check {
+            self.three_point_check(ctx);
+            return;
+        }
+        if action == Action::Apply {
+            self.three_point_apply();
+            return;
+        }
+        let program = (action == Action::ProgramIn)
+            .then(|| self.three_point_program())
+            .flatten();
+        let Some(view) = self.three_point.view.as_mut() else {
+            return;
+        };
+        if view.mode == Mode::Insert
+            && program
+                .as_ref()
+                .is_some_and(|point| insert_seam(&self.cut, self.choice) != Ok(point.frame))
+        {
+            view.fail("Дождитесь показанного Program кадра на точном стыке перед правым V1.");
+            return;
+        }
+        let Some(proof) = view.proof.as_ref() else {
+            return;
+        };
+        let count = proof.frame_count();
+        match action {
+            Action::Frame(frame) if frame < count => {
+                if frame != view.ordinal || view.accepted_source_frame().is_none() {
+                    view.ordinal = frame;
+                    view.still = None;
+                    view.invalidate_check();
+                    view.next_frame = true;
+                    view.status = None;
+                    self.three_point.cancel();
+                    if !self.three_point_busy() {
+                        self.three_point_schedule_frame(ctx);
+                    }
+                }
+            }
+            Action::SourceIn | Action::SourceOut | Action::SourceEof => {
+                let value = if action == Action::SourceEof {
+                    Some(count)
+                } else {
+                    view.accepted_source_frame()
+                };
+                if let Some(value) = value {
+                    let old = view.marks;
+                    if action == Action::SourceIn {
+                        view.marks.input = Some(value);
+                    } else {
+                        view.marks.output = Some(value);
+                    }
+                    if view.marks != old {
+                        let cancel_check = self
+                            .three_point
+                            .worker
+                            .as_ref()
+                            .is_some_and(|worker| worker.kind == WorkKind::Check);
+                        // Do not discard an unrelated read of an adjacent source frame (EOF may
+                        // be set while its pixels are pending).
+                        if cancel_check {
+                            view.invalidate_check();
+                        } else {
+                            view.checked = None;
+                        }
+                        view.status = None;
+                        if cancel_check {
+                            self.three_point.cancel();
+                        }
+                    }
+                }
+            }
+            Action::ProgramIn => {
+                if let Some(program) = program {
+                    if view.program.as_ref() != Some(&program) {
+                        let cancel_check = self
+                            .three_point
+                            .worker
+                            .as_ref()
+                            .is_some_and(|worker| worker.kind == WorkKind::Check);
+                        if cancel_check {
+                            view.invalidate_check();
+                        } else {
+                            view.checked = None;
+                        }
+                        view.program = Some(program);
+                        view.status = None;
+                        if cancel_check {
+                            self.three_point.cancel();
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        ctx.request_repaint();
+    }
+
+    pub(super) fn three_point_window(&mut self, ctx: &egui::Context) {
+        self.three_point_sync();
+        let Some(view) = self.three_point.view.as_ref() else {
+            return;
+        };
+        let current = self.three_point_program();
+        let selected = match self.choice {
+            Some(Selection::Video(id)) => self.cut.base.clips.iter().find(|clip| clip.id == id),
+            _ => None,
+        };
+        let worker = self.three_point.worker.as_ref();
+        let insert = view.mode == Mode::Insert;
+        let seam = insert_seam(&self.cut, self.choice);
+        let ready_insert = view
+            .checked
+            .as_ref()
+            .and_then(|checked| match &checked.edit {
+                CheckedEdit::Insert { plan, .. } => Some(plan),
+                CheckedEdit::Overwrite { .. } => None,
+            });
+        let capture_ready = current
+            .as_ref()
+            .is_some_and(|point| !insert || seam == Ok(point.frame));
+        let can_go_to_seam = seam.ok().is_some_and(|frame| {
+            self.program_draft()
+                .is_some_and(|draft| frame < draft.clock.frames())
+        });
+        let screen = ctx.screen_rect();
+        let width = (screen.width() * 0.41).clamp(360.0, 526.0);
+        let height = (screen.height() - design::layout(screen.size()).timeline_height - 125.0)
+            .clamp(166.0, 350.0);
+        let mut open = true;
+        let action = egui::Window::new(view.mode.title())
+            .id(egui::Id::new("kadrs54.overwrite"))
+            .default_pos(egui::pos2((screen.right() - width - 18.0).max(screen.left()), screen.top() + 55.0))
+            .default_width(width)
+            .min_width(344.0_f32.min(width))
+            .max_width(width + 8.0)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.set_width(width - 4.0);
+                let mut action = None;
+                ui.horizontal(|ui| {
+                    if ui.selectable_label(!insert, "Замена без сдвига").on_hover_text("Заменяет часть одного V1, длина программы не меняется.").clicked() {
+                        action = Some(Action::Mode(Mode::Overwrite));
+                    }
+                    if ui.selectable_label(insert, "Вставить со сдвигом").on_hover_text("Добавляет исходник на существующем стыке и сдвигает только последующие V1.").clicked() {
+                        action = Some(Action::Mode(Mode::Insert));
+                    }
+                });
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .id_salt("kadrs54.source-review")
+                    .max_height(height)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.add(egui::Label::new(Rich::new(name(&view.scope.media.path)).strong()).truncate())
+                            .on_hover_text(view.scope.media.path.display().to_string());
+                        draw_source(ui, view, ready_insert.is_none() && height >= 290.0);
+                        if let Some(plan) = ready_insert {
+                            draw_insert_preview(ui, plan, view.program.as_ref().map(|point| point.target));
+                            return;
+                        }
+                        if let Some(proof) = &view.proof {
+                            if let Some(next) = draw_source_controls(ui, view, proof.frame_count()) {
+                                action = Some(next);
+                            }
+                        } else {
+                            if ui.add_enabled(worker.is_none(), egui::Button::new("Проверить исходник")).clicked() {
+                                action = Some(Action::Verify);
+                            }
+                            ui.weak(format!(
+                                "Локальный MP4/MOV с настоящими {} кадр/с. Проверка: до 120 с, 14 400 кадров и 2 ГиБ на файл. Для монтажа нужен другой оригинал.",
+                                view.scope.fps
+                            ));
+                        }
+                        ui.separator();
+                        ui.horizontal_wrapped(|ui| {
+                            if let Some(clip) = selected {
+                                let role = if insert { "Правый V1" } else { "Цель V1" };
+                                ui.label(Rich::new(format!("{role}: #{} · {}", clip.id, name(&clip.media.path))).strong());
+                            } else if !insert {
+                                ui.weak("Выберите существующий клип V1 на таймлайне.");
+                            }
+                        });
+                        if insert {
+                            match seam {
+                                Ok(frame) => {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(Rich::new(format!("Стык перед правым V1 · кадр #{frame}")).monospace().small());
+                                        if ui.add_enabled(can_go_to_seam, egui::Button::new("К стыку"))
+                                            .on_hover_text("Перейти на точный кадр, не фиксируя Program IN.")
+                                            .on_disabled_hover_text("Дождитесь проверенного Program.")
+                                            .clicked()
+                                        {
+                                            action = Some(Action::GoToSeam(frame));
+                                        }
+                                    });
+                                }
+                                Err(reason) => { ui.weak(reason); }
+                            }
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.add_enabled(capture_ready && view.proof.is_some(), egui::Button::new("Взять кадр Program для IN"))
+                                .on_disabled_hover_text(if insert {
+                                    "Выберите правый V1, перейдите на его стык и дождитесь фактически показанного кадра в окне Program."
+                                } else {
+                                    "Выберите цель V1, остановите воспроизведение и дождитесь фактически показанного кадра в окне Program."
+                                })
+                                .clicked()
+                            {
+                                action = Some(Action::ProgramIn);
+                            }
+                            match (&view.program, &current) {
+                                (Some(point), _) => {
+                                    ui.label(Rich::new(format!("Program IN #{}", point.frame)).monospace().color(design::MINT));
+                                }
+                                (None, Some(point)) => {
+                                    ui.label(Rich::new(format!("Показан кадр #{}", point.frame)).small().monospace());
+                                }
+                                (None, None) => { ui.weak("Нужен показанный кадр Program."); }
+                            }
+                        });
+                        if let Some(CheckedEdit::Overwrite { plan, .. }) = view.checked.as_ref().map(|checked| &checked.edit) {
+                            draw_overwrite_preview(ui, plan);
+                        } else if insert {
+                            ui.weak("Только обычный V1: без эффектов, отдельных аудиоклипов, направляющих и визуальных слоёв.");
+                        } else {
+                            ui.weak("Только внутри обычного V1. Отдельный звук и направляющие не сдвигаются. Наложения, титры, 3D и Impact пока вне режима.");
+                        }
+                    });
+                ui.separator();
+                if let Some(worker) = worker {
+                    let state = if worker.cancel.load(Ordering::Acquire) {
+                        "Останавливается"
+                    } else {
+                        match worker.kind {
+                            WorkKind::VerifySource => "Проверка исходника",
+                            WorkKind::SourceFrame(_) => "Чтение кадра источника",
+                            WorkKind::Check if insert => "Проверка исходника, обоих соседей и стыка",
+                            WorkKind::Check => "Проверка двух исходников и границ",
+                        }
+                    };
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.small(format!("{state} · {} с", worker.started.elapsed().as_secs()));
+                    });
+                } else if let Some((text, error)) = &view.status {
+                    ui.add(egui::Label::new(Rich::new(text).small().color(if *error { C::LIGHT_RED } else { design::MINT })).truncate()).on_hover_text(text);
+                } else {
+                    ui.small(if view.checked.is_some() { "Проверено. Монтаж пока не изменён." } else { "Источник и Program независимы. Кадры считаются с нуля." });
+                }
+                let check_enabled = worker.is_none()
+                    && view.program.as_ref().is_some_and(|point| current.as_ref() == Some(point))
+                    && view.proof.as_ref().is_some_and(|proof| view.marks.range(proof.frame_count()).is_some());
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add_enabled(check_enabled && view.checked.is_none(), egui::Button::new(view.mode.check_label()))
+                        .on_disabled_hover_text(view.mode.match_help())
+                        .clicked()
+                    {
+                        action = Some(Action::Check);
+                    }
+                    if ui.add_enabled(worker.is_none() && view.checked.is_some(), egui::Button::new(view.mode.apply_label()).fill(design::MINT_DARK))
+                        .on_disabled_hover_text("Сначала проверьте диапазон. Это одна отменяемая правка.")
+                        .clicked()
+                    {
+                        action = Some(Action::Apply);
+                    }
+                    if ready_insert.is_some() && ui.button("Отклонить просмотр").on_hover_text("Сбросить проверенный план, не меняя монтаж или заданные точки.").clicked() {
+                        action = Some(Action::RejectPreview);
+                    }
+                    if worker.is_some_and(|worker| !worker.cancel.load(Ordering::Acquire)) && ui.button("Остановить").clicked() {
+                        action = Some(Action::Stop);
+                    }
+                    if ui.button("Отмена").clicked() {
+                        action = Some(Action::Close);
+                    }
+                });
+                action
+            })
+            .and_then(|response| response.inner)
+            .flatten();
+        if !open {
+            self.three_point_close();
+        } else if let Some(action) = action {
+            self.three_point_action(ctx, action);
+        }
+    }
+}
+
+fn contiguous_insert_frame(
+    left_end: Option<u64>,
+    right_start: u64,
+) -> std::result::Result<u64, &'static str> {
+    match left_end {
+        None => Err("Выберите правый V1 не на первом клипе: нужен существующий стык."),
+        Some(end) if end == right_start => Ok(right_start),
+        Some(_) => {
+            Err("Перед выбранным правым V1 есть разрыв. Вставка требует стык без промежутка.")
+        }
+    }
+}
+
+fn insert_seam(
+    cut: &Timeline,
+    chosen: Option<Selection>,
+) -> std::result::Result<u64, &'static str> {
+    let Some(Selection::Video(id)) = chosen else {
+        return Err("Выберите на таймлайне правый клип V1 на нужном стыке.");
+    };
+    let spans = cut
+        .native_v1
+        .as_ref()
+        .and_then(|native| native.spans().ok())
+        .ok_or("Нужна точная шкала Native V1.")?;
+    let Some(index) = spans.iter().position(|span| span.id == id) else {
+        return Err("Выберите существующий правый клип V1.");
+    };
+    let left_end = index.checked_sub(1).map(|i| spans[i].end);
+    contiguous_insert_frame(left_end, spans[index].start)
+}
+
+fn ensure_repair_fixed_point(candidate: &Timeline) -> Result<()> {
+    let mut repaired = candidate.clone();
+    repaired.repair_tracks_fx();
+    repaired.repair_transitions();
+    if repaired != *candidate {
+        bail!("Текущий проект требует дополнительных изменений вне проверенной замены.");
+    }
+    Ok(())
+}
+
+fn source_image(ctx: &egui::Context, frame: SourceStill, expected: u64) -> Result<SourceImage> {
+    let (width, height) = (frame.width as usize, frame.height as usize);
+    if frame.ordinal != expected
+        || !(1..=960).contains(&width)
+        || !(1..=540).contains(&height)
+        || frame.tb_num == 0
+        || frame.tb_den == 0
+        || frame.rgb.len() != width * height * 3
+    {
+        bail!("Нельзя показать кадр: изображение не совпадает с проверенным номером или форматом.");
+    }
+    let pixels = egui::ColorImage::from_rgb([width, height], &frame.rgb);
+    Ok(SourceImage {
+        frame: frame.ordinal,
+        pts: frame.pts,
+        tb_num: frame.tb_num,
+        tb_den: frame.tb_den,
+        texture: ctx.load_texture("kadrs54.source-still", pixels, egui::TextureOptions::LINEAR),
+    })
+}
+
+fn draw_source(ui: &mut egui::Ui, view: &View, tall: bool) {
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), if tall { 143.0 } else { 96.0 }),
+        Sense::hover(),
+    );
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, design::RADIUS, design::MONITOR);
+    if let Some(image) = &view.still {
+        let size = image.texture.size_vec2();
+        let scale = (rect.width() / size.x).min(rect.height() / size.y);
+        painter.image(
+            image.texture.id(),
+            Rect::from_center_size(rect.center(), size * scale),
+            Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+            C::WHITE,
+        );
+    } else {
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "Кадр источника ещё не подтверждён",
+            FontId::proportional(12.0),
+            design::MUTED,
+        );
+    }
+    // Keep sibling widget IDs and geometry stable when a decoded still arrives
+    // while the ordinal field has focus.
+    let timing = view.still.as_ref().map_or_else(
+        || "PTS ещё не показан".to_owned(),
+        |still| {
+            format!(
+                "Кадр #{} · PTS {} · таймбаза {}/{} с",
+                still.frame, still.pts, still.tb_num, still.tb_den
+            )
+        },
+    );
+    ui.add(egui::Label::new(Rich::new(timing).monospace().small()).truncate());
+}
+
+fn draw_source_controls(ui: &mut egui::Ui, view: &View, count: u64) -> Option<Action> {
+    let last = count.checked_sub(1)?;
+    let mut action = None;
+    ui.horizontal_wrapped(|ui| {
+        let mut ordinal = view.ordinal;
+        ui.label("Кадр источника");
+        ui.add(
+            egui::DragValue::new(&mut ordinal)
+                .range(0..=last)
+                .speed(1.0)
+                .update_while_editing(false),
+        )
+        .on_hover_text("Введите номер целиком и нажмите Enter.");
+        // The text-edit response can change before the numeric value commits.
+        if ordinal != view.ordinal {
+            action = Some(Action::Frame(ordinal));
+        }
+        if ui
+            .add_enabled(ordinal > 0, egui::Button::new("Назад"))
+            .clicked()
+        {
+            action = Some(Action::Frame(ordinal.saturating_sub(1)));
+        }
+        if ui
+            .add_enabled(ordinal < last, egui::Button::new("Вперёд"))
+            .clicked()
+        {
+            action = Some(Action::Frame((ordinal + 1).min(last)));
+        }
+        if ui.button("Последний").clicked() {
+            action = Some(Action::Frame(last));
+        }
+        if ui
+            .small_button("Показать")
+            .on_hover_text("Прочитать выбранный физический кадр заново, если он ещё не показан.")
+            .clicked()
+        {
+            action = Some(Action::Frame(ordinal));
+        }
+        ui.weak(format!("{count} подтверждено"));
+    });
+    let accepted = view.accepted_source_frame().is_some();
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(accepted, egui::Button::new("Источник IN"))
+            .clicked()
+        {
+            action = Some(Action::SourceIn);
+        }
+        if ui
+            .add_enabled(accepted, egui::Button::new("Источник OUT"))
+            .on_hover_text("Показанный кадр станет первым исключённым.")
+            .clicked()
+        {
+            action = Some(Action::SourceOut);
+        }
+        if ui
+            .button("OUT = конец источника")
+            .on_hover_text("Первый исключённый номер сразу после доказанного последнего кадра.")
+            .clicked()
+        {
+            action = Some(Action::SourceEof);
+        }
+    });
+    let name = |bound: Option<u64>| bound.map_or_else(|| "—".into(), |n| format!("#{n}"));
+    let bad = view.marks.input.is_some()
+        && view.marks.output.is_some()
+        && view.marks.range(count).is_none();
+    ui.label(
+        Rich::new(format!(
+            "IN {}   OUT {}{}   · OUT не входит",
+            name(view.marks.input),
+            name(view.marks.output),
+            if view.marks.output == Some(count) {
+                " (EOF)"
+            } else {
+                ""
+            },
+        ))
+        .monospace()
+        .small()
+        .color(if bad { C::LIGHT_RED } else { design::MINT }),
+    );
+    action
+}
+
+fn draw_overwrite_preview(ui: &mut egui::Ui, plan: &OverwritePlan) {
+    let (src, program, target) = (
+        plan.source_range(),
+        plan.program_range(),
+        plan.target_range(),
+    );
+    let count = program.end - program.start;
+    ui.add_space(3.0);
+    ui.label(
+        Rich::new("Предпросмотр замены · показан кадр Source IN")
+            .strong()
+            .color(design::MINT),
+    );
+    ui.label(
+        Rich::new(format!(
+            "Источник [{}, {})  →  Program [{}, {})  ·  {} кадр. / {} кадр/с",
+            src.start,
+            src.end,
+            program.start,
+            program.end,
+            count,
+            plan.fps(),
+        ))
+        .monospace()
+        .small(),
+    );
+    ui.label(
+        Rich::new(format!(
+            "Сохраняются [{}, {}) и [{}, {}). Соседи и отдельные дорожки без сдвига.",
+            target.start, program.start, program.end, target.end,
+        ))
+        .small(),
+    );
+    ui.label(
+        Rich::new(if plan.incoming_media().has_audio {
+            "Внутри замены звучит встроенный звук нового источника (1×, усиление 1)."
+        } else {
+            "Внутри замены вместо встроенного звука — тишина; отдельные дорожки звучат как раньше."
+        })
+        .small(),
+    );
+}
+
+fn draw_insert_preview(ui: &mut egui::Ui, plan: &InsertPlan, right_id: Option<u64>) {
+    let source = plan.source_range();
+    let program = plan.program_range();
+    let length = program.end - program.start;
+    ui.label(
+        Rich::new("Предпросмотр вставки · показан кадр Source IN")
+            .strong()
+            .color(design::MINT),
+    );
+    ui.label(
+        Rich::new(format!(
+            "Источник [{}, {})  →  Program [{}, {}) · {} кадр/с",
+            source.start,
+            source.end,
+            program.start,
+            program.end,
+            plan.fps()
+        ))
+        .monospace()
+        .small(),
+    );
+    ui.label(
+        Rich::new(format!(
+            "Длина программы: {} → {} кадр. (+{}). Слева от стыка без сдвига.",
+            plan.program_end_before(),
+            plan.program_end_after(),
+            length
+        ))
+        .strong()
+        .small(),
+    );
+    ui.label(
+        Rich::new(if plan.incoming_media().has_audio {
+            "Вставка: встроенный звук нового источника (1×, усиление 1)."
+        } else {
+            "Вставка: тишина, у нового источника нет встроенного звука."
+        })
+        .small(),
+    );
+    ui.separator();
+    ui.label(
+        Rich::new(format!(
+            "Сдвинутся на +{length} кадр. · {} клип.",
+            plan.shifted().len()
+        ))
+        .strong()
+        .small(),
+    );
+    for shift in plan.shifted() {
+        ui.label(
+            Rich::new(format!(
+                "#{}  [{}, {}) → [{}, {}){}",
+                shift.id,
+                shift.before.start,
+                shift.before.end,
+                shift.after.start,
+                shift.after.end,
+                if right_id == Some(shift.id) {
+                    "   правый V1"
+                } else {
+                    ""
+                },
+            ))
+            .monospace()
+            .small(),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn insert_needs_a_real_nonfirst_gapless_seam() {
+        assert!(contiguous_insert_frame(None, 0).is_err());
+        assert!(contiguous_insert_frame(Some(11), 12).is_err());
+        assert!(contiguous_insert_frame(Some(13), 12).is_err());
+        assert_eq!(contiguous_insert_frame(Some(12), 12), Ok(12));
+        assert_ne!(Mode::Insert.apply_label(), Mode::Overwrite.apply_label());
+    }
+
+    #[test]
+    fn only_a_displayed_physical_ordinal_can_mark_source() {
+        assert_eq!(accepted_source_frame(0, None), None);
+        assert_eq!(accepted_source_frame(4, Some(3)), None);
+        assert_eq!(accepted_source_frame(4, Some(4)), Some(4));
+    }
+
+    #[test]
+    fn overwrite_source_bounds_are_half_open_and_allow_proven_eof() {
+        let mark = |input, output| SourceMarks { input, output }.range(108);
+        assert_eq!(mark(Some(107), Some(108)), Some((107, 108)));
+        assert_eq!(mark(Some(107), Some(109)), None);
+        assert_eq!(mark(Some(17), Some(17)), None);
+        assert_eq!(mark(Some(17), Some(16)), None);
+        assert_eq!(mark(Some(17), None), None);
+    }
+}
