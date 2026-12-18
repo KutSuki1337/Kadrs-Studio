@@ -259,6 +259,62 @@ pub(crate) enum ResponsiveLayoutError {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MediaFooterRowMeasure {
+    /// Complete outer width, including any measured text/paint protection.
+    pub(crate) width: f32,
+    /// Complete row advance exclusive of the gap to the following row.
+    pub(crate) height: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MediaFooterLayout {
+    pub(crate) scroll_height: f32,
+    pub(crate) footer_reserve: f32,
+}
+
+/// Fit already measured selected-media rows beneath the existing scroll area.
+/// No selected asset, wide mode, or a footer that cannot fit is not a compact
+/// plan. The caller must enforce the same scroll floor and row advances.
+pub(crate) fn partition_media_compact_footer(
+    width: f32,
+    available_height: f32,
+    rows: &[MediaFooterRowMeasure],
+    row_gap: f32,
+    viewport_floor: f32,
+) -> Option<MediaFooterLayout> {
+    if !(78.0..160.0).contains(&width)
+        || !bounded(available_height)
+        || !bounded(row_gap)
+        || !matches!(viewport_floor, 40.0 | 56.0)
+        || !(2..=4).contains(&rows.len())
+    {
+        return None;
+    }
+
+    // One gap begins below the list and each subsequent row takes one,
+    // including the optional last action outside the main footer child.
+    let mut footer = f64::from(row_gap) * rows.len() as f64;
+    for row in rows {
+        if !(row.width > 0.0 && row.width <= width) || !bounded(row.height) || row.height == 0.0 {
+            return None;
+        }
+        footer += f64::from(row.height);
+    }
+
+    // Protect the physical bottom edge against fractional row placement
+    // without borrowing from the true usable viewport.
+    let footer_reserve = (footer + 3.0).ceil();
+    let scroll_height = f64::from(available_height) - footer_reserve;
+    if scroll_height < f64::from(viewport_floor) {
+        return None;
+    }
+    Some(MediaFooterLayout {
+        scroll_height: scroll_height as f32,
+        footer_reserve: footer_reserve as f32,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct MediaSearchLayout {
     pub inline: bool,
     pub import: Span,
@@ -1737,5 +1793,199 @@ mod timeline_readout_tests {
             timeline_readout_box(a, b, 400.0, 740.0, 94.0, 17.0, 0.0),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod media_compact_footer_tests {
+    use super::*;
+
+    const fn row(width: f32, height: f32) -> MediaFooterRowMeasure {
+        MediaFooterRowMeasure { width, height }
+    }
+
+    #[test]
+    fn compact_roles_measurements_reserve_only_the_rows_actually_drawn() {
+        let cases: &[(f32, f32, f32, &[MediaFooterRowMeasure], f32, f32)] = &[
+            // 900/960, audio only: the existing menu and true count.
+            (
+                98.0,
+                162.0,
+                40.0,
+                &[row(97.0, 24.0), row(47.0, 14.0)],
+                49.0,
+                113.0,
+            ),
+            // Same compact width, selected ordinary video / exact Native video.
+            (
+                98.0,
+                162.0,
+                40.0,
+                &[row(97.0, 24.0), row(94.0, 28.0), row(47.0, 14.0)],
+                81.0,
+                81.0,
+            ),
+            (
+                98.0,
+                162.0,
+                40.0,
+                &[
+                    row(97.0, 24.0),
+                    row(94.0, 28.0),
+                    row(47.0, 14.0),
+                    row(97.0, 28.0),
+                ],
+                113.0,
+                49.0,
+            ),
+            // 1536 genuine 1.5x and ordinary 1280 with one-line event action.
+            (
+                106.667,
+                201.25,
+                40.0,
+                &[
+                    row(105.4, 24.0),
+                    row(101.3, 29.333),
+                    row(48.0, 14.667),
+                    row(106.0, 29.333),
+                ],
+                117.0,
+                84.25,
+            ),
+            (
+                152.0,
+                301.25,
+                56.0,
+                &[row(102.0, 24.0), row(137.0, 14.0), row(47.0, 14.0)],
+                67.0,
+                234.25,
+            ),
+        ];
+
+        for &(width, available, floor, rows, reserve, view) in cases {
+            assert_eq!(
+                partition_media_compact_footer(width, available, rows, 4.0, floor),
+                Some(MediaFooterLayout {
+                    scroll_height: view,
+                    footer_reserve: reserve,
+                }),
+                "width {width}, floor {floor}, rows {rows:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn exact_edges_floors_and_noncompact_layout_are_not_coerced() {
+        let rows = [row(78.0, 24.0), row(46.0, 14.0)];
+        for (height, floor) in [(89.0_f32, 40.0), (105.0, 56.0)] {
+            let below = f32::from_bits(height.to_bits() - 1);
+            let above = f32::from_bits(height.to_bits() + 1);
+            assert!(partition_media_compact_footer(78.0, below, &rows, 4.0, floor).is_none());
+            assert_eq!(
+                partition_media_compact_footer(78.0, height, &rows, 4.0, floor),
+                Some(MediaFooterLayout {
+                    scroll_height: floor,
+                    footer_reserve: 49.0,
+                })
+            );
+            assert!(partition_media_compact_footer(78.0, above, &rows, 4.0, floor).is_some());
+        }
+        let edge_low = f32::from_bits(78.0_f32.to_bits() - 1);
+        let edge_high = f32::from_bits(160.0_f32.to_bits() - 1);
+        for width in [edge_low, 160.0, 198.0, 231.0, 1000.0] {
+            assert!(partition_media_compact_footer(width, 300.0, &rows, 4.0, 40.0).is_none());
+        }
+        assert!(partition_media_compact_footer(edge_high, 300.0, &rows, 4.0, 40.0).is_some());
+        assert!(partition_media_compact_footer(98.0, 162.0, &[], 4.0, 40.0).is_none());
+
+        // Measurements are accepted as complete, never shrunk to make them fit.
+        let over = f32::from_bits(98.0_f32.to_bits() + 1);
+        let bad = [row(over, 14.0), rows[1]];
+        assert!(partition_media_compact_footer(98.0, 162.0, &bad, 4.0, 40.0).is_none());
+    }
+
+    #[test]
+    fn invalid_measurements_fail_closed_without_an_artificial_scroll_area() {
+        let rows = [row(95.0, 24.0), row(47.0, 14.0)];
+        for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0, f32::MAX] {
+            assert!(partition_media_compact_footer(invalid, 150.0, &rows, 4.0, 40.0).is_none());
+            assert!(partition_media_compact_footer(98.0, invalid, &rows, 4.0, 40.0).is_none());
+            assert!(partition_media_compact_footer(98.0, 150.0, &rows, invalid, 40.0).is_none());
+            assert!(partition_media_compact_footer(98.0, 150.0, &rows, 4.0, invalid).is_none());
+            for bad in [row(invalid, 24.0), row(95.0, invalid)] {
+                assert!(
+                    partition_media_compact_footer(98.0, 150.0, &[bad, rows[1]], 4.0, 40.0)
+                        .is_none()
+                );
+            }
+        }
+        for floor in [0.0, 39.9, 40.01, 55.99, 56.01, 64.0] {
+            assert!(partition_media_compact_footer(98.0, 150.0, &rows, 4.0, floor).is_none());
+        }
+        for zeros in [row(0.0, 24.0), row(95.0, -0.0)] {
+            assert!(
+                partition_media_compact_footer(98.0, 150.0, &[zeros, rows[1]], 4.0, 40.0).is_none()
+            );
+        }
+        for count in [1, 5] {
+            assert!(
+                partition_media_compact_footer(98.0, 150.0, &vec![rows[0]; count], 4.0, 40.0)
+                    .is_none()
+            );
+        }
+        assert!(partition_media_compact_footer(
+            98.0,
+            MAX_LAYOUT_POINTS,
+            &[rows[0], row(40.0, MAX_LAYOUT_POINTS)],
+            4.0,
+            40.0,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn reserve_and_viewport_partition_stay_conservative_at_fractional_layouts() {
+        // Independent expected arithmetic uses exact thirty-seconds of a point.
+        let mut cases = 0;
+        for count in 2_i32..=4 {
+            for w in 0_i32..128 {
+                let width = 78.0 + 0.625 * w as f32;
+                for g in 0_i32..32 {
+                    let gaps32 = 96 + g * 5;
+                    let raw32: i32 = (0..count)
+                        .map(|i| 416 + (w + i * 19 + g) % 512)
+                        .sum::<i32>()
+                        + gaps32 * count;
+                    let exact_reserve = ((raw32 + 96 + 31) / 32) as f32;
+                    let rows: Vec<_> = (0..count)
+                        .map(|i| row(width - 1.25, (416 + (w + i * 19 + g) % 512) as f32 / 32.0))
+                        .collect();
+                    for floor in [40.0, 56.0] {
+                        for headroom in [-0.03125, 0.0, 0.28125] {
+                            let available = exact_reserve + floor + headroom;
+                            let actual = partition_media_compact_footer(
+                                width,
+                                available,
+                                &rows,
+                                gaps32 as f32 / 32.0,
+                                floor,
+                            );
+                            if headroom < 0.0 {
+                                assert!(actual.is_none());
+                            } else {
+                                let got = actual.expect("exact usable floor fits");
+                                assert_eq!(got.footer_reserve, exact_reserve);
+                                assert_eq!(got.scroll_height, floor + headroom);
+                                assert!(got.footer_reserve >= raw32 as f32 / 32.0 + 3.0);
+                                assert!(got.footer_reserve < raw32 as f32 / 32.0 + 4.0);
+                                assert_eq!(got.scroll_height + got.footer_reserve, available);
+                            }
+                            cases += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 73_728);
     }
 }

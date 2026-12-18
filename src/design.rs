@@ -449,6 +449,188 @@ pub(super) fn media_search_label(text: &str) -> RichText {
     RichText::new(text).size(11.0).strong().color(TEXT)
 }
 
+pub(super) struct MediaFooterGalleys {
+    pub(super) menu: Arc<egui::Galley>,
+    pub(super) draft: Option<Arc<egui::Galley>>,
+    pub(super) count: Arc<egui::Galley>,
+    pub(super) overwrite: Option<Arc<egui::Galley>>,
+    pub(super) rows: [super::liquid_glass_layout::MediaFooterRowMeasure; 4],
+    pub(super) len: usize,
+    pub(super) pad_x: f32,
+}
+
+/// Measure the stock footer before allocating it. Bounded shaping preserves
+/// the exact original strings, including the menu's title and Button metadata.
+pub(super) fn media_footer_galleys(
+    ui: &egui::Ui,
+    width: f32,
+    count: usize,
+    has_video: bool,
+    has_overwrite: bool,
+) -> Option<MediaFooterGalleys> {
+    use super::liquid_glass_layout::MediaFooterRowMeasure;
+    use egui::{Align, FontSelection, TextStyle, WidgetText};
+
+    let spacing = ui.spacing();
+    let legacy_x = spacing.button_padding.x;
+    let pad_y = spacing.button_padding.y;
+    let regular_min = spacing.interact_size.y;
+    if !(78.0..160.0).contains(&width)
+        || (has_overwrite && !has_video)
+        || !legacy_x.is_finite()
+        || legacy_x < 4.0
+        || !pad_y.is_finite()
+        || pad_y < 0.0
+        || !regular_min.is_finite()
+        || regular_min <= 0.0
+    {
+        return None;
+    }
+
+    let file_row_align = ui.style().override_text_valign.unwrap_or(Align::Center);
+    let job = |text, base_style, explicit_style, valign| {
+        let rich = match explicit_style {
+            Some(true) => RichText::new(text).text_style(TextStyle::Body),
+            Some(false) => RichText::new(text).weak(),
+            None => RichText::new(text),
+        };
+        WidgetText::from(rich).into_layout_job(ui.style(), FontSelection::Style(base_style), valign)
+    };
+    let shape = |job: egui::text::LayoutJob| {
+        let font = &job.sections.first()?.format.font_id;
+        if !font.size.is_finite() || !(0.0..=256.0).contains(&font.size) || font.size == 0.0 {
+            return None;
+        }
+        let galley = ui.fonts(|fonts| fonts.layout_job(job));
+        let size = galley.size();
+        (!galley.elided
+            && size.x.is_finite()
+            && size.y.is_finite()
+            && size.x > 0.0
+            && size.y > 0.0
+            && galley.mesh_bounds.is_finite()
+            && galley.mesh_bounds.is_positive())
+        .then_some(galley)
+    };
+    let menu_job = job(
+        "На таймлайн…".to_owned(),
+        TextStyle::Button,
+        None,
+        file_row_align,
+    );
+    let full_menu = shape(menu_job.clone())?;
+    let pad_x = if full_menu.size().x + 8.0 <= width {
+        ((width - full_menu.size().x) * 0.5).clamp(4.0, legacy_x)
+    } else {
+        4.0
+    };
+    let room = width - 2.0 * pad_x;
+
+    let button = |mut job: egui::text::LayoutJob, natural: Arc<egui::Galley>| {
+        if natural.rows.len() == 1 && natural.size().x <= room {
+            return Some(natural);
+        }
+        let label = natural.text();
+        let (first, last) = label.split_once(' ')?;
+        job.wrap.max_width = room;
+        job.wrap.max_rows = 2;
+        job.wrap.overflow_character = None;
+        let drawn = shape(job)?;
+        // Reject unprovable narrow fonts/boxes instead of breaking a word,
+        // truncating it, or changing the stock metadata to insert a newline.
+        let [head, tail] = drawn.rows.as_slice() else {
+            return None;
+        };
+        if drawn.size().x > room
+            || head.text().trim_end() != first
+            || tail.text().trim_start() != last
+        {
+            return None;
+        }
+        Some(drawn)
+    };
+
+    let menu = button(menu_job, full_menu)?;
+    let draft = if has_video {
+        let draft_job = job(
+            "Черновик событий…".to_owned(),
+            TextStyle::Button,
+            Some(true),
+            file_row_align,
+        );
+        Some(button(draft_job.clone(), shape(draft_job)?)?)
+    } else {
+        None
+    };
+    let count = shape(job(
+        format!("{count} медиа"),
+        TextStyle::Body,
+        Some(false),
+        file_row_align,
+    ))?;
+    if count.rows.len() != 1 || count.size().x > width {
+        return None;
+    }
+    let overwrite = if has_overwrite {
+        let overwrite_job = job(
+            "Трёхточечная замена…".to_owned(),
+            TextStyle::Button,
+            Some(true),
+            ui.text_valign(),
+        );
+        Some(button(overwrite_job.clone(), shape(overwrite_job)?)?)
+    } else {
+        None
+    };
+
+    let row = |g: &egui::Galley, x: f32, y: f32, min_h: f32| -> Option<MediaFooterRowMeasure> {
+        let size = g.size();
+        let outline = MediaFooterRowMeasure {
+            width: size.x + 2.0 * x,
+            height: (size.y + 2.0 * y).max(min_h),
+        };
+        let spare_y = (outline.height - size.y) * 0.5;
+        let ink = g.mesh_bounds;
+        // The logical UI advance and device-snapped mesh use different
+        // grids. Allow one stock logical rounding unit at the ink edge;
+        // the footer budget already guards the physical bottom.
+        let edge_rounding = egui::emath::GUI_ROUNDING;
+        (outline.width <= width
+            && outline.height.is_finite()
+            && ink.left() >= -x
+            && ink.right() <= size.x + x
+            && ink.top() >= -spare_y - edge_rounding
+            && ink.bottom() <= size.y + spare_y + edge_rounding)
+            .then_some(outline)
+    };
+    let mut rows = [MediaFooterRowMeasure {
+        width: 0.0,
+        height: 0.0,
+    }; 4];
+    let mut len = 0;
+    rows[len] = row(&menu, pad_x, pad_y, regular_min)?;
+    len += 1;
+    if let Some(g) = &draft {
+        rows[len] = row(g, pad_x, 0.0, 0.0)?;
+        len += 1;
+    }
+    rows[len] = row(&count, 0.0, 0.0, 0.0)?;
+    len += 1;
+    if let Some(g) = &overwrite {
+        rows[len] = row(g, pad_x, 0.0, 0.0)?;
+        len += 1;
+    }
+    Some(MediaFooterGalleys {
+        menu,
+        draft,
+        count,
+        overwrite,
+        rows,
+        len,
+        pad_x,
+    })
+}
+
 /// One heading treatment for real inspector sections. Content and locale are
 /// supplied by the existing inspector; the helper introduces no new roles.
 pub(super) fn inspector_heading(text: &str) -> RichText {
@@ -1905,6 +2087,106 @@ mod tests {
         assert!(!sliced_clock.shapes.iter().any(
             |s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == C::from_black_alpha(186))
         ));
+    }
+
+    #[test]
+    fn media_footer_measures_stock_widgets_with_whole_canonical_labels() {
+        for scale in [1.0, 1.5] {
+            for width in [98.0, 106.666_67, 152.0] {
+                for (video, overwrite, total) in
+                    [(false, false, 2), (true, false, 3), (true, true, 4)]
+                {
+                    let ctx = egui::Context::default();
+                    configure(&ctx);
+                    let mut raw = egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, 240.0),
+                        )),
+                        ..Default::default()
+                    };
+                    raw.viewports
+                        .get_mut(&egui::ViewportId::ROOT)
+                        .unwrap()
+                        .native_pixels_per_point = Some(scale);
+                    let out = ctx.run(raw, |ctx| {
+                        assert_eq!(ctx.pixels_per_point(), scale);
+                        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                            let next = ui.next_auto_id();
+                            let cursor = ui.cursor();
+                            let plan = media_footer_galleys(ui, width, 27, video, overwrite).unwrap_or_else(|| panic!("refused {scale}× width {width}, video={video}, overwrite={overwrite}"));
+                            assert_eq!(ui.next_auto_id(), next);
+                            assert_eq!(ui.cursor(), cursor);
+                            assert_eq!(plan.len, total);
+                            assert!((4.0..=8.0).contains(&plan.pad_x));
+                            assert_eq!(plan.menu.text(), "На таймлайн…");
+                            assert_eq!(plan.count.text(), "27 медиа");
+                            assert_eq!(plan.count.rows.len(), 1);
+                            assert!(plan.menu.rows.len() <= 2);
+                            assert_eq!(plan.draft.as_ref().map(|g| g.text()), video.then_some("Черновик событий…"));
+                            assert_eq!(plan.overwrite.as_ref().map(|g| g.text()), overwrite.then_some("Трёхточечная замена…"));
+
+                            ui.spacing_mut().button_padding.x = plan.pad_x;
+                            let check = |r: egui::Response, idx: usize| {
+                                let actual = r.rect.size();
+                                assert!((actual.x - plan.rows[idx].width).abs() <= 0.1);
+                                assert!((actual.y - plan.rows[idx].height).abs() <= 0.1);
+                                assert!(r.rect.right() <= width + 0.1);
+                            };
+                            let mut idx = 0;
+                            ui.horizontal_wrapped(|ui| {
+                                ui.set_row_height(plan.rows[idx].height);
+                                check(ui.menu_button(plan.menu.clone(), |_| ()).response, idx);
+                                idx += 1;
+                                ui.end_row();
+                                if let Some(g) = &plan.draft {
+                                    ui.set_row_height(plan.rows[idx].height);
+                                    check(ui.small_button(g.clone()), idx);
+                                    idx += 1;
+                                    ui.end_row();
+                                }
+                                ui.set_row_height(plan.rows[idx].height);
+                                check(ui.label(plan.count.clone()), idx);
+                                idx += 1;
+                            });
+                            if let Some(g) = &plan.overwrite {
+                                check(ui.small_button(g.clone()), idx);
+                                idx += 1;
+                            }
+                            assert_eq!(idx, total);
+                        });
+                    });
+                    for expected in ["На таймлайн…", "27 медиа"] {
+                        assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+                            egui::Shape::Text(g) if g.galley.text() == expected && !g.galley.elided)));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn media_footer_wrap_preserves_the_original_menu_role_or_declines_unusable_geometry() {
+        let ctx = egui::Context::default();
+        configure(&ctx);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let menu = media_footer_galleys(ui, 78.0, 4, false, false).unwrap();
+                assert_eq!(menu.menu.text(), "На таймлайн…");
+                assert_eq!(menu.menu.rows.len(), 2);
+                assert_eq!(menu.menu.rows[0].text().trim_end(), "На");
+                assert_eq!(menu.menu.rows[1].text().trim_start(), "таймлайн…");
+                for width in [f32::NAN, f32::INFINITY, 77.0, 160.0] {
+                    assert!(media_footer_galleys(ui, width, 4, true, true).is_none());
+                }
+                assert!(media_footer_galleys(ui, 98.0, 4, false, true).is_none());
+                assert!(media_footer_galleys(ui, 98.0, usize::MAX, false, false).is_none());
+                ui.style_mut()
+                    .text_styles
+                    .insert(egui::TextStyle::Button, FontId::proportional(46.0));
+                assert!(media_footer_galleys(ui, 98.0, 4, true, true).is_none());
+            });
+        });
     }
 
     #[test]

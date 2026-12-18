@@ -2976,8 +2976,29 @@ impl Studio {
                     2.0 * ui.spacing().interact_size.y + ui.spacing().item_spacing.y
                 } else { 0.0 };
                 let thumbnail_floor = if wrapped_footer > 0.0 { 40.0 } else { 56.0 };
-                let scroll_height = (ui.available_height() - reserve - wrapped_footer)
+                let list_and_footer_height = ui.available_height();
+                let compact_floor = if inline { 56.0 } else { 40.0 };
+                let compact_for = |ui: &egui::Ui, count: usize, video: bool, overwrite: bool| {
+                    if !(78.0..160.0).contains(&content) {
+                        return None;
+                    }
+                    let galleys = design::media_footer_galleys(ui, content, count, video, overwrite)?;
+                    let layout = liquid_glass_layout::partition_media_compact_footer(
+                        content, list_and_footer_height, galleys.rows.get(..galleys.len)?,
+                        ui.spacing().item_spacing.y, compact_floor,
+                    )?;
+                    Some((galleys, layout))
+                };
+                let planned_roles = self.bin_selection.and_then(|i| self.assets.get(i)).map(|asset| {
+                    let video = matches!(asset, Asset::Video(_));
+                    (video, video && self.cut.native_v1.is_some())
+                });
+                let compact_plan = planned_roles.and_then(|(video, overwrite)| {
+                    compact_for(ui, self.assets.len(), video, overwrite)
+                });
+                let legacy_scroll_height = (list_and_footer_height - reserve - wrapped_footer)
                     .max(thumbnail_floor);
+                let scroll_height = compact_plan.as_ref().map_or(legacy_scroll_height, |(_, plan)| plan.scroll_height);
                 let visible: Vec<_> = self
                     .assets
                     .iter()
@@ -2989,11 +3010,16 @@ impl Studio {
                     .map(|(index, _)| index)
                     .collect();
                 let all = self.assets.len();
-                egui::ScrollArea::vertical()
+                let media_scroll = egui::ScrollArea::vertical()
                     .id_salt("library")
                     .auto_shrink([false, false])
-                    .max_height(scroll_height)
-                    .show(ui, |ui| {
+                    .max_height(scroll_height);
+                let media_scroll = if compact_plan.is_some() {
+                    media_scroll.min_scrolled_height(compact_floor)
+                } else {
+                    media_scroll
+                };
+                media_scroll.show(ui, |ui| {
                         if visible.is_empty() {
                             tip(
                                 ui,
@@ -3112,26 +3138,73 @@ impl Studio {
                         }
                     });
                 if let Some(asset) = self.bin_selection.and_then(|i| self.assets.get(i)).cloned() {
+                    let video = matches!(&asset, Asset::Video(_));
+                    let roles = (video, video && self.cut.native_v1.is_some());
+                    // A card can change selection during this very pass. Refit
+                    // from the live roles only if the unclaimed height allows
+                    // it; otherwise use the stock layout until the next pass.
+                    let live_plan = if planned_roles != Some(roles) {
+                        compact_for(ui, self.assets.len(), roles.0, roles.1)
+                            .filter(|(_, measured)| measured.footer_reserve <= ui.available_height())
+                    } else {
+                        None
+                    };
+                    let compact = if planned_roles == Some(roles) {
+                        compact_plan.as_ref().map(|(galleys, _)| galleys)
+                    } else {
+                        live_plan.as_ref().map(|(galleys, _)| galleys)
+                    };
                     ui.horizontal_wrapped(|ui| {
-                        ui.menu_button("На таймлайн…", |ui| {
+                        let padding = ui.spacing().button_padding.x;
+                        let menu: egui::WidgetText = compact.map_or_else(|| "На таймлайн…".into(), |galleys| galleys.menu.clone().into());
+                        if let Some(galleys) = compact {
+                            ui.spacing_mut().button_padding.x = galleys.pad_x;
+                            ui.set_row_height(galleys.rows[0].height);
+                        }
+                        ui.menu_button(menu, |ui| {
                             self.add_media_menu(ui, &asset)
                         });
+                        if compact.is_some() {
+                            ui.end_row();
+                        }
                         if let Asset::Video(media) = &asset {
+                            if let Some(galleys) = compact {
+                                ui.set_row_height(galleys.rows[1].height);
+                            }
+                            let label: egui::WidgetText = compact.and_then(|galleys| galleys.draft.clone())
+                                .map_or_else(|| "Черновик событий…".into(), Into::into);
                             if ui
-                                .small_button("Черновик событий…")
+                                .small_button(label)
                                 .on_hover_text("Найти появление выбранной подсказки HUD в импортированном видео. Монтаж не меняется.")
                                 .clicked()
                             {
                                 self.program_scope_close();
                                 self.killfeed_open(media.clone(), ui.ctx());
                             }
+                            if compact.is_some() {
+                                ui.end_row();
+                            }
                         }
                         let count = self.assets.len();
-                        ui.weak(format!("{count} медиа"));
+                        if let Some(galleys) = compact {
+                            ui.set_row_height(galleys.rows[if video { 2 } else { 1 }].height);
+                            ui.add(egui::Label::new(galleys.count.clone()));
+                            ui.spacing_mut().button_padding.x = padding;
+                        } else {
+                            ui.weak(format!("{count} медиа"));
+                        }
                     });
                     if self.cut.native_v1.is_some() {
                         if let Asset::Video(media) = &asset {
-                            self.three_point_media_button(ui, media, false, studio_three_point::Mode::Overwrite);
+                            let padding = ui.spacing().button_padding.x;
+                            if let Some(galleys) = compact {
+                                ui.spacing_mut().button_padding.x = galleys.pad_x;
+                            }
+                            self.three_point_media_button(ui, media, false, studio_three_point::Mode::Overwrite,
+                                compact.and_then(|galleys| galleys.overwrite.clone()));
+                            if compact.is_some() {
+                                ui.spacing_mut().button_padding.x = padding;
+                            }
                         }
                     }
                 }
@@ -3145,6 +3218,7 @@ impl Studio {
         media: &Media,
         in_menu: bool,
         mode: studio_three_point::Mode,
+        compact_label: Option<std::sync::Arc<egui::Galley>>,
     ) {
         let refusal = self.three_point_entry_refusal(media);
         let (label, hint) = match mode {
@@ -3160,7 +3234,8 @@ impl Studio {
         let action = if in_menu {
             egui::Button::new(label)
         } else {
-            egui::Button::new(label).small()
+            let text: egui::WidgetText = compact_label.map_or_else(|| label.into(), Into::into);
+            egui::Button::new(text).small()
         };
         if ui
             .add_enabled(refusal.is_none(), action)
@@ -3188,8 +3263,8 @@ impl Studio {
                 self.program_scope_close();
                 self.killfeed_open(media.clone(), ui.ctx());
             }
-            self.three_point_media_button(ui, media, true, studio_three_point::Mode::Overwrite);
-            self.three_point_media_button(ui, media, true, studio_three_point::Mode::Insert);
+            self.three_point_media_button(ui, media, true, studio_three_point::Mode::Overwrite, None);
+            self.three_point_media_button(ui, media, true, studio_three_point::Mode::Insert, None);
             ui.separator();
             if ui
                 .add_enabled(
