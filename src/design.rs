@@ -1,5 +1,6 @@
 //! Shared desktop chrome and source thumbnails. UI rendering is not a copy of
 //! the design reference: every card image comes from its actual local media.
+use super::liquid_glass_motion::{ButtonFrame, ButtonInput, ButtonMotion};
 use eframe::egui::{self, Align2, Color32 as C, FontId, Rect, RichText, Sense, Stroke};
 use kadrs::{
     media::MediaTools,
@@ -11,41 +12,75 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-pub(super) const BACKGROUND: C = C::from_rgb(16, 17, 19);
-pub(super) const PANEL: C = C::from_rgb(23, 24, 27);
-pub(super) const MONITOR: C = C::from_rgb(11, 12, 14);
-pub(super) const SURFACE: C = C::from_rgb(28, 29, 33);
-pub(super) const SURFACE_HOVER: C = C::from_rgb(42, 46, 50);
-pub(super) const LINE: C = C::from_rgb(53, 57, 61);
-pub(super) const MINT: C = C::from_rgb(54, 214, 176);
-pub(super) const MINT_DARK: C = C::from_rgb(31, 57, 52);
-pub(super) const TEXT: C = C::from_rgb(237, 239, 242);
-pub(super) const MUTED: C = C::from_rgb(168, 175, 182);
-pub(super) const VIDEO: C = C::from_rgb(119, 160, 211);
-pub(super) const AUDIO: C = C::from_rgb(81, 212, 180);
-pub(super) const TITLE: C = C::from_rgb(230, 180, 110);
-pub(super) const ALT_TRACK: C = C::from_rgb(162, 150, 214);
+// Chassis colours are independent of decoded picture, waveform, and selection data.
+pub(super) const BACKGROUND: C = C::from_rgb(241, 245, 251);
+pub(super) const PANEL: C = C::from_rgb(248, 250, 253);
+pub(super) const MONITOR: C = C::from_rgb(16, 23, 36);
+pub(super) const PREVIEW_TEXT: C = C::from_rgb(247, 249, 253);
+pub(super) const PREVIEW_MUTED: C = C::from_rgb(187, 200, 219);
+pub(super) const SURFACE: C = C::from_rgb(237, 242, 248);
+pub(super) const SURFACE_HOVER: C = C::from_rgb(229, 239, 251);
+pub(super) const LINE: C = C::from_rgb(216, 224, 235);
+pub(super) const TEXT: C = C::from_rgb(20, 22, 26);
+pub(super) const MUTED: C = C::from_rgb(93, 104, 119);
+// Keep existing semantic token names for all call sites. MINT now means
+// accessible active blue; MINT_DARK is a *flat selection surface*, not text.
+pub(super) const MINT: C = C::from_rgb(0, 95, 205);
+pub(super) const MINT_DARK: C = C::from_rgb(217, 234, 255);
+pub(super) const ACCENT: C = C::from_rgb(0, 122, 255);
+pub(super) const PRIMARY: C = C::from_rgb(0, 102, 214);
+pub(super) const PRIMARY_INK: C = C::WHITE;
+pub(super) const PLAYHEAD: C = C::from_rgb(218, 91, 0);
+pub(super) const PLAYHEAD_INK: C = C::from_rgb(20, 22, 26);
+pub(super) const AUDIO_SURFACE: C = C::from_rgb(189, 217, 255);
+pub(super) const AUDIO_WAVEFORM: C = C::from_rgb(0, 99, 210);
+pub(super) const TITLE_SURFACE: C = C::from_rgb(222, 210, 255);
+pub(super) const VIDEO: C = C::from_rgb(35, 83, 143);
+pub(super) const AUDIO: C = C::from_rgb(21, 95, 120);
+pub(super) const TITLE: C = C::from_rgb(139, 73, 16);
+pub(super) const ALT_TRACK: C = C::from_rgb(98, 70, 159);
+const TOOLBAR: C = C::from_rgb(242, 245, 250);
+const INPUT: C = C::from_rgb(248, 250, 252);
+const FOCUS: C = C::from_rgb(0, 103, 207);
+const FOCUS_ON_PRIMARY: C = C::from_rgb(228, 243, 255);
+const DISABLED: C = C::from_rgb(98, 109, 125);
 pub(super) const SPACE: f32 = 4.0;
 pub(super) const GUTTER: f32 = 8.0;
-pub(super) const RADIUS: u8 = 4;
-pub(super) const TRACK_RADIUS: u8 = 3;
+pub(super) const RADIUS: u8 = 8;
+pub(super) const TRACK_RADIUS: u8 = 5;
 
 pub(super) fn configure(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
-    style.visuals = egui::Visuals::dark();
+    style.visuals = egui::Visuals::light();
     style.visuals.panel_fill = PANEL;
     style.visuals.window_fill = PANEL;
     style.visuals.faint_bg_color = SURFACE;
-    style.visuals.extreme_bg_color = MONITOR;
-    style.visuals.override_text_color = Some(TEXT);
+    style.visuals.extreme_bg_color = INPUT;
+    style.visuals.code_bg_color = SURFACE;
+    style.visuals.override_text_color = None;
     style.visuals.selection.bg_fill = MINT_DARK;
     style.visuals.selection.stroke = Stroke::new(1.0_f32, MINT);
     style.visuals.window_stroke = Stroke::new(1.0_f32, LINE);
-    style.visuals.window_corner_radius = egui::CornerRadius::same(6);
-    style.visuals.menu_corner_radius = egui::CornerRadius::same(RADIUS);
+    style.visuals.window_corner_radius = egui::CornerRadius::same(16);
+    style.visuals.menu_corner_radius = egui::CornerRadius::same(10);
     style.visuals.hyperlink_color = MINT;
+    style.visuals.warn_fg_color = TITLE;
+    style.visuals.error_fg_color = C::from_rgb(164, 34, 41);
+    style.visuals.window_shadow = egui::epaint::Shadow {
+        offset: [0, 3],
+        blur: 15,
+        spread: 0,
+        color: C::from_rgba_unmultiplied(32, 55, 90, 20),
+    };
+    style.visuals.popup_shadow = egui::epaint::Shadow {
+        offset: [0, 2],
+        blur: 11,
+        spread: 0,
+        color: C::from_rgba_unmultiplied(32, 55, 90, 22),
+    };
+    style.visuals.widgets.noninteractive.bg_fill = PANEL;
     style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, LINE);
-    style.visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, MUTED);
+    style.visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT);
     for widget in [
         &mut style.visuals.widgets.noninteractive,
         &mut style.visuals.widgets.inactive,
@@ -54,22 +89,28 @@ pub(super) fn configure(ctx: &egui::Context) {
         &mut style.visuals.widgets.open,
     ] {
         widget.corner_radius = egui::CornerRadius::same(RADIUS);
+        // An egui widget or control remains as precisely sized as before.
         widget.expansion = 0.0;
     }
-    style.visuals.widgets.inactive.bg_fill = SURFACE;
+    style.visuals.widgets.inactive.bg_fill = INPUT;
     style.visuals.widgets.inactive.weak_bg_fill = SURFACE;
     style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, LINE);
-    style.visuals.widgets.inactive.fg_stroke = Stroke::new(1.2_f32, MUTED);
+    style.visuals.widgets.inactive.fg_stroke = Stroke::new(1.2_f32, TEXT);
     style.visuals.widgets.hovered.bg_fill = SURFACE_HOVER;
     style.visuals.widgets.hovered.weak_bg_fill = SURFACE_HOVER;
-    style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, MUTED);
+    style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, C::from_rgb(180, 203, 231));
     style.visuals.widgets.hovered.fg_stroke = Stroke::new(1.3_f32, TEXT);
     style.visuals.widgets.active.bg_fill = MINT_DARK;
     style.visuals.widgets.active.weak_bg_fill = MINT_DARK;
-    style.visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, MINT);
+    style.visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, FOCUS);
     style.visuals.widgets.active.fg_stroke = Stroke::new(1.3_f32, MINT);
     style.visuals.widgets.open.bg_fill = SURFACE_HOVER;
     style.visuals.widgets.open.weak_bg_fill = SURFACE_HOVER;
+    style.visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, LINE);
+    style.visuals.widgets.open.fg_stroke = Stroke::new(1.2_f32, TEXT);
+    style.visuals.slider_trailing_fill = true;
+    style.visuals.handle_shape = egui::style::HandleShape::Circle;
+    // Keep original control spacing and input geometry for Stage A.
     style.spacing.button_padding = egui::vec2(8.0, 4.0);
     style.spacing.item_spacing = egui::vec2(8.0, 4.0);
     style.spacing.interact_size = egui::vec2(40.0, 24.0);
@@ -112,6 +153,7 @@ pub(super) fn panel_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(PANEL)
         .stroke(Stroke::new(1.0_f32, LINE))
+        .corner_radius(12)
         .inner_margin(egui::Margin::same(8))
 }
 
@@ -121,9 +163,18 @@ pub(super) fn monitor_frame() -> egui::Frame {
 
 pub(super) fn bar_frame() -> egui::Frame {
     egui::Frame::new()
-        .fill(BACKGROUND)
+        .fill(TOOLBAR)
         .stroke(Stroke::new(1.0_f32, LINE))
         .inner_margin(egui::Margin::symmetric(8, 4))
+}
+
+/// Preserve the ordinary egui Button response (no duplicate hit area, no
+/// synthetic command). The Stage A spring is confined to icon_action.
+pub(super) fn primary_button(label: &str) -> egui::Button<'_> {
+    egui::Button::new(RichText::new(label).strong().color(PRIMARY_INK))
+        .fill(PRIMARY)
+        .stroke(Stroke::NONE)
+        .corner_radius(9)
 }
 
 pub(super) fn brand(ui: &mut egui::Ui, compact: bool) {
@@ -131,10 +182,11 @@ pub(super) fn brand(ui: &mut egui::Ui, compact: bool) {
         let (r, _) = ui.allocate_exact_size(egui::vec2(24.0, 26.0), Sense::hover());
         let p = ui.painter_at(r);
         let point = |x, y| r.left_top() + egui::vec2(x, y);
-        let mark = Stroke::new(2.6_f32, MINT);
-        p.line_segment([point(6.0, 21.0), point(10.0, 5.0)], mark);
-        p.line_segment([point(10.0, 13.0), point(22.0, 5.0)], mark);
-        p.line_segment([point(10.0, 13.0), point(20.0, 21.0)], mark);
+        p.rect_filled(r.shrink2(egui::vec2(0.0, 1.0)), 6, PRIMARY);
+        let mark = Stroke::new(2.0_f32, PRIMARY_INK);
+        p.line_segment([point(8.0, 19.0), point(8.0, 6.0)], mark);
+        p.line_segment([point(8.0, 13.0), point(16.0, 6.0)], mark);
+        p.line_segment([point(8.0, 13.0), point(16.0, 19.0)], mark);
         if !compact {
             ui.label(
                 RichText::new("Kadrs Studio")
@@ -408,6 +460,114 @@ pub(super) fn glyph(p: &egui::Painter, rect: Rect, icon: Icon, color: C) {
     }
 }
 
+// One small value bank per viewport, bounded even when a project's widgets
+// come and go. The bank does not own Response, pointer state, or commands.
+#[derive(Clone, Copy)]
+struct MotionNode {
+    id: egui::Id,
+    seen: u64,
+    state: ButtonMotion,
+}
+
+#[derive(Clone, Default)]
+struct MotionBank {
+    pass: u64,
+    nodes: [Option<MotionNode>; 16],
+}
+
+impl MotionBank {
+    fn sample(&mut self, pass: u64, now: f64, id: egui::Id, input: ButtonInput) -> ButtonFrame {
+        if self.pass != pass {
+            self.pass = pass;
+            for slot in &mut self.nodes {
+                // Prune genuinely absent controls, not adjacent egui passes.
+                if slot.is_some_and(|node| pass.saturating_sub(node.seen) > 1) {
+                    *slot = None;
+                }
+            }
+        }
+        let existing = self
+            .nodes
+            .iter()
+            .position(|node| node.is_some_and(|node| node.id == id));
+        let active = input.enabled
+            && !input.reduced_motion
+            && (input.hovered || input.held || input.activated);
+        if !active && (existing.is_none() || !input.enabled || input.reduced_motion) {
+            if let Some(index) = existing {
+                self.nodes[index] = None;
+            }
+            return ButtonMotion::default().update(now, input);
+        }
+        let index = existing.unwrap_or_else(|| {
+            self.nodes
+                .iter()
+                .position(Option::is_none)
+                .unwrap_or_else(|| {
+                    self.nodes
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, slot)| slot.map_or(0, |node| node.seen))
+                        .map_or(0, |(index, _)| index)
+                })
+        });
+        let mut node = existing
+            .and_then(|slot| self.nodes[slot])
+            .unwrap_or(MotionNode {
+                id,
+                seen: pass,
+                state: ButtonMotion::default(),
+            });
+        node.seen = pass;
+        let frame = node.state.update(now, input);
+        self.nodes[index] = (active || frame.needs_repaint).then_some(node);
+        frame
+    }
+}
+
+fn opacity(rgb: [u8; 3], alpha: f32) -> C {
+    C::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], (255.0 * alpha).round() as u8)
+}
+
+fn face_color(base: C, delta: f32, alpha: f32) -> C {
+    let shade = |v: u8| {
+        let v = f32::from(v);
+        (if delta >= 0.0 {
+            v + (255.0 - v) * delta
+        } else {
+            v * (1.0 + delta)
+        })
+        .round()
+        .clamp(0.0, 255.0) as u8
+    };
+    opacity([shade(base.r()), shade(base.g()), shade(base.b())], alpha)
+}
+
+fn icon_motion(ui: &egui::Ui, response: &egui::Response) -> ButtonFrame {
+    let ctx = ui.ctx();
+    let pass = ctx.cumulative_pass_nr();
+    let now = ctx.input(|i| i.time);
+    let id = egui::Id::new(("kadrs.stage-a.icon-motion", ctx.viewport_id()));
+    let enabled = response.enabled() && ui.is_rect_visible(response.rect);
+    let input = ButtonInput {
+        enabled,
+        hovered: response.hovered(),
+        held: response.is_pointer_button_down_on(),
+        activated: response.clicked(),
+        // Honour the existing UI animation policy; no new user setting or
+        // unsupported claim about OS preference detection.
+        reduced_motion: ui.style().animation_time <= 0.0,
+    };
+    let frame = ctx.data_mut(|data| {
+        data.get_temp_mut_or_default::<MotionBank>(id)
+            .sample(pass, now, response.id, input)
+    });
+    if frame.needs_repaint {
+        ctx.request_repaint();
+    }
+    frame
+}
+
 pub(super) fn icon_action(
     ui: &mut egui::Ui,
     icon: Icon,
@@ -424,24 +584,75 @@ pub(super) fn icon_action(
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
     });
-    let p = ui.painter_at(r);
-    let color = if !ui.is_enabled() {
-        LINE
+    let spring = icon_motion(ui, &response);
+    // Motion changes paint only, bounded by the parent's clip and a small
+    // visual margin. All hit-testing and focus retain the nominal r.
+    let p = ui.painter().with_clip_rect(r.expand2(egui::vec2(2.0, 3.0)));
+    let enabled = response.enabled();
+    let primary = matches!(icon, Icon::Play | Icon::Pause);
+    let nominal_face = if primary {
+        Rect::from_center_size(r.center(), egui::Vec2::splat(r.width().min(r.height())))
+    } else {
+        r
+    };
+    let face = Rect::from_center_size(
+        nominal_face.center() - egui::vec2(0.0, spring.elevation_pt),
+        nominal_face.size() * spring.scale,
+    );
+    let radius = if primary { 15 } else { RADIUS };
+    let color = if !enabled {
+        DISABLED
+    } else if primary {
+        PRIMARY_INK
     } else if selected || response.hovered() {
         MINT
     } else {
         MUTED
     };
-    if selected || response.hovered() || response.has_focus() {
-        p.rect_filled(r, RADIUS, if selected { MINT_DARK } else { SURFACE_HOVER });
-        if response.has_focus() {
-            p.rect_stroke(
-                r,
-                RADIUS,
-                Stroke::new(1.0_f32, MINT),
-                egui::StrokeKind::Inside,
-            );
-        }
+    let material = (spring.shadow_opacity / 0.09)
+        .max(spring.inset_opacity / 0.075)
+        .max((spring.face_brightness_delta / 0.028).abs())
+        .clamp(0.0, 1.0);
+    if spring.shadow_opacity > 0.0 {
+        p.add(
+            egui::epaint::Shadow {
+                offset: [0, 1],
+                spread: 0,
+                blur: 6,
+                color: opacity([32, 55, 90], spring.shadow_opacity),
+            }
+            .as_shape(face, radius),
+        );
+    }
+    if primary || selected || material > 0.0 {
+        let (base, strength) = if primary {
+            (if enabled { PRIMARY } else { SURFACE }, 1.0)
+        } else if selected {
+            (MINT_DARK, 1.0)
+        } else {
+            (SURFACE_HOVER, material)
+        };
+        p.rect_filled(
+            face,
+            radius,
+            face_color(base, spring.face_brightness_delta, strength),
+        );
+    }
+    if spring.edge_opacity > 0.0 {
+        p.rect_stroke(
+            face,
+            radius,
+            Stroke::new(1.0_f32, opacity([255, 255, 255], spring.edge_opacity)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    if spring.inset_opacity > 0.0 {
+        p.rect_stroke(
+            face.shrink(0.6),
+            radius,
+            Stroke::new(1.0_f32, opacity([16, 36, 79], spring.inset_opacity)),
+            egui::StrokeKind::Inside,
+        );
     }
     if selected && !compact {
         p.rect_filled(
@@ -450,17 +661,17 @@ pub(super) fn icon_action(
                 egui::vec2(2.0, r.height() - 10.0),
             ),
             1.0,
-            MINT,
+            ACCENT,
         );
     }
     let center = if compact {
-        r.center()
+        face.center()
     } else {
-        r.center() - egui::vec2(0.0, 7.0)
+        face.center() - egui::vec2(0.0, 7.0)
     };
     glyph(
         &p,
-        Rect::from_center_size(center, egui::Vec2::splat(18.0)),
+        Rect::from_center_size(center, egui::Vec2::splat(18.0 * spring.scale)),
         icon,
         color,
     );
@@ -471,6 +682,14 @@ pub(super) fn icon_action(
             label,
             FontId::proportional(10.0),
             color,
+        );
+    }
+    if enabled && response.has_focus() {
+        p.rect_stroke(
+            nominal_face,
+            radius,
+            Stroke::new(1.0_f32, if primary { FOCUS_ON_PRIMARY } else { FOCUS }),
+            egui::StrokeKind::Inside,
         );
     }
     response.on_hover_text(label)
@@ -586,6 +805,166 @@ pub(super) fn thumbnail_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stage_a_chrome_keeps_known_solid_text_contrast() {
+        fn luminance(c: C) -> f64 {
+            let channel = |c: u8| {
+                let v = f64::from(c) / 255.0;
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
+        }
+        for (text, fill) in [
+            (PRIMARY_INK, PRIMARY),
+            (TEXT, PANEL),
+            (MUTED, PANEL),
+            (MINT, MINT_DARK),
+            (PREVIEW_TEXT, MONITOR),
+            (PREVIEW_MUTED, MONITOR),
+        ] {
+            let l = luminance(text);
+            let r = luminance(fill);
+            assert!(
+                (l.max(r) + 0.05) / (l.min(r) + 0.05) >= 4.5,
+                "{text:?} on {fill:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn button_motion_bank_is_bounded_and_prunes_widget_ids_not_drawn() {
+        let mut bank = MotionBank::default();
+        for n in 0..64 {
+            bank.sample(
+                1,
+                0.0,
+                egui::Id::new(n),
+                ButtonInput {
+                    enabled: true,
+                    hovered: true,
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(bank.nodes.iter().flatten().count(), 16);
+        let id = egui::Id::new("other-pass");
+        let flat = bank.sample(
+            3,
+            0.25,
+            id,
+            ButtonInput {
+                enabled: true,
+                ..Default::default()
+            },
+        );
+        assert!(!flat.needs_repaint && flat.shadow_opacity == 0.0);
+        assert!(bank.nodes.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn real_stage_a_icon_draw_springs_without_moving_hit_or_delaying_command() {
+        use egui::{Event, Key, Modifiers, PointerButton};
+        let ctx = egui::Context::default();
+        configure(&ctx);
+        let draw = |t, events, disable: bool, focus: bool| {
+            let mut observed = None;
+            let out = ctx.run(
+                egui::RawInput {
+                    time: Some(t),
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(260.0, 100.0),
+                    )),
+                    events,
+                    ..egui::RawInput::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.add_enabled_ui(!disable, |ui| {
+                            let r = icon_action(ui, Icon::Back, "Предыдущий кадр", true, false);
+                            if focus {
+                                r.request_focus();
+                            }
+                            observed = Some((r.id, r.rect, r.clicked()));
+                        });
+                    });
+                },
+            );
+            (observed.unwrap(), out)
+        };
+        fn shadow(output: &egui::FullOutput) -> Option<(&egui::epaint::RectShape, Rect)> {
+            output.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.blur_width > 0.0 => Some((r, s.clip_rect)),
+                _ => None,
+            })
+        }
+        let (base, idle) = draw(0.0, vec![], false, false);
+        assert_eq!(base.1.size(), egui::vec2(30.0, 26.0));
+        assert!(shadow(&idle).is_none());
+        let at = base.1.center();
+        draw(0.01, vec![Event::PointerMoved(at)], false, false);
+        let (hover, raised) = draw(0.151, vec![], false, false);
+        assert_eq!((hover.0, hover.1), (base.0, base.1));
+        let (visible_shadow, clip) = shadow(&raised).expect("actual Stage A raised material");
+        assert!(visible_shadow.fill.a() > 0);
+        assert!(clip.intersects(base.1) && clip.size().x <= base.1.width() + 4.0);
+        let pointer = |pressed| Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let (pressed, _) = draw(0.18, vec![pointer(true)], false, false);
+        assert!(!pressed.2);
+        let (held, stopped_shadow) = draw(0.261, vec![], false, false);
+        assert_eq!(held.1, base.1);
+        assert!(shadow(&stopped_shadow).is_none());
+        let (released, _) = draw(0.28, vec![pointer(false)], false, false);
+        assert!(released.2 && released.1 == base.1);
+        let outside = egui::pos2(200.0, 70.0);
+        draw(0.6, vec![Event::PointerMoved(outside)], false, true);
+        let (settled, _) = draw(0.8, vec![], false, false);
+        assert!(!settled.2);
+        let enter = Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let (key, _) = draw(0.81, vec![enter], false, false);
+        assert!(key.2 && key.1 == base.1);
+        let (disabled, flat) = draw(0.84, vec![Event::PointerMoved(at)], true, false);
+        assert!(!disabled.2 && shadow(&flat).is_none());
+
+        // Simulates the existing style policy arriving from a host; no OS
+        // preference detection or new application setting is claimed.
+        ctx.style_mut(|s| s.animation_time = 0.0);
+        draw(0.90, vec![], false, false);
+        let (_, static_feedback) = draw(0.91, vec![Event::PointerMoved(at)], false, false);
+        assert!(shadow(&static_feedback).is_none());
+    }
+
+    #[test]
+    fn stopped_play_remains_flat_blue_even_without_selection() {
+        let ctx = egui::Context::default();
+        configure(&ctx);
+        let mut hit = Rect::NOTHING;
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                hit = icon_action(ui, Icon::Play, "Воспроизвести", true, false).rect;
+            });
+        });
+        assert_eq!(hit.size(), egui::vec2(30.0, 26.0));
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+            if r.fill == PRIMARY && r.rect.center() == hit.center()
+                && r.rect.size() == egui::Vec2::splat(26.0) && r.blur_width == 0.0 && r.stroke.width == 0.0)));
+    }
+
     #[test]
     fn desktop_layout_keeps_target_proportions_and_usable_compact_center() {
         let full = layout(egui::vec2(1340.0, 900.0));

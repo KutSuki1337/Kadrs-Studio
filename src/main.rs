@@ -1,5 +1,9 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod design;
+mod liquid_glass_backdrop;
+mod liquid_glass_layout;
+mod liquid_glass_motion;
+mod liquid_glass_view;
 mod studio03;
 mod studio04;
 mod studio05;
@@ -106,7 +110,7 @@ fn main() -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1536.0, 864.0])
-            .with_min_inner_size([960.0, 640.0]),
+            .with_min_inner_size([900.0, 500.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -271,6 +275,7 @@ struct Studio {
     sdr_lut: studio_sdr_lut::SdrLutUi,
     pip_chroma_ui: studio_pip_chroma::PipChromaUi,
     title_style10: TitleStyle,
+    glass_view: liquid_glass_view::GlassView,
     edit: Option<Edit>,
     kind: TransitionKind,
     projection08: TransitionProjection,
@@ -366,6 +371,7 @@ impl Studio {
             sdr_lut: studio_sdr_lut::SdrLutUi::default(),
             pip_chroma_ui: studio_pip_chroma::PipChromaUi::default(),
             title_style10: TitleStyle::default(),
+            glass_view: liquid_glass_view::GlassView::default(),
             edit: None,
             kind: TransitionKind::Dissolve,
             projection08: TransitionProjection::default(),
@@ -2317,12 +2323,79 @@ impl Studio {
 impl Studio {
     fn banner(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         use design::Icon;
+        use liquid_glass_layout::{partition_header, HeaderMeasure, Span};
         let space = ui.available_width();
-        let compact = space < 1050.0;
-        let (bar, _) = ui.allocate_exact_size(egui::vec2(space, 26.0), Sense::hover());
-        let left = Rect::from_min_max(bar.min, egui::pos2(bar.center().x - 86.0, bar.bottom()));
-        ui.scope_builder(egui::UiBuilder::new().max_rect(left), |ui| {
-            ui.horizontal(|ui| {
+        let (bar, _) = ui.allocate_exact_size(egui::vec2(space, 36.0), Sense::hover());
+        // Measure the visible chrome before constructing any interactive menu.
+        // Widths are egui logical points, not another multiplication by DPI.
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let text_width = |text: &str, font: FontId| {
+            ui.fonts(|fonts| {
+                fonts
+                    .layout_no_wrap(text.to_owned(), font, C::WHITE)
+                    .size()
+                    .x
+            })
+        };
+        let buttons = ["Файл", "Правка", "Вид"]
+            .into_iter()
+            .map(|label| {
+                (text_width(label, font.clone()) + 2.0 * ui.spacing().button_padding.x + 2.0)
+                    .max(ui.spacing().interact_size.x)
+            })
+            .sum::<f32>();
+        // Fixed controls: two existing 30pt action buttons, 24pt mark,
+        // two separators, and measured font/padding under the current style.
+        let compact_left = buttons + 60.0 + 24.0 + 16.0 + 9.0 * 4.0;
+        let regular_left =
+            compact_left + text_width("Kadrs Studio", FontId::proportional(15.0)) + 9.0 * 4.0 + 8.0;
+        let export_width =
+            (text_width("Экспорт", font) + 2.0 * ui.spacing().button_padding.x + 16.0)
+                .max(110.0)
+                .ceil();
+        let preferred_title = self
+            .file
+            .as_deref()
+            .and_then(Path::file_stem)
+            .map(|name| text_width(&name.to_string_lossy(), FontId::proportional(13.0)))
+            .unwrap_or(110.0)
+            + 90.0;
+        let slots = partition_header(
+            space,
+            HeaderMeasure {
+                regular_left,
+                compact_left,
+                export: export_width,
+                title_preferred: preferred_title,
+                title_min: 38.0,
+            },
+        )
+        .ok();
+        let compact = slots.is_none_or(|slots| slots.compact_brand);
+        let stacked = slots.is_none() && space < compact_left + export_width + 8.0;
+        let rect = |span: Span| {
+            Rect::from_min_max(
+                egui::pos2(bar.left() + span.start, bar.top()),
+                egui::pos2(bar.left() + span.end, bar.bottom()),
+            )
+        };
+        let left = slots.map(|s| rect(s.left)).unwrap_or_else(|| {
+            // Below the desktop width floor, keep each live group and omit
+            // the decorative title. If needed Export takes its own row.
+            if stacked {
+                return bar;
+            }
+            Rect::from_min_max(
+                bar.min,
+                egui::pos2(
+                    (bar.right() - export_width - 8.0).max(bar.left()),
+                    bar.bottom(),
+                ),
+            )
+        });
+        ui.scope_builder(egui::UiBuilder::new().max_rect(left)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = if compact { 4.0 } else { 8.0 };
                 design::brand(ui, compact);
                 ui.separator();
@@ -2675,34 +2748,43 @@ impl Studio {
             if self.dirty() { "* " } else { "" },
             name
         );
-        let width = ((space - if compact { 570.0 } else { 720.0 }) * 0.8).clamp(110.0, 620.0);
-        let center = Rect::from_center_size(bar.center(), egui::vec2(width, bar.height()));
-        ui.scope_builder(
-            egui::UiBuilder::new()
-                .max_rect(center)
-                .layout(egui::Layout::centered_and_justified(
-                    egui::Direction::LeftToRight,
-                )),
-            |ui| {
-                ui.add(
-                    egui::Label::new(Rich::new(&project).size(13.0).strong().color(WHITE))
-                        .truncate(),
-                )
-                .on_hover_text(&project);
-            },
-        );
-        let export_width = 110.0;
-        let right = Rect::from_min_max(egui::pos2(bar.right() - export_width, bar.top()), bar.max);
+        if let Some(s) = slots {
+            let center = rect(s.title);
+            ui.scope_builder(
+                egui::UiBuilder::new().max_rect(center).layout(
+                    egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                ),
+                |ui| {
+                    ui.set_clip_rect(ui.clip_rect().intersect(center));
+                    ui.add(
+                        egui::Label::new(Rich::new(&project).size(13.0).strong().color(WHITE))
+                            .truncate(),
+                    )
+                    .on_hover_text(&project);
+                },
+            );
+        }
+        let export_row = if stacked {
+            ui.allocate_exact_size(egui::vec2(space, 30.0), Sense::hover())
+                .0
+        } else {
+            bar
+        };
+        let right = slots.map(|s| rect(s.export)).unwrap_or_else(|| {
+            Rect::from_min_max(
+                egui::pos2(
+                    (export_row.right() - export_width).max(export_row.left()),
+                    export_row.top(),
+                ),
+                export_row.max,
+            )
+        });
         ui.scope_builder(
             egui::UiBuilder::new()
                 .max_rect(right)
                 .layout(egui::Layout::right_to_left(egui::Align::Center)),
             |ui| {
-                let button =
-                    egui::Button::new(Rich::new("Экспорт").strong().color(design::BACKGROUND))
-                        .fill(design::MINT)
-                        .stroke(Stroke::new(1.0_f32, design::MINT))
-                        .min_size(egui::vec2(88.0, 24.0));
+                let button = design::primary_button("Экспорт").min_size(egui::vec2(88.0, 24.0));
                 let spec = format!(
                     "MP4 · {}×{} / {} кадр/с",
                     self.cut.base.width, self.cut.base.height, self.cut.base.fps
@@ -2846,13 +2928,16 @@ impl Studio {
                 let columns = if content >= 208.0 { 2 } else { 1 };
                 let card_w = (content - (columns - 1) as f32 * design::GUTTER) / columns as f32;
                 let image_h = (card_w * 9.0 / 16.0).clamp(44.0, 115.0);
+                // On the narrower Stage A Media panel the existing labels
+                // wrap instead of painting across the panel boundary.
+                let narrow_actions = content < 300.0;
                 let reserve = if self.cut.native_v1.is_some() && self.bin_selection
                     .and_then(|i| self.assets.get(i))
                     .is_some_and(|asset| matches!(asset, Asset::Video(_)))
                 {
-                    54.0
+                    if narrow_actions { 78.0 } else { 54.0 }
                 } else if self.bin_selection.is_some() {
-                    30.0
+                    if narrow_actions { 54.0 } else { 30.0 }
                 } else {
                     6.0
                 };
@@ -2952,7 +3037,7 @@ impl Studio {
                                                     egui::Vec2::splat(22.0),
                                                 ),
                                                 icon,
-                                                SOFT,
+                                                design::PREVIEW_MUTED,
                                             );
                                         }
                                         let label = frame_time(asset.len(), self.cut.base.fps);
@@ -2970,7 +3055,7 @@ impl Studio {
                                             Align2::RIGHT_CENTER,
                                             label,
                                             FontId::monospace(9.0),
-                                            WHITE,
+                                            design::PREVIEW_TEXT,
                                         );
                                         let label_rect = Rect::from_min_max(
                                             egui::pos2(r.left() + 6.0, thumb.bottom() + 1.0),
@@ -3017,7 +3102,7 @@ impl Studio {
                         }
                     });
                 if let Some(asset) = self.bin_selection.and_then(|i| self.assets.get(i)).cloned() {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.menu_button("На таймлайн…", |ui| {
                             self.add_media_menu(ui, &asset)
                         });
@@ -3750,7 +3835,7 @@ impl Studio {
             || self.draft_error.is_some()
             || self.audio_warning.is_some()
             || self.tools.as_ref().is_ok_and(|t| t.ffplay().is_none());
-        let footer = if feedback { 62.0 } else { 34.0 };
+        let footer = if feedback { 70.0 } else { 42.0 };
         let room = (ui.available_size() - egui::vec2(0.0, footer)).max(mins);
         let (r, _) = ui.allocate_exact_size(room, Sense::hover());
         let p = ui.painter_at(r);
@@ -3761,7 +3846,13 @@ impl Studio {
         if let Some(t) = self.program_texture() {
             let dim = t.size_vec2();
             let scale = (room.x / dim.x).min(room.y / dim.y);
-            p.image(
+            let mut image_painter = p.clone();
+            if !ui.is_enabled() {
+                // Preserve the accepted .81 disabled Program fade even
+                // though the surrounding interface is now a light theme.
+                image_painter.set_fade_to_color(Some(C::from_gray(27)));
+            }
+            image_painter.image(
                 t.id(),
                 Rect::from_center_size(r.center(), dim * scale),
                 Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
@@ -3803,14 +3894,14 @@ impl Studio {
                 Align2::CENTER_CENTER,
                 head,
                 FontId::proportional(23.0),
-                WHITE,
+                design::PREVIEW_TEXT,
             );
             p.text(
                 r.center() + egui::vec2(0.0, 18.0),
                 Align2::CENTER_CENTER,
                 hint,
                 FontId::proportional(12.0),
-                SOFT,
+                design::PREVIEW_MUTED,
             );
         }
         let fps = clock.map_or(self.cut.base.fps.max(1), ProgramClock::fps);
@@ -3821,9 +3912,11 @@ impl Studio {
             ordinal.map(u128::from)
         };
         let w = ui.available_width();
-        let (bar, _) = ui.allocate_exact_size(egui::vec2(w, 27.0), Sense::hover());
+        let (bar, _) = ui.allocate_exact_size(egui::vec2(w, 32.0), Sense::hover());
         let center_width = if w >= 530.0 { 182.0 } else { 107.0 };
         let center = Rect::from_center_size(bar.center(), egui::vec2(center_width, bar.height()));
+        self.glass_view
+            .paint_footer(ui, bar, center.expand2(egui::vec2(6.0, 0.0)).intersect(bar));
         let left = Rect::from_min_max(bar.min, egui::pos2(center.left() - 3.0, bar.bottom()));
         let right = Rect::from_min_max(egui::pos2(center.right() + 3.0, bar.top()), bar.max);
         ui.scope_builder(
@@ -4133,10 +4226,33 @@ impl eframe::App for Studio {
             }
             self.shortcuts(ctx);
         }
-        let layout = design::layout(ctx.screen_rect().size());
+        let viewport = ctx.screen_rect().size();
+        let header_cap = if viewport.x < 510.0 {
+            if self.qa.is_some() {
+                146.0
+            } else {
+                108.0
+            }
+        } else if self.qa.is_some() {
+            76.0
+        } else {
+            48.0
+        };
+        let layout =
+            liquid_glass_layout::partition_workspace(viewport.x, viewport.y, header_cap, 20.0)
+                .map(|slots| design::DesktopLayout {
+                    media_width: slots.media.width(),
+                    inspector_width: slots.inspector.width(),
+                    timeline_height: slots.timeline_toolbar_y.width()
+                        + slots.timeline_body_y.width(),
+                })
+                .unwrap_or_else(|_| design::layout(viewport));
+        // No platform reduced-transparency signal is assumed here. The solid
+        // alternative is automatic until a matching UI atlas is available.
+        self.glass_view.begin_frame(ctx, 0, false);
         // A non-compact child must never claim the workspace height.
         egui::TopBottomPanel::top("bar")
-            .max_height(if self.qa.is_some() { 65.0 } else { 38.0 })
+            .max_height(header_cap)
             .frame(design::bar_frame())
             .show(ctx, |ui| {
                 ui.add_enabled_ui(active, |ui| self.banner(ui, ctx));
@@ -4168,7 +4284,11 @@ impl eframe::App for Studio {
                     if self.importing || self.draft_cancel.is_some() {
                         ui.spinner();
                     }
-                    let color = if self.note.1 { C::LIGHT_RED } else { SOFT };
+                    let color = if self.note.1 {
+                        C::from_rgb(161, 41, 47)
+                    } else {
+                        SOFT
+                    };
                     ui.add(
                         egui::Label::new(Rich::new(&self.note.0).color(color).small()).truncate(),
                     )
@@ -4181,18 +4301,25 @@ impl eframe::App for Studio {
             .show(ctx, |ui| {
                 ui.add_enabled_ui(active, |ui| self.timeline(ui));
             });
-        egui::SidePanel::left("bin")
+        let bin = egui::SidePanel::left("bin")
             .exact_width(layout.media_width)
-            .frame(design::panel_frame())
+            .frame(liquid_glass_view::sidebar_frame(design::panel_frame()))
             .show(ctx, |ui| {
+                let slot = self.glass_view.reserve_sidebar(ui);
                 ui.add_enabled_ui(active, |ui| self.bin(ui, ctx));
+                slot
             });
-        egui::SidePanel::right("edit")
+        self.glass_view.paint_sidebar(bin.inner, bin.response.rect);
+        let inspector = egui::SidePanel::right("edit")
             .exact_width(layout.inspector_width)
-            .frame(design::panel_frame())
+            .frame(liquid_glass_view::sidebar_frame(design::panel_frame()))
             .show(ctx, |ui| {
+                let slot = self.glass_view.reserve_sidebar(ui);
                 ui.add_enabled_ui(active, |ui| self.inspector(ui));
+                slot
             });
+        self.glass_view
+            .paint_sidebar(inspector.inner, inspector.response.rect);
         egui::CentralPanel::default()
             .frame(design::monitor_frame())
             .show(ctx, |ui| {

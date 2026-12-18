@@ -1052,6 +1052,47 @@ impl Studio {
                     .on_hover_text("Масштаб таймлайна");
             });
         });
+        // Presentation colors only. Rows, hot zones, frame positions and
+        // source thumbnail data are still owned by the original geometry.
+        const RULER_FILL: C = C::from_rgb(244, 247, 252);
+        const ROW_LIGHT: C = C::from_rgb(248, 250, 253);
+        const ROW_COOL: C = C::from_rgb(241, 245, 251);
+        const ROW_RULE: C = C::from_rgb(216, 224, 235);
+        const TICK: C = C::from_rgb(148, 166, 190);
+        const INK: C = C::from_rgb(20, 22, 26);
+        const QUIET: C = C::from_rgb(82, 95, 114);
+        const DISABLED: C = C::from_rgb(108, 121, 142);
+        const CHOICE: C = C::from_rgb(0, 102, 214);
+        const CHOICE_WASH: C = C::from_rgb(217, 234, 255);
+        const WAVE_BLUE: C = C::from_rgb(27, 105, 204);
+        const WAVE_MUTE: C = C::from_rgb(114, 132, 155);
+        const KEY_AMBER: C = C::from_rgb(164, 80, 10);
+        const IMPACT_TEAL: C = C::from_rgb(26, 107, 92);
+        const OBS_VIOLET: C = C::from_rgb(99, 69, 160);
+        const PLAYHEAD_LINE: C = C::from_rgb(185, 78, 4);
+        const PLAYHEAD_ORANGE: C = C::from_rgb(255, 117, 0);
+        const PLAYHEAD_GUARD: C = C::from_rgb(255, 247, 238);
+        let row_fill = |row| if row % 2 == 0 { ROW_LIGHT } else { ROW_COOL };
+        // Mix opaque UI swatches in their display code values. This is
+        // never used on waveform samples, thumbnails, or output media.
+        let swatch = |from: C, toward: C, amount: u16| {
+            let channel = |a: u8, b: u8| {
+                ((u16::from(a) * (100 - amount) + u16::from(b) * amount + 50) / 100) as u8
+            };
+            C::from_rgb(
+                channel(from.r(), toward.r()),
+                channel(from.g(), toward.g()),
+                channel(from.b(), toward.b()),
+            )
+        };
+        let lane_paint = |l: &Lane| match l.id {
+            LaneId::Titles => (C::from_rgb(222, 210, 255), C::from_rgb(92, 67, 138)),
+            LaneId::Audio(_) => (C::from_rgb(189, 217, 255), C::from_rgb(23, 90, 176)),
+            LaneId::Base => (C::from_rgb(222, 233, 247), C::from_rgb(49, 93, 143)),
+            // Other lanes retain their existing semantic hue (CC, 3D,
+            // video layers), adapted to a light fill and contrasting ink.
+            _ => (swatch(l.color, ROW_LIGHT, 70), swatch(l.color, INK, 68)),
+        };
         let lane = lanes(&self.cut);
         let row_of = |id| lane.iter().position(|l| l.id == id);
         let len = self.len().max(1);
@@ -1084,20 +1125,20 @@ impl Studio {
                     let (labels, _) =
                         ui.allocate_exact_size(egui::vec2(label_width, height), Sense::hover());
                     let p = ui.painter_at(labels);
-                    p.rect_filled(labels, design::TRACK_RADIUS, BG);
+                    p.rect_filled(labels, design::TRACK_RADIUS, RULER_FILL);
                     p.text(
                         labels.left_top() + egui::vec2(10.0, 14.0),
                         Align2::LEFT_CENTER,
                         "ДОРОЖКИ",
                         FontId::proportional(10.0),
-                        SOFT,
+                        QUIET,
                     );
                     for (row, l) in lane.iter().enumerate() {
                         let strip = rows.strip(labels, row);
-                        p.rect_filled(strip, 0.0, if row % 2 == 0 { PANEL } else { BG });
+                        p.rect_filled(strip, 0.0, row_fill(row));
                         p.line_segment(
                             [strip.left_top(), strip.right_top()],
-                            Stroke::new(1.0_f32, BORDER),
+                            Stroke::new(1.0_f32, ROW_RULE),
                         );
                         let text = p.with_clip_rect(strip.shrink(2.0));
                         let icon = match l.id {
@@ -1108,7 +1149,7 @@ impl Studio {
                             LaneId::Video(_) | LaneId::Base => Icon::Video,
                         };
                         let y = strip.center().y;
-                        let tint = if l.enabled { l.color } else { SOFT };
+                        let tint = if l.enabled { lane_paint(l).1 } else { DISABLED };
                         design::glyph(
                             &text,
                             Rect::from_center_size(
@@ -1157,9 +1198,12 @@ impl Studio {
                             let label = if locked { "EDIT LOCK включён" } else { "EDIT LOCK выключен" };
                             response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label));
                             if locked || sync || response.hovered() || response.has_focus() {
-                                text.rect_filled(button, 4.0, SOFT.gamma_multiply(0.17));
+                                text.rect_filled(button, 4.0, CHOICE_WASH);
                             }
-                            paint_lock(&text, button, locked, sync, if locked || response.hovered() { design::MINT } else { SOFT });
+                            if response.has_focus() {
+                                text.rect_stroke(button, 4.0, Stroke::new(1.0_f32, CHOICE), egui::StrokeKind::Inside);
+                            }
+                            paint_lock(&text, button, locked, sync, if locked || response.hovered() { CHOICE } else { QUIET });
                             let info = if matches!(edit_lane, EditLane::Audio(_)) {
                                 format!("{label} · SYNC {}\nНастроить защиту дорожки", if sync { "включён (точка)" } else { "выключен" })
                             } else {
@@ -1186,7 +1230,7 @@ impl Studio {
                             Align2::LEFT_CENTER,
                             label,
                             FontId::proportional(11.0),
-                            if l.enabled { WHITE } else { SOFT },
+                            if l.enabled { INK } else { DISABLED },
                         );
                         if let Some((ic, tip)) = toggle_info {
                             let button = Rect::from_center_size(
@@ -1206,16 +1250,19 @@ impl Studio {
                                 )
                             });
                             if response.hovered() || response.has_focus() {
-                                text.rect_filled(button, 4.0, SOFT.gamma_multiply(0.14));
+                                text.rect_filled(button, 4.0, CHOICE_WASH);
+                            }
+                            if response.has_focus() {
+                                text.rect_stroke(button, 4.0, Stroke::new(1.0_f32, CHOICE), egui::StrokeKind::Inside);
                             }
                             design::glyph(
                                 &text,
                                 button.shrink(4.0),
                                 ic,
-                                if response.hovered() {
-                                    design::MINT
+                                if response.hovered() || response.has_focus() {
+                                    CHOICE
                                 } else {
-                                    SOFT
+                                    QUIET
                                 },
                             );
                             if response.on_hover_text(tip).clicked() {
@@ -1233,7 +1280,7 @@ impl Studio {
                                 Sense::click_and_drag(),
                             );
                             let p = ui.painter_at(r);
-                            p.rect_filled(r, design::TRACK_RADIUS, MON);
+                            p.rect_filled(r, design::TRACK_RADIUS, RULER_FILL);
                             let x = |ms: u64| {
                                 r.left() + r.width() * (ms as f64 / visual_len as f64) as f32
                             };
@@ -1245,10 +1292,10 @@ impl Studio {
                             let row_at = |pos: egui::Pos2| rows.at(pos.y - r.top());
                             for (idx, _) in lane.iter().enumerate() {
                                 let strip = rows.strip(r, idx);
-                                p.rect_filled(strip, 0.0, if idx % 2 == 0 { PANEL } else { BG });
+                                p.rect_filled(strip, 0.0, row_fill(idx));
                                 p.line_segment(
                                     [strip.left_top(), strip.right_top()],
-                                    Stroke::new(1.0_f32, BORDER),
+                                    Stroke::new(1.0_f32, ROW_RULE),
                                 );
                             }
                             let marks = (r.width() / 92.0).clamp(2.0, 70.0) as u64;
@@ -1259,13 +1306,13 @@ impl Studio {
                                         egui::pos2(x(ms), r.top() + 20.0),
                                         egui::pos2(x(ms), r.bottom()),
                                     ],
-                                    Stroke::new(0.65_f32, BORDER),
+                                    Stroke::new(0.65_f32, ROW_RULE),
                                 );
                                 let label = short_time(ms);
                                 let font = FontId::monospace(10.0);
-                                let galley = p.layout_no_wrap(label, font, SOFT);
+                                let galley = p.layout_no_wrap(label, font, QUIET);
                                 let label_x = (x(ms) + 5.0).min(r.right() - galley.size().x - 3.0);
-                                p.galley(egui::pos2(label_x, r.top() + 5.0), galley, SOFT);
+                                p.galley(egui::pos2(label_x, r.top() + 5.0), galley, QUIET);
                             }
                             let minor = (step / 8).max(1);
                             if step >= 4 {
@@ -1286,7 +1333,7 @@ impl Studio {
                                             ),
                                             egui::pos2(x(ms), r.top() + RULER - 2.0),
                                         ],
-                                        Stroke::new(0.7_f32, SOFT.gamma_multiply(0.48)),
+                                        Stroke::new(0.7_f32, TICK),
                                     );
                                 }
                             }
@@ -1321,11 +1368,11 @@ impl Studio {
                                     )
                                 });
                                 let color = if response.hovered() || response.has_focus() {
-                                    WHITE
+                                    CHOICE
                                 } else if mark.sample < beat_end {
-                                    GOLD
+                                    KEY_AMBER
                                 } else {
-                                    SOFT
+                                    DISABLED
                                 };
                                 p.add(egui::Shape::convex_polygon(
                                     vec![
@@ -1378,11 +1425,11 @@ impl Studio {
                                     )
                                 });
                                 let color = if response.hovered() || response.has_focus() {
-                                    WHITE
+                                    CHOICE
                                 } else if active {
-                                    design::MINT
+                                    IMPACT_TEAL
                                 } else {
-                                    SOFT
+                                    DISABLED
                                 };
                                 p.add(egui::Shape::convex_polygon(
                                     vec![
@@ -1391,7 +1438,7 @@ impl Studio {
                                         center + egui::vec2(0.0, 5.0),
                                         center - egui::vec2(5.0, 0.0),
                                     ],
-                                    if active { color } else { MON },
+                                    if active { color } else { RULER_FILL },
                                     Stroke::new(1.0_f32, color),
                                 ));
                                 if response.on_hover_text(title).clicked() {
@@ -1416,7 +1463,7 @@ impl Studio {
                                 response.widget_info(|| egui::WidgetInfo::labeled(
                                     egui::WidgetType::Button, true, &label,
                                 ));
-                                let color = if response.hovered() || response.has_focus() { WHITE } else { design::ALT_TRACK };
+                                let color = if response.hovered() || response.has_focus() { CHOICE } else { OBS_VIOLET };
                                 p.rect_filled(Rect::from_center_size(center, egui::vec2(7.0, 7.0)), 1.0, color);
                                 p.line_segment([center + egui::vec2(0.0, 3.0),
                                     center + egui::vec2(0.0, 5.0)], Stroke::new(1.0_f32, color));
@@ -1778,30 +1825,26 @@ impl Studio {
                             }
                             for b in &blocks {
                                 let rect = rect_for(b);
-                                let color = lane[b.row].color;
+                                let (swatch_fill, color) = lane_paint(&lane[b.row]);
                                 let active = self.choice == Some(b.sel);
                                 if !ui.is_rect_visible(rect) {
                                     continue;
                                 }
                                 let lane_active = lane[b.row].enabled;
                                 let fill = if !lane_active {
-                                    color.gamma_multiply(0.13)
-                                } else if matches!(b.sel, Selection::Video(_)) {
-                                    C::from_rgb(38, 65, 98)
-                                } else if matches!(b.sel, Selection::Audio(_)) {
-                                    C::from_rgb(18, 60, 53)
-                                } else if active {
-                                    color.gamma_multiply(0.37)
+                                    swatch(swatch_fill, ROW_COOL, 76)
+                                } else if active && matches!(b.sel, Selection::Video(_)) {
+                                    CHOICE_WASH
                                 } else {
-                                    color.gamma_multiply(0.26)
+                                    swatch_fill
                                 };
                                 p.rect_filled(rect, design::TRACK_RADIUS, fill);
                                 let edge = Stroke::new(
                                     if active { 1.5_f32 } else { 0.75_f32 },
                                     if active {
-                                        design::MINT
+                                        CHOICE
                                     } else {
-                                        color.gamma_multiply(0.62)
+                                        swatch(color, fill, 60)
                                     },
                                 );
                                 if rect.width() > 13.0 {
@@ -1853,19 +1896,11 @@ impl Studio {
                                             egui::pos2(rect.right() - 2.0, rect.bottom() - 2.0),
                                         );
                                         let wave_painter = sub.with_clip_rect(graph);
+                                        let wave_ink = if lane_active { WAVE_BLUE } else { WAVE_MUTE };
                                         if let Some((_, plan)) = planning.as_ref() {
-                                            draw_curve_wave(&wave_painter, graph, w, plan, color);
+                                            draw_curve_wave(&wave_painter, graph, w, plan, wave_ink);
                                         } else {
-                                            draw_wave(
-                                                &wave_painter,
-                                                graph,
-                                                w,
-                                                if lane_active {
-                                                    color
-                                                } else {
-                                                    color.gamma_multiply(0.42)
-                                                },
-                                            );
+                                            draw_wave(&wave_painter, graph, w, wave_ink);
                                         }
                                     }
                                     if let Some((curve, plan)) = planning.as_ref() {
@@ -1873,7 +1908,7 @@ impl Studio {
                                             let at = b.from.saturating_add(
                                                 plan.output_at(k.source_ms as f64).round() as u64,
                                             );
-                                            paint_key(&sub, x(at), rect.bottom() - 13.0, GOLD);
+                                            paint_key(&sub, x(at), rect.bottom() - 13.0, KEY_AMBER);
                                         }
                                     }
                                     let label_icon = match b.sel {
@@ -1900,7 +1935,7 @@ impl Studio {
                                                 egui::Vec2::splat(13.0),
                                             ),
                                             icon,
-                                            if lane_active { WHITE } else { SOFT },
+                                            if lane_active { INK } else { DISABLED },
                                         );
                                     }
                                     sub.text(
@@ -1916,7 +1951,7 @@ impl Studio {
                                         } else {
                                             11.5
                                         }),
-                                        if lane_active { WHITE } else { SOFT },
+                                        if lane_active { INK } else { DISABLED },
                                     );
                                     if let Selection::Overlay(id) = b.sel {
                                         if let Some(fx) = self.cut.transform_fx.get(&id) {
@@ -1925,7 +1960,7 @@ impl Studio {
                                                     &sub,
                                                     x(b.from.saturating_add(k.at_ms)),
                                                     rect.bottom() - 15.0,
-                                                    AQUA,
+                                                    IMPACT_TEAL,
                                                 );
                                             }
                                         }
@@ -1935,7 +1970,7 @@ impl Studio {
                                                     &sub,
                                                     x(b.from.saturating_add(k.at_ms)),
                                                     rect.bottom() - 7.0,
-                                                    GOLD,
+                                                    KEY_AMBER,
                                                 );
                                             }
                                         }
@@ -1957,7 +1992,7 @@ impl Studio {
                                                 egui::pos2(x, rect.center().y - 5.0),
                                                 egui::pos2(x, rect.center().y + 5.0),
                                             ],
-                                            Stroke::new(1.3_f32, studio22::TINT),
+                                            Stroke::new(1.3_f32, color),
                                         );
                                     }
                                 }
@@ -1973,14 +2008,14 @@ impl Studio {
                                         end_before,
                                         span.start_ms,
                                     );
-                                    p.rect_filled(gap, 3.0, SOFT.gamma_multiply(0.10));
+                                    p.rect_filled(gap, 3.0, C::from_rgb(232, 238, 246));
                                     if gap.width() > 30.0 {
                                         p.text(
                                             gap.center(),
                                             Align2::CENTER_CENTER,
                                             "Пауза",
                                             FontId::monospace(9.0),
-                                            SOFT,
+                                            QUIET,
                                         );
                                     }
                                 }
@@ -1990,21 +2025,20 @@ impl Studio {
                                 let selected = self.choice == Some(Selection::Video(left));
                                 let hover =
                                     response.hover_pos().is_some_and(|pos| fx.contains(pos));
-                                let edge = if selected || hover {
-                                    design::MINT
-                                } else if kind == TransitionKind::Graph {
-                                    design::MINT.gamma_multiply(0.82)
+                                let ink = if kind == TransitionKind::Graph {
+                                    IMPACT_TEAL
                                 } else if kind.is_projective() {
-                                    AQUA
+                                    C::from_rgb(35, 91, 131)
                                 } else {
-                                    SOFT
+                                    QUIET
                                 };
+                                let edge = if selected || hover { CHOICE } else { ink };
                                 let fill = if kind == TransitionKind::Graph {
-                                    C::from_rgb(28, 62, 54)
+                                    C::from_rgb(218, 241, 234)
                                 } else if kind.is_projective() {
-                                    C::from_rgb(36, 64, 82)
+                                    C::from_rgb(219, 236, 248)
                                 } else {
-                                    C::from_rgb(42, 59, 83)
+                                    C::from_rgb(231, 238, 248)
                                 };
                                 p.rect_filled(fx, 3.0, fill);
                                 p.rect_stroke(
@@ -2017,7 +2051,7 @@ impl Studio {
                                     paint_seam(
                                         &p.with_clip_rect(fx.shrink(1.0)),
                                         fx,
-                                        if selected || hover { edge } else { WHITE },
+                                        edge,
                                     );
                                 }
                                 if (kind.is_projective() || kind == TransitionKind::Graph)
@@ -2048,10 +2082,11 @@ impl Studio {
                                 }
                             }
                             let at = x(self.at);
-                            p.line_segment(
-                                [egui::pos2(at, r.top() + 15.0), egui::pos2(at, r.bottom())],
-                                Stroke::new(1.4_f32, WHITE),
-                            );
+                            let line = [egui::pos2(at, r.top() + 15.0), egui::pos2(at, r.bottom())];
+                            // An opaque pale rim keeps the orange axis
+                            // distinct over dark and saturated thumbnail pixels.
+                            p.line_segment(line, Stroke::new(3.2_f32, PLAYHEAD_GUARD));
+                            p.line_segment(line, Stroke::new(1.4_f32, PLAYHEAD_LINE));
                             p.add(egui::Shape::convex_polygon(
                                 vec![
                                     egui::pos2(at - 4.0, r.top() + 13.0),
@@ -2060,8 +2095,8 @@ impl Studio {
                                     egui::pos2(at, r.top() + 24.0),
                                     egui::pos2(at - 4.0, r.top() + 20.0),
                                 ],
-                                WHITE,
-                                Stroke::NONE,
+                                PLAYHEAD_ORANGE,
+                                Stroke::new(1.0_f32, PLAYHEAD_LINE),
                             ));
                             if let Some(d) = self.advanced.dragging {
                                 if let Some(row) = row_of(d.lane) {
@@ -2077,8 +2112,8 @@ impl Studio {
                                         None => (d.at, d.at.saturating_add(d.duration)),
                                     };
                                     let ghost = block_rect(&x, &rows, r, row, start, end);
-                                    let color = if d.snapped { GOLD } else { WHITE };
-                                    p.rect_filled(ghost, 3.0, color.gamma_multiply(0.20));
+                                    let color = if d.snapped { KEY_AMBER } else { CHOICE };
+                                    p.rect_filled(ghost, 3.0, color.gamma_multiply(0.16));
                                     p.rect_stroke(
                                         ghost,
                                         4.0,
