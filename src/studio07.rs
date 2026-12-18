@@ -1,6 +1,49 @@
 use super::*;
 use kadrs::motion_blur::{BlurQuality, MotionBlur};
 
+const QUALITY_HEADING: &str = "Качество";
+const QUALITY_OPTIONS: [(BlurQuality, &str); 3] = [
+    (BlurQuality::Fast, "Быстро"),
+    (BlurQuality::Balanced, "Баланс"),
+    (BlurQuality::High, "Высокое"),
+];
+
+fn can_group_quality_row(width: f32, options: f32, full: f32, pixels_per_point: f32) -> bool {
+    pixels_per_point.is_finite()
+        && pixels_per_point > 0.0
+        && width.is_finite()
+        && options.is_finite()
+        && options > 0.0
+        && full.is_finite()
+        && full > options
+        && width >= options + 2.0 / pixels_per_point
+        && width < full
+}
+
+fn separate_quality_row(ui: &egui::Ui) -> bool {
+    if ui.layout().main_dir != egui::Direction::LeftToRight {
+        return false;
+    }
+    let gap = ui.spacing().item_spacing.x;
+    let padding = ui.spacing().button_padding.x;
+    if !gap.is_finite() || gap < 0.0 || !padding.is_finite() || padding < 0.0 {
+        return false;
+    }
+    let text_width = |text, style| {
+        egui::WidgetText::from(text)
+            .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, style)
+            .size()
+            .x
+    };
+    let options = QUALITY_OPTIONS
+        .iter()
+        .map(|&(_, label)| text_width(label, egui::TextStyle::Button) + 2.0 * padding)
+        .sum::<f32>()
+        + 2.0 * gap;
+    let full = options + text_width(QUALITY_HEADING, egui::TextStyle::Body) + gap;
+    can_group_quality_row(ui.available_width(), options, full, ui.pixels_per_point())
+}
+
 #[derive(Default)]
 pub(super) struct BlurEditor {
     staged: MotionBlur,
@@ -57,12 +100,13 @@ impl BlurEditor {
                     1000.0 * f64::from(self.staged.shutter_degrees) / (360.0 * f64::from(fps.max(1))),
                 )).small().color(SOFT));
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Качество");
-                    for (quality, label) in [
-                        (BlurQuality::Fast, "Быстро"),
-                        (BlurQuality::Balanced, "Баланс"),
-                        (BlurQuality::High, "Высокое"),
-                    ] {
+                    let separate_heading = separate_quality_row(ui);
+                    ui.label(QUALITY_HEADING);
+                    // Keep the existing selectable widgets together on the second row.
+                    if separate_heading {
+                        ui.end_row();
+                    }
+                    for (quality, label) in QUALITY_OPTIONS {
                         ui.selectable_value(&mut self.staged.quality, quality, label);
                     }
                 });
@@ -80,5 +124,33 @@ impl BlurEditor {
                 .scroll_to_me(Some(egui::Align::Min));
         }
         action
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::can_group_quality_row;
+
+    #[test]
+    fn grouping_requires_a_complete_row_with_two_device_pixels_to_spare() {
+        for ppp in [1.0, 1.25, 1.5, 2.0] {
+            let start = 195.875 + 2.0 / ppp;
+            assert!(!can_group_quality_row(start - 0.01, 195.875, 255.156, ppp));
+            assert!(can_group_quality_row(start, 195.875, 255.156, ppp));
+            assert!(can_group_quality_row(255.146, 195.875, 255.156, ppp));
+            assert!(!can_group_quality_row(255.156, 195.875, 255.156, ppp));
+        }
+    }
+
+    #[test]
+    fn grouping_refuses_invalid_measurements() {
+        for bad in [f32::NAN, f32::NEG_INFINITY, f32::INFINITY, -1.0, 0.0] {
+            assert!(!can_group_quality_row(bad, 195.875, 255.156, 1.0));
+            assert!(!can_group_quality_row(215.0, bad, 255.156, 1.0));
+            assert!(!can_group_quality_row(215.0, 195.875, bad, 1.0));
+            assert!(!can_group_quality_row(215.0, 195.875, 255.156, bad));
+        }
+        assert!(!can_group_quality_row(215.0, 195.875, 195.875, 1.0));
+        assert!(!can_group_quality_row(215.0, 195.875, 195.0, 1.0));
     }
 }
