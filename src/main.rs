@@ -3480,7 +3480,7 @@ impl Studio {
                                 if route == Some("color") {
                                     studio12::reveal_grade(ui, c.id);
                                 }
-                                if self.motion05.grade_form(ui, c.id) {
+                                if self.motion05.ordinary_grade_form(ui, c.id) {
                                     grade_commit = Some(c.id);
                                 }
                                 if studio_sdr_lut::inspector_entry(ui, &self.cut, c.id) {

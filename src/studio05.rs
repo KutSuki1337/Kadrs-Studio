@@ -119,17 +119,38 @@ impl MotionControls {
     }
 
     pub(super) fn grade_form(&mut self, ui: &mut egui::Ui, id: u64) -> bool {
+        self.grade_form_with_presentation(ui, id, false)
+    }
+
+    pub(super) fn ordinary_grade_form(&mut self, ui: &mut egui::Ui, id: u64) -> bool {
+        self.grade_form_with_presentation(ui, id, true)
+    }
+
+    fn grade_form_with_presentation(&mut self, ui: &mut egui::Ui, id: u64, refined: bool) -> bool {
         let mut apply = false;
         egui::CollapsingHeader::new("Цветокоррекция")
             .id_salt(("grade", id))
             .show(ui, |ui| {
-                ui.add(egui::Slider::new(&mut self.grade.brightness, -0.35..=0.35).text("Яркость"));
-                ui.add(egui::Slider::new(&mut self.grade.contrast, 0.5..=1.5).text("Контраст"));
-                ui.add(
-                    egui::Slider::new(&mut self.grade.saturation, 0.0..=2.0).text("Насыщенность"),
-                );
-                ui.add(egui::Slider::new(&mut self.grade.gamma, 0.5..=2.0).text("Гамма"));
-                ui.horizontal(|ui| {
+                let spacing = ui.spacing().item_spacing;
+                if refined {
+                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
+                    // The single-word saturation role must not be broken just
+                    // to fit beside a number. Keep the same stock rail and
+                    // numeric editor with one fixed visual order at all widths.
+                    ordinary_grade_slider(ui, &mut self.grade.brightness, -0.35..=0.35, "Яркость");
+                    ordinary_grade_slider(ui, &mut self.grade.contrast, 0.5..=1.5, "Контраст");
+                    ordinary_grade_slider(ui, &mut self.grade.saturation, 0.0..=2.0, "Насыщенность");
+                    ordinary_grade_slider(ui, &mut self.grade.gamma, 0.5..=2.0, "Гамма");
+                    ui.add_space(3.0);
+                } else {
+                    ui.add(egui::Slider::new(&mut self.grade.brightness, -0.35..=0.35).text("Яркость"));
+                    ui.add(egui::Slider::new(&mut self.grade.contrast, 0.5..=1.5).text("Контраст"));
+                    ui.add(
+                        egui::Slider::new(&mut self.grade.saturation, 0.0..=2.0).text("Насыщенность"),
+                    );
+                    ui.add(egui::Slider::new(&mut self.grade.gamma, 0.5..=2.0).text("Гамма"));
+                }
+                let actions = |ui: &mut egui::Ui| {
                     if ui.button("Применить цвет").clicked() {
                         apply = true;
                     }
@@ -137,13 +158,37 @@ impl MotionControls {
                         self.grade = ColorGrade::default();
                         apply = true;
                     }
-                });
-                ui.weak(
-                    "Цвет меняется до переходов и масок в этом клипе. Исходный файл не изменяется.",
-                );
+                };
+                if refined {
+                    ui.horizontal_wrapped(actions);
+                    ui.spacing_mut().item_spacing = spacing;
+                } else {
+                    ui.horizontal(actions);
+                }
+                let grade_note =
+                    "Цвет меняется до переходов и масок в этом клипе. Исходный файл не изменяется.";
+                if refined {
+                    ui.label(Rich::new(grade_note).color(design::MUTED));
+                } else {
+                    ui.weak(grade_note);
+                }
             });
         apply
     }
+}
+
+fn ordinary_grade_slider(
+    ui: &mut egui::Ui,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    caption: &str,
+) {
+    let caption = ui.add(
+        egui::Label::new(Rich::new(caption).size(11.0))
+            .extend()
+            .selectable(false),
+    );
+    ui.add(egui::Slider::new(value, range)).labelled_by(caption.id);
 }
 
 pub(super) fn speed_label(r: Retime) -> Option<String> {
