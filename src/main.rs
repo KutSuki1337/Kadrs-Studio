@@ -3077,33 +3077,7 @@ impl Studio {
                                             );
                                         }
                                         let label = frame_time(asset.len(), self.cut.base.fps);
-                                        let badge = Rect::from_min_max(
-                                            egui::pos2(thumb.right() - 70.0, thumb.bottom() - 18.0),
-                                            thumb.right_bottom() - egui::vec2(3.0, 3.0),
-                                        );
-                                        p.rect_filled(
-                                            badge,
-                                            design::TRACK_RADIUS,
-                                            C::from_black_alpha(186),
-                                        );
-                                        p.text(
-                                            badge.right_center() - egui::vec2(3.0, 0.0),
-                                            Align2::RIGHT_CENTER,
-                                            label,
-                                            FontId::monospace(9.0),
-                                            design::PREVIEW_TEXT,
-                                        );
-                                        let label_rect = Rect::from_min_max(
-                                            egui::pos2(r.left() + 6.0, thumb.bottom() + 1.0),
-                                            r.right_bottom() - egui::vec2(5.0, 0.0),
-                                        );
-                                        p.with_clip_rect(label_rect).text(
-                                            label_rect.left_center(),
-                                            Align2::LEFT_CENTER,
-                                            &title,
-                                            FontId::proportional(11.0),
-                                            WHITE,
-                                        );
+                                        design::paint_bin_metadata(&p, r, thumb, &title, &label);
                                         if selected || response.has_focus() {
                                             p.rect_stroke(
                                                 r,

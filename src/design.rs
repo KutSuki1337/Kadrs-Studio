@@ -277,6 +277,172 @@ pub(super) fn paint_timeline_readout(
     p.galley(badge.min + pad, galley, INK);
 }
 
+/// Only the existing card metadata; selection, title, thumbnail and input are
+/// owned by the caller. Never draw a fragment of a digit or filename glyph.
+pub(super) fn paint_bin_metadata(
+    painter: &egui::Painter,
+    card: Rect,
+    thumb: Rect,
+    title: &str,
+    duration: &str,
+) {
+    use unicode_segmentation::UnicodeSegmentation;
+
+    if !card.is_finite()
+        || !thumb.is_finite()
+        || !card.is_positive()
+        || !thumb.is_positive()
+        || !card.contains_rect(thumb)
+    {
+        return;
+    }
+    let scale = painter.ctx().pixels_per_point();
+    if !scale.is_finite() || scale <= 0.0 {
+        return;
+    }
+    let snap = |p: f32| (p * scale).round() / scale;
+    let ceil = |p: f32| (p * scale).ceil() / scale;
+    let floor = |p: f32| (p * scale).floor() / scale;
+    let clip = card.intersect(painter.clip_rect());
+    if !clip.is_finite() || !clip.is_positive() {
+        return;
+    }
+
+    // One full lower-right clock, including its legacy dark plate, or none.
+    let image_clip = thumb.intersect(clip);
+    if image_clip.is_positive() && !duration.is_empty() && duration.len() <= 64 {
+        let clock =
+            painter.layout_no_wrap(duration.to_owned(), FontId::monospace(9.0), PREVIEW_TEXT);
+        let ink = clock.mesh_bounds;
+        if clock.rows.len() == 1 && ink.is_finite() && ink.is_positive() {
+            let footprint = clock.rect.union(ink);
+            let size = egui::vec2(
+                footprint.width() + 6.0,
+                (footprint.height() + 4.0).max(15.0),
+            );
+            let max = thumb.right_bottom() - egui::vec2(3.0, 3.0);
+            let badge = Rect::from_min_max(max - size, max);
+            if thumb.shrink(3.0).contains_rect(badge) && image_clip.contains_rect(badge) {
+                let origin = egui::pos2(
+                    badge.right() - 3.0 - footprint.right(),
+                    badge.center().y - footprint.center().y,
+                );
+                if badge.contains_rect(ink.translate(egui::vec2(snap(origin.x), snap(origin.y)))) {
+                    let p = painter.with_clip_rect(image_clip);
+                    p.rect_filled(badge, TRACK_RADIUS, C::from_black_alpha(186));
+                    p.galley(origin, clock, PREVIEW_TEXT);
+                }
+            }
+        }
+    }
+
+    let name_band = Rect::from_min_max(
+        egui::pos2(card.left() + 6.0, thumb.bottom() + 1.0),
+        card.right_bottom() - egui::vec2(5.0, 0.0),
+    );
+    let visible = name_band
+        .intersect(clip)
+        .intersect(painter.ctx().screen_rect());
+    if !visible.is_positive() || title.is_empty() {
+        return;
+    }
+    // Glow rounds each scissor edge to the device pixel, as epaint does to
+    // the text origin. A contained legacy glyph must not move by one pixel
+    // merely because its logical clip begins at a fraction of that pixel.
+    let physical = Rect::from_min_max(
+        egui::pos2(snap(visible.left()), snap(visible.top())),
+        egui::pos2(snap(visible.right()), snap(visible.bottom())),
+    );
+    let strict = visible.intersect(physical);
+    if !physical.is_positive() {
+        return;
+    }
+    let shape = |value: String| painter.layout_no_wrap(value, FontId::proportional(11.0), TEXT);
+    let name_x = |galley: &egui::Galley| -> Option<f32> {
+        let ink = galley.mesh_bounds;
+        if galley.rows.len() != 1 || !ink.is_finite() || !ink.is_positive() {
+            return None;
+        }
+        let nominal = name_band.left();
+        let old_x = snap(nominal);
+        let right = galley.rect.right().max(ink.right());
+        if old_x + ink.left() >= physical.left() && old_x + right <= physical.right() {
+            return Some(nominal);
+        }
+        // True clipping still uses the stricter, inward repair. Never shift
+        // a label sideways to compensate for a scrolled-away left edge.
+        if visible.left() > nominal {
+            return None;
+        }
+        let x = ceil(strict.left() - ink.left()).max(old_x);
+        (snap(x) + ink.left() >= strict.left() && snap(x) + right <= strict.right()).then_some(x)
+    };
+
+    // At most 4095 noninitial cuts, 12 binary probes, plus full and ellipsis.
+    const MAX_TITLE_BYTES: usize = 4096;
+    let full = (title.len() <= MAX_TITLE_BYTES)
+        .then(|| shape(title.to_owned()))
+        .and_then(|g| name_x(&g).map(|x| (g, x)));
+    let (galley, x) = if let Some(full) = full {
+        full
+    } else {
+        let ellipsis = shape("…".to_owned());
+        let Some(x) = name_x(&ellipsis) else {
+            return;
+        };
+        let mut best = (ellipsis, x);
+        if title.len() <= MAX_TITLE_BYTES {
+            let cuts: Vec<_> = title
+                .grapheme_indices(true)
+                .skip(1)
+                .map(|(byte, _)| byte)
+                .collect();
+            let (mut lo, mut hi) = (0, cuts.len());
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let end = cuts[mid];
+                let mut candidate = String::with_capacity(end + '…'.len_utf8());
+                candidate.push_str(&title[..end]);
+                candidate.push('…');
+                let g = shape(candidate);
+                if let Some(x) = name_x(&g) {
+                    // Only retain an actually measured complete candidate;
+                    // a kerning quirk can't turn this search into clipping.
+                    best = (g, x);
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+        }
+        best
+    };
+    let ink = galley.mesh_bounds;
+    let old_y = name_band.center().y - galley.size().y * 0.5;
+    let at = |y| ink.translate(egui::vec2(snap(x), snap(y)));
+    let y = if physical.contains_rect(at(old_y)) {
+        old_y
+    } else if visible.top() > name_band.top() || visible.bottom() < name_band.bottom() {
+        // Fit ink only inside an already partly visible strip. Never move it
+        // onto the image or create a sticky row as the viewport scrolls.
+        let min = ceil(strict.top() - ink.top());
+        let max = floor(strict.bottom() - ink.bottom());
+        if min > max {
+            return;
+        }
+        let y = snap(old_y).clamp(min, max);
+        if !physical.contains_rect(at(y)) {
+            return;
+        }
+        y
+    } else {
+        return;
+    };
+    painter
+        .with_clip_rect(visible)
+        .galley(egui::pos2(x, y), galley, TEXT);
+}
+
 /// Visible role for the existing search field, not a second focus target. The
 /// caller supplies the existing locale's text and owns the TextEdit response.
 pub(super) fn media_search_label(text: &str) -> RichText {
@@ -1550,6 +1716,195 @@ mod tests {
                 "paint leaked for {label:?}"
             );
         }
+    }
+
+    fn test_bin_metadata(
+        title: &str,
+        scale: f32,
+        width: f32,
+        clip_top: f32,
+        clip_bottom: f32,
+    ) -> egui::FullOutput {
+        test_bin_metadata_at(title, scale, 32.0, width, clip_top, clip_bottom)
+    }
+
+    fn test_bin_metadata_at(
+        title: &str,
+        scale: f32,
+        left: f32,
+        width: f32,
+        clip_top: f32,
+        clip_bottom: f32,
+    ) -> egui::FullOutput {
+        let ctx = egui::Context::default();
+        configure(&ctx);
+        let mut raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(500.0, 180.0),
+            )),
+            ..Default::default()
+        };
+        raw.viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(scale);
+        ctx.run(raw, |ctx| {
+            assert_eq!(ctx.pixels_per_point(), scale);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let id = ui.next_auto_id();
+                let cursor = ui.cursor();
+                let card = Rect::from_min_size(egui::pos2(left, 20.0), egui::vec2(width, 88.0));
+                let thumb = Rect::from_min_max(card.min, egui::pos2(card.right(), 88.0));
+                let clip =
+                    Rect::from_min_max(egui::pos2(25.0, clip_top), egui::pos2(492.0, clip_bottom));
+                paint_bin_metadata(
+                    &ui.painter().with_clip_rect(clip),
+                    card,
+                    thumb,
+                    title,
+                    "12:04:59:119",
+                );
+                assert_eq!(ui.next_auto_id(), id);
+                assert_eq!(ui.cursor(), cursor);
+            });
+        })
+    }
+
+    fn metadata_text(
+        out: &egui::FullOutput,
+        family: egui::FontFamily,
+    ) -> Option<(&egui::epaint::ClippedShape, &egui::epaint::TextShape)> {
+        out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(g) if g.galley.job.sections[0].format.font_id.family == family => {
+                Some((s, g))
+            }
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn bin_metadata_preserves_complete_name_and_contained_duration() {
+        for scale in [1.0, 1.5] {
+            let title = "Ёлка ЗВУК A.wav";
+            let frame = test_bin_metadata(title, scale, 198.0, 16.0, 112.0);
+            let (name_shape, name) = metadata_text(&frame, egui::FontFamily::Proportional).unwrap();
+            assert_eq!(name.galley.text(), title);
+            assert_eq!(name.pos.x, 38.0);
+            assert_eq!(name.pos.y, 98.5 - name.galley.size().y * 0.5);
+            let (clock_shape, clock) = metadata_text(&frame, egui::FontFamily::Monospace).unwrap();
+            assert_eq!(clock.galley.text(), "12:04:59:119");
+            let plate = frame
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Rect(r) if r.fill == C::from_black_alpha(186) => Some(r),
+                    _ => None,
+                })
+                .expect("actual dark duration plate");
+            assert_eq!(plate.rect.right_bottom(), egui::pos2(227.0, 85.0));
+            assert!(clock_shape.clip_rect.contains_rect(plate.rect));
+            for (s, g) in [(name_shape, name), (clock_shape, clock)] {
+                let snap = |v: f32| (v * scale).round() / scale;
+                assert!(s.clip_rect.contains_rect(
+                    g.galley
+                        .mesh_bounds
+                        .translate(egui::vec2(snap(g.pos.x), snap(g.pos.y)))
+                ));
+                assert_eq!(g.galley.rows.len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn bin_metadata_ellipsizes_at_genuine_graphemes_and_never_partially_shows_digits() {
+        use unicode_segmentation::UnicodeSegmentation;
+        for scale in [1.0, 1.5] {
+            for title in [
+                "Фрагмент Ёлка Заглавными буквами.MOV",
+                "Cafe\u{301} музыка 🎥 Archive Long.mov",
+                "СЦЕНА 👩‍👩‍👧‍👦 СЪЁМКА 🇰🇬 Длинное Имя.wav",
+                "Ae\u{301}👩‍💻🇰🇬 ещё кадры.avi",
+            ] {
+                let mut cuts = 0;
+                for width in [44.0, 64.0, 80.0, 98.0, 120.0] {
+                    let out = test_bin_metadata(title, scale, width, 16.0, 112.0);
+                    let (shape, name) =
+                        metadata_text(&out, egui::FontFamily::Proportional).unwrap();
+                    let text = name.galley.text();
+                    if text != title {
+                        let head = text.strip_suffix('…').expect("whole ellipsis");
+                        assert!(title.starts_with(head));
+                        assert!(title.grapheme_indices(true).any(|(i, _)| i == head.len()));
+                        cuts += 1;
+                    }
+                    let snap = |v: f32| (v * scale).round() / scale;
+                    assert!(shape.clip_rect.contains_rect(
+                        name.galley
+                            .mesh_bounds
+                            .translate(egui::vec2(snap(name.pos.x), snap(name.pos.y)))
+                    ));
+                    let clock = metadata_text(&out, egui::FontFamily::Monospace);
+                    if width <= 64.0 {
+                        assert!(clock.is_none());
+                        assert!(!out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == C::from_black_alpha(186))));
+                    } else if width >= 98.0 {
+                        assert_eq!(clock.unwrap().1.galley.text(), "12:04:59:119");
+                    }
+                }
+                assert!(cuts > 0);
+            }
+        }
+    }
+
+    #[test]
+    fn bin_metadata_preserves_original_fractional_anchor_in_rounded_glow_scissor() {
+        let mut saw_fractional_seam = false;
+        for (scale, left) in [(1.0, 63.125), (1.5, 63.375)] {
+            let frame = test_bin_metadata_at("input-001.mp4", scale, left, 98.0, 16.0, 112.0);
+            let (shape, name) = metadata_text(&frame, egui::FontFamily::Proportional).unwrap();
+            assert_eq!(name.galley.text(), "input-001.mp4");
+            assert_eq!(name.pos.x, left + 6.0);
+            assert_eq!(name.pos.y, 98.5 - name.galley.size().y * 0.5);
+            let snap = |p: f32| (p * scale).round() / scale;
+            let device_ink = name
+                .galley
+                .mesh_bounds
+                .translate(egui::vec2(snap(name.pos.x), snap(name.pos.y)));
+            let scissor = Rect::from_min_max(
+                egui::pos2(snap(shape.clip_rect.left()), snap(shape.clip_rect.top())),
+                egui::pos2(
+                    snap(shape.clip_rect.right()),
+                    snap(shape.clip_rect.bottom()),
+                ),
+            );
+            saw_fractional_seam |= device_ink.left() < shape.clip_rect.left();
+            assert!(scissor.contains_rect(device_ink));
+        }
+        // The exact whole-pixel witness exercises the seam; at other DPI
+        // the font's measured left bearing can already cover the fraction.
+        assert!(saw_fractional_seam);
+    }
+
+    #[test]
+    fn bin_metadata_extreme_names_and_partial_scroll_are_bounded_or_omitted() {
+        let overlong = "Ж".repeat(3000);
+        let frame = test_bin_metadata(&overlong, 1.5, 98.0, 16.0, 112.0);
+        assert_eq!(
+            metadata_text(&frame, egui::FontFamily::Proportional)
+                .unwrap()
+                .1
+                .galley
+                .text(),
+            "…"
+        );
+        let tiny_strip = test_bin_metadata("input-001.mp4", 1.0, 98.0, 16.0, 90.0);
+        assert!(metadata_text(&tiny_strip, egui::FontFamily::Proportional).is_none());
+        let sliced_clock = test_bin_metadata("input-001.mp4", 1.5, 98.0, 80.0, 112.0);
+        assert!(metadata_text(&sliced_clock, egui::FontFamily::Monospace).is_none());
+        assert!(!sliced_clock.shapes.iter().any(
+            |s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == C::from_black_alpha(186))
+        ));
     }
 
     #[test]
