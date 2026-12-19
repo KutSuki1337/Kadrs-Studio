@@ -556,3 +556,140 @@ fn temporal_brush_local_pixels_can_retime_but_programme_audio_and_pts_cannot() {
         );
     }
 }
+
+#[test]
+fn first_real_freeze_carries_the_full_proved_709_signal_after_sampling() {
+    let tools = MediaTools::discover().expect("FFmpeg/ffprobe for native Freeze color proof");
+    let dir = tempdir().unwrap();
+    let tags = |item: &Value| {
+        assert_eq!(item["color_range"], "tv");
+        for name in ["color_space", "color_transfer", "color_primaries"] {
+            assert_eq!(item[name], "bt709", "missing {name}: {item}");
+        }
+    };
+    for fps in [24u64, 60, 120] {
+        let media = dir.path().join(format!("proved-{fps}.mov"));
+        run(ffmpeg(&tools)
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                &format!(
+                    "nullsrc=s=128x72:r={fps}:d=0.5,geq=lum='16+N*3':cb='64+N':cr='192-N',setsar=1"
+                ),
+                "-f",
+                "lavfi",
+                "-i",
+                "aevalsrc=0.25*sin(2*PI*701*t)|0.22*sin(2*PI*887*t):s=48000:d=0.5",
+                "-c:v",
+                "libx264",
+                "-threads:v",
+                "1",
+                "-bf",
+                "0",
+                "-crf",
+                "0",
+                "-vf",
+                "setparams=range=limited:colorspace=bt709:color_primaries=bt709:color_trc=bt709",
+                "-video_track_timescale",
+                "120000",
+                "-c:a",
+                "pcm_s16le",
+            ])
+            .arg(&media));
+        let mut cut = Timeline::default();
+        cut.base.width = W as u32;
+        cut.base.height = H as u32;
+        cut.base.fps = fps as u32;
+        cut.append_video(kadrs::model::Media {
+            path: media,
+            duration_ms: 500,
+            has_audio: true,
+        })
+        .unwrap();
+        let id = cut.base.clips[0].id;
+        let settings = ExportSettings {
+            video_rate: VideoRate::Crf(0),
+            ..ExportSettings::from_timeline(&cut)
+        };
+        let dry = dir.path().join(format!("dry-{fps}.mp4"));
+        let live = dir.path().join(format!("first-effective-{fps}.mp4"));
+        render_with_settings(&tools, &cut, &dry, &settings, |_| {}).unwrap();
+        cut.set_temporal_strokes(
+            id,
+            vec![stroke(
+                20,
+                125,
+                250,
+                TemporalMode::Freeze { anchor_ms: 0 },
+                0.5,
+                0.5,
+            )],
+        )
+        .unwrap();
+        render_with_settings(&tools, &cut, &live, &settings, |_| {}).unwrap();
+        let metadata = |path| {
+            ffprobe(
+                &tools,
+                path,
+                &[
+                    "-select_streams",
+                    "v:0",
+                    "-show_streams",
+                    "-show_frames",
+                    "-show_entries",
+                    "stream=time_base,color_range,color_space,color_transfer,color_primaries:frame=pts,color_range,color_space,color_transfer,color_primaries",
+                ],
+            )
+        };
+        let old = metadata(&dry);
+        let got = metadata(&live);
+        tags(&got["streams"][0]);
+        let old_frames = old["frames"].as_array().unwrap();
+        let got_frames = got["frames"].as_array().unwrap();
+        let count = usize::try_from(fps / 2).unwrap();
+        assert_eq!(got_frames.len(), count);
+        assert_eq!(old_frames.len(), count);
+        assert_eq!(got["streams"][0]["time_base"], old["streams"][0]["time_base"]);
+        let (num, den) = got["streams"][0]["time_base"]
+            .as_str()
+            .unwrap()
+            .split_once('/')
+            .unwrap();
+        let num = num.parse::<u64>().unwrap();
+        let den = den.parse::<u64>().unwrap();
+        for (i, (with_freeze, without)) in got_frames.iter().zip(old_frames).enumerate() {
+            tags(with_freeze);
+            assert_eq!(with_freeze["pts"], without["pts"]);
+            assert_eq!(with_freeze["pts"].as_u64().unwrap() * num * fps, i as u64 * den);
+        }
+        let picture = |path: &Path| {
+            run(ffmpeg(&tools).arg("-i").arg(path).args([
+                "-map", "0:v:0", "-an", "-pix_fmt", "yuv420p", "-f", "rawvideo", "pipe:1",
+            ]))
+            .stdout
+        };
+        let before = picture(&dry);
+        let after = picture(&live);
+        let frame_bytes = W * H * 3 / 2;
+        assert_eq!(after.len(), count * frame_bytes);
+        assert_eq!(before.len(), after.len());
+        let target = usize::try_from((fps * 125).div_ceil(1000)).unwrap();
+        let y_mid = H / 2 * W + W / 2;
+        let i = target * frame_bytes;
+        assert_eq!(after[i + y_mid], before[y_mid], "physical donor at {fps}");
+        assert_ne!(after[i + y_mid], before[i + y_mid], "the Freeze must really render");
+        assert_eq!(after[i], before[i], "luma outside the paint");
+        let last = (count - 1) * frame_bytes;
+        assert_eq!(after[last..], before[last..], "all planes after the interval");
+        let audio = |path: &Path| {
+            run(ffmpeg(&tools).arg("-i").arg(path).args([
+                "-map", "0:a:0", "-vn", "-c:a", "pcm_s16le", "-f", "s16le", "pipe:1",
+            ]))
+            .stdout
+        };
+        let a = audio(&live);
+        assert!(a.len() >= 24_000 * 4 && a.iter().any(|&v| v != 0));
+        assert_eq!(a, audio(&dry), "numerical stereo PCM equality");
+    }
+}

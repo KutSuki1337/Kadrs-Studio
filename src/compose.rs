@@ -34,7 +34,7 @@ use crate::temporal_brush::{
     TemporalStroke,
 };
 use crate::temporal_brush_render::{self, BrushEffects, FollowSchedules};
-use crate::temporal_freeze_color;
+use crate::temporal_freeze_color::{self, Route as FreezeColorRoute};
 use crate::timeline::{Overlay, Timeline, TrackKind, TrackMatte, TrackMatteMode, TransitionKind};
 use crate::transform::TransformFx;
 use crate::transition_hold;
@@ -3977,7 +3977,7 @@ fn render_timeline(
     let mut previous_video: Option<ClipVideo> = None;
     let mut proved_vector709 = None;
     let mut proved_reverse24 = None;
-    let mut freeze_color_spooled = false;
+    let mut freeze_color_activated = false;
     let mut sent = 0.0_f32;
     on_progress(0.0);
     let mut report = |value: f32| {
@@ -4110,12 +4110,12 @@ fn render_timeline(
             _ => None,
         };
         let original_streams = (video, audio);
-        if let Some(witness) = &freeze_color {
+        if let Some(qualified) = &freeze_color {
             ensure!(
-                witness.streams() == original_streams,
+                qualified.witness.streams() == original_streams,
                 "Потоки Program и проверенного исходника Temporal Freeze не совпадают"
             );
-            witness.revalidate_media(&clip.media)?;
+            qualified.witness.revalidate_media(&clip.media)?;
         }
         if let Some((_, witness)) = &stabilization {
             ensure!(
@@ -4439,7 +4439,7 @@ fn render_timeline(
             .remove(&clip.id)
             .unwrap_or_default();
         temporal_follow.check_clip(clip.id, cancel)?;
-        if let Some(witness) = &freeze_color {
+        if let Some(qualified) = &freeze_color {
             check_cancel(cancel)?;
             ensure!(
                 reverse.is_none()
@@ -4453,8 +4453,15 @@ fn render_timeline(
                     }),
                 "Подготовка кадров Temporal Freeze больше не использует проверенный обычный исходник"
             );
-            witness.revalidate_media(&clip.media)?;
+            qualified.witness.revalidate_media(&clip.media)?;
         }
+        let inspect_freeze_alpha = !freeze_color_activated
+            && freeze_color
+                .as_ref()
+                .is_some_and(|qualified| match qualified.route {
+                    FreezeColorRoute::DryFirstMatrixOnly => i > 0,
+                    FreezeColorRoute::RequireEffectiveFirst => i == 0,
+                });
         if let Some(TemporalSpool {
             name,
             bytes,
@@ -4469,7 +4476,7 @@ fn render_timeline(
                 normalized: &current_video,
                 strokes: &temporal,
                 reverse,
-                inspect_freeze_alpha: freeze_color.is_some() && !freeze_color_spooled,
+                inspect_freeze_alpha,
                 effects: BrushEffects {
                     program_start: span.start,
                     follows: follow,
@@ -4499,13 +4506,13 @@ fn render_timeline(
             )
         })? {
             temporal_follow.check_clip(clip.id, cancel)?;
-            if let Some(witness) = &freeze_color {
+            if let Some(qualified) = &freeze_color {
                 check_cancel(cancel)?;
-                witness.revalidate_media(&clip.media)?;
-                // Qualifying the original alone is insufficient. We need an
-                // actual staged Freeze with nonzero raster alpha and an
-                // ordinal other than its own donor.
-                freeze_color_spooled |= effective_ordinary_freeze;
+                qualified.witness.revalidate_media(&clip.media)?;
+                // Only an eligible, successfully staged, actually effective
+                // spool may restore metadata. A later stroke cannot promote
+                // a leading no-op to either color route.
+                freeze_color_activated |= inspect_freeze_alpha && effective_ordinary_freeze;
             }
             temporal_spool_bytes += bytes;
             prepared += length;
@@ -5158,13 +5165,19 @@ fn render_timeline(
         plan.append(workspace.path(), fps, &mut background, &mut graph, cancel)?;
     }
 
-    let proved_freeze_color = freeze_color.filter(|_| freeze_color_spooled);
+    let proved_freeze_color = freeze_color.filter(|_| freeze_color_activated);
     if stabilized {
         graph.push(format!("[{background}]format=yuv420p[video]"));
-    } else if proved_freeze_color.is_some() {
+    } else if let Some(qualified) = &proved_freeze_color {
         // Metadata only: the final pixel sampling and clock are already set.
+        let labels = match qualified.route {
+            FreezeColorRoute::DryFirstMatrixOnly => "setparams=colorspace=bt709",
+            FreezeColorRoute::RequireEffectiveFirst => {
+                "setparams=range=limited:colorspace=bt709:color_primaries=bt709:color_trc=bt709"
+            }
+        };
         graph.push(format!(
-            "[{background}]format=yuv420p,{timebase},setparams=colorspace=bt709[video]"
+            "[{background}]format=yuv420p,{timebase},{labels}[video]"
         ));
     } else {
         graph.push(format!("[{background}]format=yuv420p,{timebase}[video]"));
@@ -5288,9 +5301,9 @@ fn render_timeline(
             check_cancel(cancel)?;
             witness.revalidate()?;
         }
-        if let Some(witness) = &proved_freeze_color {
+        if let Some(qualified) = &proved_freeze_color {
             check_cancel(cancel)?;
-            witness.revalidate()?;
+            qualified.witness.revalidate()?;
         }
         if let Some((_, witness)) = &pinned_original {
             check_cancel(cancel)?;
@@ -5431,8 +5444,8 @@ fn render_timeline(
         witness.revalidate()?;
         check_cancel(cancel)?;
     }
-    if let Some(witness) = &proved_freeze_color {
-        witness.revalidate()?;
+    if let Some(qualified) = &proved_freeze_color {
+        qualified.witness.revalidate()?;
         check_cancel(cancel)?;
     }
     pending

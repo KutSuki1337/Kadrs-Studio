@@ -23,16 +23,33 @@ pub(crate) struct Request<'a> {
     pub uses_project_proxies: bool,
 }
 
+/// Qualifies two different transports, without claiming a painted result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Route {
+    /// A dry first V1 remains the established matrix-only #15 path.
+    DryFirstMatrixOnly,
+    /// The first V1 may stage a spool. Only the renderer can authorize this
+    /// route after a successful effective Freeze of that same first V1.
+    RequireEffectiveFirst,
+}
+
+#[derive(Debug)]
+pub(crate) struct Qualified {
+    pub witness: VerifiedCfrSource,
+    pub route: Route,
+}
+
 /// First qualify the actual authored and effective Program domains, then
-/// reuse the bounded exact selected-stream proof. Unqualified materials keep
-/// legacy processing. Cancellation or an established witness going stale is
-/// not a request for a legacy render retry.
+/// reuse the bounded exact selected-stream proof. Neither route proves a
+/// nonzero rendered mask. Unqualified materials keep legacy processing.
+/// Cancellation or an established witness going stale is not a request for
+/// a legacy render retry.
 pub(crate) fn certify(
     tools: &MediaTools,
     timeline: &Timeline,
     request: Request<'_>,
     cancel: &AtomicBool,
-) -> Result<Option<VerifiedCfrSource>> {
+) -> Result<Option<Qualified>> {
     check_cancel(cancel)?;
     let Some(eligible) = boundaries(timeline, request) else {
         return Ok(None);
@@ -56,7 +73,10 @@ pub(crate) fn certify(
     {
         return Ok(None);
     }
-    Ok(Some(source))
+    Ok(Some(Qualified {
+        witness: source,
+        route: eligible.route,
+    }))
 }
 
 fn check_cancel(cancel: &AtomicBool) -> Result<()> {
@@ -70,6 +90,7 @@ struct Boundaries<'a> {
     source_raster: (u32, u32),
     greatest_trim_out: u64,
     whole_frames: Option<u64>,
+    route: Route,
 }
 
 impl Boundaries<'_> {
@@ -141,6 +162,7 @@ fn boundaries<'a>(cut: &'a Timeline, request: Request<'_>) -> Option<Boundaries<
         source_raster: raster,
         greatest_trim_out: 0,
         whole_frames: None,
+        route: Route::DryFirstMatrixOnly,
     };
     let mut next = 0;
     let mut v1_ms = 0_u64;
@@ -197,15 +219,16 @@ fn boundaries<'a>(cut: &'a Timeline, request: Request<'_>) -> Option<Boundaries<
             if local.strength == 0.0 || first >= last_exclusive {
                 continue;
             }
-            // The first real unspooled V1 picture is the legacy signal's
-            // range/transfer/primaries anchor. A positive first-clip plan
-            // still spools even if its donor or raster gives a picture no-op.
-            if start == 0 {
-                return None;
-            }
             let TemporalMode::Freeze { anchor_ms } = local.mode else {
                 return None;
             };
+            // A positive first-clip interval can stage a spool even if its
+            // raster or donor is a no-op. It is not a dry first picture and
+            // cannot be promoted by a later effect instead. Only the actual
+            // staged first brush plan is authority for the full-tuple lane.
+            if start == 0 {
+                result.route = Route::RequireEffectiveFirst;
+            }
             // The one recipient can itself be the clamped Freeze anchor.
             // Such a physical ordinal no-op is not evidence of this route.
             // The renderer separately requires a real active painted spool.
@@ -299,6 +322,7 @@ mod tests {
         for fps in [24, 60, 120] {
             let (cut, spans) = fixture(fps);
             let checked = boundaries(&cut, request(&cut, &spans)).unwrap();
+            assert_eq!(checked.route, Route::DryFirstMatrixOnly);
             assert_eq!(checked.greatest_trim_out, 2 * u64::from(fps));
             assert!(!checked.matches_frames(2 * u64::from(fps) - 1));
             assert!(checked.matches_frames(2 * u64::from(fps)));
@@ -341,35 +365,80 @@ mod tests {
     }
 
     #[test]
-    fn first_v1_must_not_stage_any_temporal_spool_even_if_its_picture_is_noop() {
-        let (cut, spans) = fixture(24);
-        let first = cut.base.clips[0].id;
-        let freeze = TemporalMode::Freeze { anchor_ms: 0 };
-        for brush in [
-            mark(22, 125, 375, freeze),
-            mark(22, 0, 1, freeze), // sole affected frame is its donor, yet spools
-            TemporalStroke {
-                radius: 0.002,
-                strength: 0.001,
-                ..mark(22, 125, 375, freeze)
-            }, // zero quantized alpha, yet spools
-            mark(22, 125, 375, TemporalMode::Delay { delay_ms: 50 }),
-        ] {
-            let mut first_spooled = cut.clone();
-            first_spooled.temporal_strokes.insert(first, vec![brush]);
-            assert!(boundaries(&first_spooled, request(&first_spooled, &spans)).is_none());
+    fn possible_first_freeze_requires_effect_on_first_even_with_later_active_freeze() {
+        for fps in [24, 60, 120] {
+            let (cut, spans) = fixture(fps);
+            let first = cut.base.clips[0].id;
+            let freeze = TemporalMode::Freeze { anchor_ms: 0 };
+            for brush in [
+                mark(22, 125, 375, freeze),
+                mark(22, 0, 1, freeze), // self donor can stage but never authorizes
+                TemporalStroke {
+                    radius: 0.002,
+                    strength: 0.001,
+                    ..mark(22, 125, 375, freeze)
+                }, // all-zero quantized alpha is decided by the actual plan
+            ] {
+                let mut first_spooled = cut.clone();
+                first_spooled.temporal_strokes.insert(first, vec![brush]);
+                assert_eq!(
+                    boundaries(&first_spooled, request(&first_spooled, &spans))
+                        .unwrap()
+                        .route,
+                    Route::RequireEffectiveFirst
+                );
+            }
+            let mut first_delay = cut.clone();
+            first_delay.temporal_strokes.insert(
+                first,
+                vec![mark(22, 125, 375, TemporalMode::Delay { delay_ms: 50 })],
+            );
+            assert!(boundaries(&first_delay, request(&first_delay, &spans)).is_none());
+            for brush in [
+                TemporalStroke {
+                    strength: 0.0,
+                    ..mark(22, 125, 375, freeze)
+                },
+                mark(22, 750, 875, freeze), // outside that placement's visible trim
+                mark(22, 1, 2, freeze),     // no recipient on the canonical physical interval
+            ] {
+                let mut first_dry = cut.clone();
+                first_dry.temporal_strokes.insert(first, vec![brush]);
+                assert_eq!(
+                    boundaries(&first_dry, request(&first_dry, &spans))
+                        .unwrap()
+                        .route,
+                    Route::DryFirstMatrixOnly
+                );
+            }
         }
-        for brush in [
-            TemporalStroke {
-                strength: 0.0,
-                ..mark(22, 125, 375, freeze)
-            },
-            mark(22, 750, 875, freeze), // outside that placement's visible trim
-            mark(22, 1, 2, freeze),     // no recipient on the canonical physical interval
-        ] {
-            let mut first_dry = cut.clone();
-            first_dry.temporal_strokes.insert(first, vec![brush]);
-            assert!(boundaries(&first_dry, request(&first_dry, &spans)).is_some());
+    }
+
+    #[test]
+    fn first_only_with_exact_nonzero_source_in_uses_the_same_qualified_lane() {
+        for fps in [24, 60, 120] {
+            let (mut cut, _) = fixture(fps);
+            cut.base.clips.truncate(1);
+            let id = cut.base.clips[0].id;
+            cut.temporal_strokes.clear();
+            for source_in in [0, 500] {
+                cut.base.clips[0].in_ms = source_in;
+                cut.base.clips[0].out_ms = source_in + 500;
+                let spans = [(0, u64::from(fps) / 2)];
+                let freeze = TemporalMode::Freeze {
+                    anchor_ms: source_in,
+                };
+                cut.temporal_strokes
+                    .insert(id, vec![mark(22, source_in + 125, source_in + 375, freeze)]);
+                let checked = boundaries(&cut, request(&cut, &spans)).unwrap();
+                assert_eq!(checked.route, Route::RequireEffectiveFirst);
+                assert!(checked.matches_frames(2 * u64::from(fps)));
+                cut.temporal_strokes
+                    .insert(id, vec![mark(22, source_in, source_in + 1, freeze)]);
+                // No possible different ordinal anywhere, so no need even
+                // to open proof; the unchanged first-spool legacy route wins.
+                assert!(boundaries(&cut, request(&cut, &spans)).is_none());
+            }
         }
     }
 
