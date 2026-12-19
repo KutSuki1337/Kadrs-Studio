@@ -17,6 +17,8 @@ use kadrs::transition_catalog::{get as get_catalog, CATALOG, FEATHER_NODE};
 use kadrs::transition_catalog_draft::TransitionCatalogDraft;
 use std::collections::{BTreeMap, BTreeSet};
 
+#[path = "studio_transition_blocks.rs"]
+mod block_ui;
 #[path = "studio_transition_wires.rs"]
 mod wire_ui;
 use kadrs::transition_graph_wire::WireTarget;
@@ -793,6 +795,8 @@ enum Action {
     ReviewWires,
     CancelWires,
     RejectWires,
+    CopyBlock(NodeId),
+    PasteBlock,
 }
 
 impl Studio {
@@ -990,14 +994,14 @@ impl Studio {
                 )
             });
         let should_close = response.should_close();
-        let action =
-            if should_close && matches!(self.transition17.view, LabView::Catalog | LabView::Hold) {
-                Some(Action::Close)
-            } else {
-                response
-                    .inner
-                    .or_else(|| should_close.then_some(Action::Close))
-            };
+        let action = if should_close
+            && (matches!(self.transition17.view, LabView::Catalog | LabView::Hold)
+                || block_ui::close_wins(self.transition17.wires.block_pending(), response.inner))
+        {
+            Some(Action::Close)
+        } else {
+            response.inner.or_else(|| should_close.then_some(Action::Close))
+        };
         if let Some(action) = action {
             self.transition_lab_action(ctx, action);
             ctx.request_repaint();
@@ -1022,6 +1026,8 @@ impl Studio {
             return;
         }
         match action {
+            Action::CopyBlock(id) => self.copy_transition_block(ctx, id),
+            Action::PasteBlock => self.paste_transition_block(ctx),
             Action::ReviewWires => self.start_transition_wire_review(ctx),
             Action::CancelWires => self.cancel_transition_wire_review(),
             Action::RejectWires => {
@@ -3385,6 +3391,11 @@ fn form(
             let avail = ui.available_width();
             let program_height = if body <= 470.0 { 125.0 } else { 167.0 };
             wire_ui::wire_banner(ui, &state.wires, wire_gate, lang);
+            if let Some(next) =
+                block_ui::panel(ui, draft, state.selected, &state.wires, wire_gate, lang)
+            {
+                action = Some(next);
+            }
             if avail >= 676.0 {
                 ui.horizontal(|ui| {
                     let left = avail - 270.0;

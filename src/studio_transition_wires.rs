@@ -18,6 +18,7 @@ pub(super) struct WireUi {
     armed: Option<PortRef>,
     last: Option<(WireTarget, PortRef)>,
     engaged: bool,
+    block_pending: bool,
     serial: u64,
     job: Option<Worker>,
     review: Option<Review>,
@@ -33,6 +34,10 @@ impl Drop for WireUi {
 impl WireUi {
     pub(super) fn engaged(&self) -> bool {
         self.engaged
+    }
+
+    pub(super) fn block_pending(&self) -> bool {
+        self.block_pending
     }
 
     pub(super) fn busy(&self) -> bool {
@@ -61,7 +66,24 @@ impl WireUi {
         self.armed = None;
         self.last = None;
         self.engaged = false;
+        self.block_pending = false;
         self.message = None;
+    }
+
+    pub(super) fn stage_block_program(&mut self, root: NodeId, lang: Language) {
+        self.retire_review();
+        self.engaged = true;
+        self.block_pending = true;
+        self.last = Some((WireTarget::Output, PortRef::rgba(root)));
+        self.say(
+            format!(
+                "{} #{}. {}",
+                lang.t("Независимая копия в черновике:", "Independent draft copy:"),
+                root.0,
+                lang.t("Монтаж пока не изменён.", "The edit has not changed."),
+            ),
+            false,
+        );
     }
 
     fn retire_review(&mut self) {
@@ -838,7 +860,14 @@ pub(super) fn wire_review_panel(
 ) {
     if wires.engaged {
         ui.separator();
-        ui.label(Rich::new(lang.t("Связи черновика", "Draft wires")).strong());
+        ui.label(
+            Rich::new(if wires.block_pending {
+                lang.t("Копия блока в черновике", "Block copy in draft")
+            } else {
+                lang.t("Связи черновика", "Draft wires")
+            })
+            .strong(),
+        );
         ui.weak(lang.t(
             "Просмотрите текущий и новый граф на одном физическом кадре перед применением.",
             "Review the current and new graph on the same physical frame before applying.",
@@ -865,7 +894,11 @@ pub(super) fn wire_review_panel(
             ui,
             &review.picture,
             lang,
-            lang.t("После: черновик связей", "After: wire draft"),
+            if wires.block_pending {
+                lang.t("После: граф с копией блока", "After: graph with block copy")
+            } else {
+                lang.t("После: черновик связей", "After: wire draft")
+            },
         );
     }
 }
@@ -894,7 +927,11 @@ pub(super) fn wire_buttons(
     if ui
         .add_enabled(
             ready_for_review,
-            egui::Button::new(lang.t("Проверить связи A/B", "Review wires A/B")),
+            egui::Button::new(if wires.block_pending {
+                lang.t("Проверить граф A/B", "Review graph A/B")
+            } else {
+                lang.t("Проверить связи A/B", "Review wires A/B")
+            }),
         )
         .on_disabled_hover_text(lang.t(
             "Нужно изменение выходного графа и завершённый выбор портов.",
@@ -928,7 +965,11 @@ pub(super) fn wire_buttons(
         *action = Some(Action::CancelWires);
     }
     if ui
-        .button(lang.t("Отклонить связи", "Discard wires"))
+        .button(if wires.block_pending {
+            lang.t("Отклонить черновик", "Discard draft")
+        } else {
+            lang.t("Отклонить связи", "Discard wires")
+        })
         .clicked()
     {
         *action = Some(Action::RejectWires);
