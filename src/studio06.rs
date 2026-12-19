@@ -206,7 +206,7 @@ impl CurveEditor {
                 Align2::RIGHT_CENTER,
                 format!("{s:.1}x"),
                 FontId::monospace(9.0),
-                SOFT,
+                design::PREVIEW_MUTED,
             );
         }
         for tick in 0..=4 {
@@ -217,13 +217,24 @@ impl CurveEditor {
                 Stroke::new(0.6_f32, BORDER),
             );
             if tick == 0 || tick == 4 {
-                p.text(
-                    egui::pos2(x, chart.bottom() + 8.0),
-                    Align2::CENTER_TOP,
+                let ink = design::PREVIEW_MUTED;
+                let label = p.layout_no_wrap(
                     format!("{:.2}s", at / 1000.0),
                     FontId::monospace(9.0),
-                    SOFT,
+                    ink,
                 );
+                let mut origin = Align2::CENTER_TOP
+                    .anchor_size(egui::pos2(x, chart.bottom() + 8.0), label.size())
+                    .min;
+                if tick == 4 {
+                    origin.x = end_tick_left(
+                        origin.x,
+                        label.mesh_bounds,
+                        p.clip_rect(),
+                        p.pixels_per_point(),
+                    );
+                }
+                p.galley(origin, label, ink);
             }
         }
         let near = |pos: egui::Pos2, keys: &[SpeedKey]| {
@@ -337,10 +348,74 @@ impl CurveEditor {
         }
     }
 }
+// Keep the shaped right endpoint inside the existing chart painter. Its tick,
+// pointer mapping and vertical position do not move.
+fn end_tick_left(origin: f32, ink: Rect, clip: Rect, pixels_per_point: f32) -> f32 {
+    if !origin.is_finite()
+        || !ink.is_finite()
+        || !ink.is_positive()
+        || !clip.is_finite()
+        || !clip.is_positive()
+        || !pixels_per_point.is_finite()
+        || pixels_per_point <= 0.0
+    {
+        return origin;
+    }
+    // egui snaps galley origins in physical pixels. Preserve the old logical
+    // anchor if its snapped ink fits, and choose an integer pixel inward if not.
+    let old_pixel = (origin * pixels_per_point).round();
+    let leftmost = ((clip.left() - ink.left()) * pixels_per_point + 1.0).ceil();
+    let rightmost = ((clip.right() - ink.right()) * pixels_per_point - 1.0).floor();
+    if old_pixel.is_finite()
+        && leftmost.is_finite()
+        && rightmost.is_finite()
+        && leftmost <= rightmost
+        && old_pixel > rightmost
+    {
+        rightmost / pixels_per_point
+    } else {
+        origin
+    }
+}
+
 fn ease_label(e: CurveEase) -> &'static str {
     match e {
         CurveEase::Hold => "Hold",
         CurveEase::Linear => "Linear",
         CurveEase::Smooth => "Smooth",
+    }
+}
+
+#[cfg(test)]
+mod graph_label_tests {
+    use super::end_tick_left;
+    use eframe::egui::{pos2, Rect};
+
+    #[test]
+    fn moves_only_the_last_label_left_if_its_ink_would_overflow() {
+        let clip = Rect::from_min_max(pos2(100.25, 0.0), pos2(300.25, 140.0));
+        let ink = Rect::from_min_max(pos2(2.25, 1.0), pos2(26.25, 9.0));
+        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+            let last = end_tick_left(279.0, ink, clip, scale);
+            assert!(last < 279.0);
+            let ink_end = (last * scale).round() + ink.right() * scale;
+            let spare = clip.right() * scale - ink_end;
+            assert!((0.999..2.001).contains(&spare));
+            assert_eq!(end_tick_left(270.0, ink, clip, scale), 270.0);
+        }
+        // Already fits after rounding: return the original logical anchor.
+        assert_eq!(end_tick_left(273.45, ink, clip, 1.0), 273.45);
+    }
+
+    #[test]
+    fn leaves_the_old_anchor_when_the_ink_cannot_fit_or_geometry_is_invalid() {
+        let ink = Rect::from_min_max(pos2(1.0, 2.0), pos2(25.0, 9.0));
+        let narrow = Rect::from_min_max(pos2(0.0, 0.0), pos2(20.0, 140.0));
+        assert_eq!(end_tick_left(17.0, ink, narrow, 1.0), 17.0);
+        let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(300.0, 140.0));
+        for scale in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(end_tick_left(297.0, ink, clip, scale), 297.0);
+        }
+        assert_eq!(end_tick_left(297.0, Rect::NOTHING, clip, 1.0), 297.0);
     }
 }
