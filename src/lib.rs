@@ -134,6 +134,8 @@ pub mod catalog_templates;
 
 pub mod transition_catalog;
 pub mod transition_catalog_draft;
+pub mod transition_graph_review;
+pub mod transition_graph_wire;
 mod transition_hold;
 
 pub mod branches_native_slip;

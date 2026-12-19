@@ -919,6 +919,50 @@ pub(crate) fn render_stabilize_stills(
     )
 }
 
+/// Show the installed and detached topology on the same physical Program
+/// picture through the ordinary configured export route. The caller owns
+/// the exact V1 edit, selected overlap and the two live source witnesses.
+pub(crate) fn render_graph_topology_stills(
+    tools: &MediaTools,
+    before: &Timeline,
+    after: &Timeline,
+    frame: u64,
+    frames: u64,
+    cancel: &AtomicBool,
+    sources_still_current: impl Fn() -> Result<()>,
+) -> Result<ImpactAbFrame> {
+    let settings = ExportSettings::from_timeline(before);
+    settings.validate()?;
+    ensure!(
+        matches!(settings.fps, 24 | 60 | 120)
+            && (80..=640).contains(&settings.width)
+            && (80..=360).contains(&settings.height)
+            && (1..=12_000).contains(&before.duration_ms())
+            && before.duration_ms() == after.duration_ms()
+            && settings == ExportSettings::from_timeline(after)
+            && frame < frames
+            && compose::canonical_program_frames(before)? == frames
+            && compose::canonical_program_frames(after)? == frames,
+        "Кадр сравнения графа не совпал с точной шкалой или растром Program"
+    );
+    // No target-rate proxy or synthetic canvas copy: these are the same
+    // authored geometry/clock and stock CRF 17 / AAC 192 as export.
+    render_ab_stills_with_clock(
+        tools,
+        before,
+        after,
+        settings,
+        frame,
+        Some((
+            frames,
+            &sources_still_current,
+            "Сравнение графа изменило физическое число кадров",
+        )),
+        cancel,
+    )
+    .context("Не удалось сравнить исходный и новый граф в штатном Program")
+}
+
 fn render_ab_stills_with_clock(
     tools: &MediaTools,
     before: &Timeline,

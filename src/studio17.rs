@@ -17,6 +17,11 @@ use kadrs::transition_catalog::{get as get_catalog, CATALOG, FEATHER_NODE};
 use kadrs::transition_catalog_draft::TransitionCatalogDraft;
 use std::collections::{BTreeMap, BTreeSet};
 
+#[path = "studio_transition_wires.rs"]
+mod wire_ui;
+use kadrs::transition_graph_wire::WireTarget;
+use wire_ui::{CanvasEvent, WireGate, WirePaint, WireUi};
+
 const MODAL: &str = "kadrs.transition-lab.v17";
 const NODE_W: f32 = 108.0;
 const NODE_H: f32 = 48.0;
@@ -51,6 +56,7 @@ pub(super) struct TransitionLabUi {
     quick: QuickUi,
     catalog: TransitionCatalogUi,
     hold: HoldUi,
+    wires: WireUi,
 }
 impl TransitionLabUi {
     pub(super) fn is_open(&self) -> bool {
@@ -62,11 +68,13 @@ impl TransitionLabUi {
             || self.quick.job.is_some()
             || self.catalog.job.is_some()
             || self.hold.job.is_some()
+            || self.wires.busy()
     }
 
     fn set_draft(&mut self, draft: Draft) {
         self.quick.discard();
         self.catalog.discard();
+        self.wires.discard();
         self.hold.load(draft.preset.outgoing_hold);
         self.selected = preferred_node(&draft.preset.graph);
         self.draft = Some(draft);
@@ -782,6 +790,9 @@ enum Action {
     CancelHold,
     RejectHold,
     ClearHold,
+    ReviewWires,
+    CancelWires,
+    RejectWires,
 }
 
 impl Studio {
@@ -930,6 +941,13 @@ impl Studio {
         let quick = self.quick_view(current);
         let catalog = self.transition_catalog_gate(current);
         let hold = self.transition_hold_gate(current);
+        let wire_gate = self.transition_wire_gate();
+        if self.transition17.view == LabView::Graph
+            && self.transition17.wires.has_arm()
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.transition17.wires.cancel_arm(self.transition17.lang);
+        }
         let texture = self.texture.as_ref().filter(|_| {
             !self.still_busy
                 && self.stream.is_none()
@@ -966,6 +984,7 @@ impl Studio {
                     &quick,
                     &catalog,
                     &hold,
+                    &wire_gate,
                     #[cfg(debug_assertions)]
                     self.qa.is_some(),
                 )
@@ -988,7 +1007,36 @@ impl Studio {
 
     fn transition_lab_action(&mut self, ctx: &egui::Context, action: Action) {
         let lang = self.transition17.lang;
+        let hides_reviewed_wires = match action {
+            Action::OpenPreset | Action::SavePreset | Action::Publish(_) | Action::ApplyTwin
+                | Action::ClearTwin | Action::ApplyCatalog | Action::ApplyHold | Action::ClearHold => true,
+            #[cfg(debug_assertions)]
+            Action::OpenQaPreset | Action::SaveQaPreset => true,
+            _ => false,
+        };
+        if self.transition17.wires.engaged() && hides_reviewed_wires {
+            self.transition17.status(lang.t(
+                "Сначала проверьте и примените или отклоните черновик связей.",
+                "First review and apply or discard the wire draft.",
+            ), true);
+            return;
+        }
         match action {
+            Action::ReviewWires => self.start_transition_wire_review(ctx),
+            Action::CancelWires => self.cancel_transition_wire_review(),
+            Action::RejectWires => {
+                let current = self.transition17.draft.as_ref().map(|d| d.seam);
+                if let Some(seam) = seam_list(&self.cut).into_iter().find(|s| Some(s.after) == current) {
+                    self.transition_lab_pick(&seam);
+                } else {
+                    self.transition17.wires.discard();
+                    self.transition17.draft = None;
+                }
+                self.transition17.status(lang.t(
+                    "Связи отклонены. Монтаж не изменён.",
+                    "Wire draft discarded. The edit is unchanged.",
+                ), false);
+            }
             Action::Publish(knob) => self.publish_draft_knob(knob),
             Action::CompareQuick => self.start_quick_review(ctx),
             Action::CancelQuick => self.transition17.quick.cancel(),
@@ -1038,6 +1086,7 @@ impl Studio {
                 self.transition17.quick.discard();
                 self.transition17.catalog.discard();
                 self.transition17.hold.invalidate();
+                self.transition17.wires.discard();
                 self.transition17.open = false;
                 self.transition17.draft = None;
                 self.transition17.status = None;
@@ -1114,6 +1163,13 @@ impl Studio {
                 }
             }
             Action::Apply => {
+                if self.transition17.wires.engaged() {
+                    self.apply_transition_wire_review(ctx);
+                    return;
+                }
+                if self.transition17.wires.has_arm() {
+                    return;
+                }
                 if self
                     .transition17
                     .draft
@@ -1777,15 +1833,19 @@ impl Studio {
     }
 
     pub(super) fn transition_catalog_busy(&self) -> bool {
-        self.transition17.catalog.job.is_some() || self.transition17.hold.job.is_some()
+        self.transition17.catalog.job.is_some()
+            || self.transition17.hold.job.is_some()
+            || self.transition17.wires.busy()
     }
 
     pub(super) fn transition_catalog_abort(&mut self) {
         if self.transition_catalog_busy()
+            || self.transition17.wires.active()
             || matches!(self.transition17.view, LabView::Catalog | LabView::Hold)
         {
             self.transition17.catalog.discard();
             self.transition17.hold.invalidate();
+            self.transition17.wires.discard();
             self.transition17.open = false;
             self.transition17.draft = None;
         }
@@ -1793,6 +1853,7 @@ impl Studio {
 
     pub(super) fn transition_catalog_tick(&mut self, ctx: &egui::Context) {
         self.tick_transition_hold(ctx);
+        self.tick_transition_wire_review(ctx);
         if self.transition17.catalog.job.is_none() && self.transition17.catalog.review.is_none() {
             return;
         }
@@ -2542,6 +2603,7 @@ impl Studio {
         let lang = self.transition17.lang;
         match TransitionPreset::load(path) {
             Ok(preset) => {
+                self.transition17.wires.discard();
                 self.transition17.quick.discard();
                 if let Some(draft) = &mut self.transition17.draft {
                     let hold = preset.outgoing_hold;
@@ -3077,6 +3139,7 @@ fn form(
     quick: &QuickView,
     catalog: &CatalogGate,
     hold: &HoldGate,
+    wire_gate: &WireGate,
     #[cfg(debug_assertions)] qa: bool,
 ) -> Option<Action> {
     let mut action = None;
@@ -3135,27 +3198,32 @@ fn form(
             LabView::Graph,
             lang.t("Граф перехода", "Transition graph"),
         );
-        ui.selectable_value(
-            &mut state.view,
-            LabView::Quick,
-            lang.t("Быстрые параметры", "Quick parameters"),
-        );
-        ui.selectable_value(
-            &mut state.view,
-            LabView::Twin,
-            lang.t("Согласование дрейфа", "Twin Drift review"),
-        );
-        ui.selectable_value(
-            &mut state.view,
-            LabView::Catalog,
-            lang.t("Каталог", "Catalog"),
-        );
-        ui.selectable_value(
-            &mut state.view,
-            LabView::Hold,
-            lang.t("Стоп-кадр A", "Hold A"),
-        );
+        ui.add_enabled_ui(!state.wires.engaged(), |ui| {
+            ui.selectable_value(
+                &mut state.view,
+                LabView::Quick,
+                lang.t("Быстрые параметры", "Quick parameters"),
+            );
+            ui.selectable_value(
+                &mut state.view,
+                LabView::Twin,
+                lang.t("Согласование дрейфа", "Twin Drift review"),
+            );
+            ui.selectable_value(
+                &mut state.view,
+                LabView::Catalog,
+                lang.t("Каталог", "Catalog"),
+            );
+            ui.selectable_value(
+                &mut state.view,
+                LabView::Hold,
+                lang.t("Стоп-кадр A", "Hold A"),
+            );
+        });
     });
+    if previous_view == LabView::Graph && state.view != LabView::Graph {
+        state.wires.discard();
+    }
     if previous_view == LabView::Quick && state.view != LabView::Quick {
         state.quick.discard();
     }
@@ -3193,100 +3261,105 @@ fn form(
                 );
                 return;
             };
+            let before = state.wires.active().then(|| {
+                (draft.duration_ms, serde_json::to_vec(&draft.preset).ok())
+            });
             ui.horizontal_wrapped(|ui| {
                 ui.label(lang.t("Пресеты", "Presets"));
-                if ui
-                    .button(lang.t("Шторка", "Sweep"))
-                    .on_hover_text(lang.t(
-                        "Линейное раскрытие слева направо.",
-                        "Linear left-to-right reveal.",
-                    ))
-                    .clicked()
-                {
-                    draft.preset = TransitionPreset::sweep();
-                    state.selected = preferred_node(&draft.preset.graph);
-                    state.status = None;
-                }
-                if ui
-                    .button(lang.t("Диафрагма", "Iris"))
-                    .on_hover_text(lang.t(
-                        "Плавное раскрытие из центра.",
-                        "Smooth radial reveal from the center.",
-                    ))
-                    .clicked()
-                {
-                    draft.preset = TransitionPreset::iris();
-                    state.selected = preferred_node(&draft.preset.graph);
-                    state.status = None;
-                }
-                if ui
-                    .add_enabled(
-                        draft.preset.animation.is_none(),
-                        egui::Button::new(lang.t("Две маски", "Two masks")),
-                    )
-                    .on_hover_text(lang.t(
-                        "Шторки слева направо и сверху вниз, объединённые как пересечение. Меняет только черновик.",
-                        "Left-to-right and top-to-bottom reveals, combined as an intersection. Draft only.",
-                    ))
-                    .on_disabled_hover_text(lang.t(
-                        "Сначала уберите кривую в «Быстрых параметрах».",
-                        "Clear the curve in Quick parameters first.",
-                    ))
-                    .clicked()
-                {
-                    draft.preset = TransitionPreset::weight_combine(WeightCombineOp::Min);
-                    state.selected = preferred_node(&draft.preset.graph);
-                    state.quick.discard();
-                    state.status = None;
-                }
-                if ui.button("Twin Drift")
-                    .on_hover_text(lang.t(
-                        "Обычный стартовый граф. Чтобы согласовать дрейф, сначала примените его к стыку.",
-                        "An ordinary starter graph. Apply it to the seam before reviewing motion."
-                    )).clicked()
-                {
-                    draft.preset = TransitionPreset::twin_drift();
-                    state.selected = preferred_node(&draft.preset.graph);
-                    state.status = None;
-                }
-                if ui.button(lang.t("Микс A/B", "A/B Mix"))
-                    .on_hover_text(lang.t(
-                        "Черновик прямого смешивания A и B. База 0.5; кривую задают «Быстрые параметры».",
-                        "Direct A/B blend draft. Base 0.5; add a curve in Quick parameters.",
-                    )).clicked()
-                {
-                    draft.preset = TransitionPreset::keyframed_mix();
-                    state.selected = preferred_node(&draft.preset.graph);
-                    state.quick.discard();
-                    state.status = None;
-                }
-                if ui.button(lang.t("Открыть…", "Open…")).clicked() {
-                    action = Some(Action::OpenPreset);
-                }
-                if ui
-                    .add_enabled(
-                        draft.preset.validate().is_ok(),
-                        egui::Button::new(lang.t("Сохранить…", "Save…")),
-                    )
-                    .clicked()
-                {
-                    action = Some(Action::SavePreset);
-                }
-                #[cfg(debug_assertions)]
-                if qa {
-                    if ui.button("QA Load .ktransition").clicked() {
-                        action = Some(Action::OpenQaPreset);
+                ui.add_enabled_ui(!state.wires.engaged(), |ui| {
+                    if ui
+                        .button(lang.t("Шторка", "Sweep"))
+                        .on_hover_text(lang.t(
+                            "Линейное раскрытие слева направо.",
+                            "Linear left-to-right reveal.",
+                        ))
+                        .clicked()
+                    {
+                        draft.preset = TransitionPreset::sweep();
+                        state.selected = preferred_node(&draft.preset.graph);
+                        state.status = None;
+                    }
+                    if ui
+                        .button(lang.t("Диафрагма", "Iris"))
+                        .on_hover_text(lang.t(
+                            "Плавное раскрытие из центра.",
+                            "Smooth radial reveal from the center.",
+                        ))
+                        .clicked()
+                    {
+                        draft.preset = TransitionPreset::iris();
+                        state.selected = preferred_node(&draft.preset.graph);
+                        state.status = None;
+                    }
+                    if ui
+                        .add_enabled(
+                            draft.preset.animation.is_none(),
+                            egui::Button::new(lang.t("Две маски", "Two masks")),
+                        )
+                        .on_hover_text(lang.t(
+                            "Шторки слева направо и сверху вниз, объединённые как пересечение. Меняет только черновик.",
+                            "Left-to-right and top-to-bottom reveals, combined as an intersection. Draft only.",
+                        ))
+                        .on_disabled_hover_text(lang.t(
+                            "Сначала уберите кривую в «Быстрых параметрах».",
+                            "Clear the curve in Quick parameters first.",
+                        ))
+                        .clicked()
+                    {
+                        draft.preset = TransitionPreset::weight_combine(WeightCombineOp::Min);
+                        state.selected = preferred_node(&draft.preset.graph);
+                        state.quick.discard();
+                        state.status = None;
+                    }
+                    if ui.button("Twin Drift")
+                        .on_hover_text(lang.t(
+                            "Обычный стартовый граф. Чтобы согласовать дрейф, сначала примените его к стыку.",
+                            "An ordinary starter graph. Apply it to the seam before reviewing motion."
+                        )).clicked()
+                    {
+                        draft.preset = TransitionPreset::twin_drift();
+                        state.selected = preferred_node(&draft.preset.graph);
+                        state.status = None;
+                    }
+                    if ui.button(lang.t("Микс A/B", "A/B Mix"))
+                        .on_hover_text(lang.t(
+                            "Черновик прямого смешивания A и B. База 0.5; кривую задают «Быстрые параметры».",
+                            "Direct A/B blend draft. Base 0.5; add a curve in Quick parameters.",
+                        )).clicked()
+                    {
+                        draft.preset = TransitionPreset::keyframed_mix();
+                        state.selected = preferred_node(&draft.preset.graph);
+                        state.quick.discard();
+                        state.status = None;
+                    }
+                    if ui.button(lang.t("Открыть…", "Open…")).clicked() {
+                        action = Some(Action::OpenPreset);
                     }
                     if ui
                         .add_enabled(
                             draft.preset.validate().is_ok(),
-                            egui::Button::new("QA Save .ktransition"),
+                            egui::Button::new(lang.t("Сохранить…", "Save…")),
                         )
                         .clicked()
                     {
-                        action = Some(Action::SaveQaPreset);
+                        action = Some(Action::SavePreset);
                     }
-                }
+                    #[cfg(debug_assertions)]
+                    if qa {
+                        if ui.button("QA Load .ktransition").clicked() {
+                            action = Some(Action::OpenQaPreset);
+                        }
+                        if ui
+                            .add_enabled(
+                                draft.preset.validate().is_ok(),
+                                egui::Button::new("QA Save .ktransition"),
+                            )
+                            .clicked()
+                        {
+                            action = Some(Action::SaveQaPreset);
+                        }
+                    }
+                });
                 ui.separator();
                 ui.label(lang.t("Перекрытие", "Overlap"));
                 ui.add(
@@ -3311,12 +3384,19 @@ fn form(
             ui.separator();
             let avail = ui.available_width();
             let program_height = if body <= 470.0 { 125.0 } else { 167.0 };
+            wire_ui::wire_banner(ui, &state.wires, wire_gate, lang);
             if avail >= 676.0 {
                 ui.horizontal(|ui| {
                     let left = avail - 270.0;
                     ui.vertical(|ui| {
                         ui.set_width(left);
-                        graph_canvas(ui, &draft.preset.graph, &mut state.selected, lang, 214.0);
+                        let paint = wire_gate.canvas_allowed().then(|| state.wires.paint_state());
+                        let (_, canvas_event) = graph_canvas(
+                            ui, &draft.preset.graph, &mut state.selected, lang, 214.0, paint,
+                        );
+                        if let Some(clicked) = canvas_event {
+                            state.wires.canvas_click(clicked, &mut draft.preset, &mut state.selected, lang);
+                        }
                         program_panel(ui, texture, at, draft.is_saved(), lang, program_height);
                     });
                     ui.vertical(|ui| {
@@ -3327,12 +3407,24 @@ fn form(
                     });
                 });
             } else {
-                graph_canvas(ui, &draft.preset.graph, &mut state.selected, lang, 194.0);
+                let paint = wire_gate.canvas_allowed().then(|| state.wires.paint_state());
+                let (_, clicked) =
+                    graph_canvas(ui, &draft.preset.graph, &mut state.selected, lang, 194.0, paint);
+                if let Some(clicked) = clicked {
+                    state.wires.canvas_click(clicked, &mut draft.preset, &mut state.selected, lang);
+                }
                 if let Some(next) = property_panel(ui, &mut draft.preset, &mut state.selected, lang, &mut state.status) {
                     action = Some(next);
                 }
                 program_panel(ui, texture, at, draft.is_saved(), lang, program_height);
             }
+            if before.is_some_and(|(duration, preset)| {
+                duration != draft.duration_ms || preset.is_none()
+                    || serde_json::to_vec(&draft.preset).ok() != preset
+            }) {
+                state.wires.edited(lang);
+            }
+            wire_ui::wire_review_panel(ui, &state.wires, wire_gate, lang);
             if let Err(error) = draft.preset.validate() {
                 ui.label(
                     Rich::new(format!(
@@ -3356,7 +3448,11 @@ fn form(
         if ui.button(lang.t("Закрыть", "Close")).clicked() {
             action = Some(Action::Close);
         }
-        let enabled = quick.can_apply;
+        if state.wires.engaged() {
+            wire_ui::wire_buttons(ui, &state.wires, wire_gate, state.draft.as_ref(), lang, &mut action);
+            return;
+        }
+        let enabled = quick.can_apply && !state.wires.has_arm();
         if state.draft.as_ref().is_some_and(Draft::has_hold) {
             ui.weak(lang.t(
                 "Маска применяется на вкладке «Стоп-кадр A» после проверки A/B. Снимите установленную маску перед правкой базового графа.",
@@ -4533,7 +4629,8 @@ fn graph_canvas(
     selected: &mut Pick,
     lang: Language,
     viewport: f32,
-) -> Rect {
+    wiring: Option<WirePaint>,
+) -> (Rect, Option<CanvasEvent>) {
     ui.horizontal_wrapped(|ui| {
         ui.label(Rich::new(lang.t("Граф перехода", "Transition graph")).strong());
         for port in [OutputPort::Rgba, OutputPort::Weight] {
@@ -4571,7 +4668,7 @@ fn graph_canvas(
         (output_rank as f32 * step_x + NODE_W + 28.0).max(available - 13.0),
         (row_count as f32 * STEP_Y + 20.0).max(viewport - 12.0),
     );
-    egui::ScrollArea::both()
+    let scrolled = egui::ScrollArea::both()
         .id_salt("transition17.graph")
         .max_width(available)
         .max_height(viewport)
@@ -4602,7 +4699,7 @@ fn graph_canvas(
                 )
             };
             let output = tile(output_rank, 0);
-            let wire = |from: PortRef, dest: Rect, idx: usize, count: usize| {
+            let wire = |from: PortRef, dest: Rect, idx: usize, count: usize, target: Option<WireTarget>| {
                 if let Some(&(x, y)) = tiles.get(&from.node) {
                     let src = tile(x, y);
                     let a = egui::pos2(src.right(), src.center().y);
@@ -4612,11 +4709,16 @@ fn graph_canvas(
                     );
                     let gap = ((b.x - a.x) * 0.52).clamp(14.0, 49.0);
                     let col = port_color(from.port);
+                    let highlighted = wiring.zip(target).is_some_and(|(paint, target)|
+                        paint.highlights(from, target));
                     p.add(egui::epaint::CubicBezierShape::from_points_stroke(
                         [a, a + egui::vec2(gap, 0.0), b - egui::vec2(gap, 0.0), b],
                         false,
                         C::TRANSPARENT,
-                        Stroke::new(1.55_f32, col.gamma_multiply(0.82)),
+                        Stroke::new(
+                            if highlighted { 2.45_f32 } else { 1.55_f32 },
+                            if highlighted { col } else { col.gamma_multiply(0.82) },
+                        ),
                     ));
                     p.circle_filled(b, 3.2, col);
                 }
@@ -4626,10 +4728,11 @@ fn graph_canvas(
                 let dest = tile(x, y);
                 let list = inputs(node.kind);
                 for (idx, source) in list.iter().copied().enumerate() {
-                    wire(source, dest, idx, list.len());
+                    let target = wire_ui::node_ports(node).get(idx).map(|make| make(node.id));
+                    wire(source, dest, idx, list.len(), target);
                 }
             }
-            wire(graph.output, output, 0, 1);
+            wire(graph.output, output, 0, 1, Some(WireTarget::Output));
             let mut draw = |rect: Rect, key: Pick, head: &str, desc: &str, port: OutputPort| {
                 let id = match key {
                     Pick::Node(id) => id.0,
@@ -4637,7 +4740,7 @@ fn graph_canvas(
                 };
                 let response = ui
                     .interact(
-                        rect,
+                        if wiring.is_some() { rect.shrink2(egui::vec2(8.0, 0.0)) } else { rect },
                         ui.id().with(("transition17.tile", id)),
                         Sense::click(),
                     )
@@ -4715,8 +4818,9 @@ fn graph_canvas(
                 "RGBA",
                 OutputPort::Rgba,
             );
-        })
-        .inner_rect
+            wiring.and_then(|paint| wire_ui::draw_canvas_ports(ui, &p, graph, &tiles, &tile, output, lang, paint))
+        });
+    (scrolled.inner_rect, scrolled.inner)
 }
 
 fn depends_on(graph: &TransitionGraph, candidate: NodeId, target: NodeId) -> bool {
@@ -5748,7 +5852,7 @@ mod tests {
                         ui.vertical(|ui| {
                             ui.set_width(620.0);
                             actual =
-                                graph_canvas(ui, &graph, &mut selected, Language::Ru, requested);
+                                graph_canvas(ui, &graph, &mut selected, Language::Ru, requested, None).0;
                         });
                     });
                 });
