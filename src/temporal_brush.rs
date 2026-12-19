@@ -90,6 +90,10 @@ pub enum TemporalMode {
         end_frame: u64,
         delay_frames: u8,
         mix_permille: u16,
+        /// Optional mix at the last included physical frame. Absence is the
+        /// original constant mode; a present endpoint is never serialized null.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mix_end_permille: Option<u16>,
     },
 }
 
@@ -162,9 +166,19 @@ fn deserialize_speed_frames<'de, D: Deserializer<'de>>(
     d.deserialize_map(Named(shadow, label))
 }
 
+type FrameEchoWire = (u32, u64, u64, u8, u16, Option<u16>);
+
+fn present_frame_echo_mix_end<'de, D: Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<u16>, D::Error> {
+    // Omission uses field default. An explicit null is not a u16 and must
+    // not silently turn an authored ramp back into a legacy constant.
+    u16::deserialize(d).map(Some)
+}
+
 fn deserialize_frame_echo<'de, D: Deserializer<'de>>(
     d: D,
-) -> std::result::Result<(u32, u64, u64, u8, u16), D::Error> {
+) -> std::result::Result<FrameEchoWire, D::Error> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Wire {
@@ -173,10 +187,12 @@ fn deserialize_frame_echo<'de, D: Deserializer<'de>>(
         end_frame: u64,
         delay_frames: u8,
         mix_permille: u16,
+        #[serde(default, deserialize_with = "present_frame_echo_mix_end")]
+        mix_end_permille: Option<u16>,
     }
     struct Named;
     impl<'de> Visitor<'de> for Named {
-        type Value = (u32, u64, u64, u8, u16);
+        type Value = FrameEchoWire;
 
         fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             f.write_str("a named Temporal Brush Frame Echo")
@@ -187,12 +203,13 @@ fn deserialize_frame_echo<'de, D: Deserializer<'de>>(
             map: M,
         ) -> std::result::Result<Self::Value, M::Error> {
             let w = Wire::deserialize(de::value::MapAccessDeserializer::new(map))?;
-            frame_echo_frame_shadow(
+            frame_echo_frame_shadow_with_ramp(
                 w.fps,
                 w.start_frame,
                 w.end_frame,
                 w.delay_frames,
                 w.mix_permille,
+                w.mix_end_permille,
             )
             .map_err(de::Error::custom)?;
             Ok((
@@ -201,20 +218,34 @@ fn deserialize_frame_echo<'de, D: Deserializer<'de>>(
                 w.end_frame,
                 w.delay_frames,
                 w.mix_permille,
+                w.mix_end_permille,
             ))
         }
     }
     d.deserialize_map(Named)
 }
 
-/// Outward-compatible millisecond display, never used to recover donor
-/// positions. Visible-trim containment is checked separately.
+/// Outward-compatible millisecond display for a legacy constant Echo.
+/// Visible-trim containment is checked separately.
 pub fn frame_echo_frame_shadow(
     fps: u32,
     start: u64,
     end: u64,
     delay_frames: u8,
     mix_permille: u16,
+) -> Result<(u64, u64)> {
+    frame_echo_frame_shadow_with_ramp(fps, start, end, delay_frames, mix_permille, None)
+}
+
+/// Validate the full Echo shape and obtain its outward millisecond shadow.
+/// Donor positions and mix animation never use this rounded display value.
+pub fn frame_echo_frame_shadow_with_ramp(
+    fps: u32,
+    start: u64,
+    end: u64,
+    delay_frames: u8,
+    mix_permille: u16,
+    mix_end_permille: Option<u16>,
 ) -> Result<(u64, u64)> {
     ensure!(
         matches!(fps, 24 | 60 | 120),
@@ -232,10 +263,17 @@ pub fn frame_echo_frame_shadow(
         (MIN_FRAME_ECHO_DELAY_FRAMES..=MAX_FRAME_ECHO_DELAY_FRAMES).contains(&delay_frames),
         "Задержка эха кадра должна быть от {MIN_FRAME_ECHO_DELAY_FRAMES} до {MAX_FRAME_ECHO_DELAY_FRAMES} кадров"
     );
-    ensure!(
-        (MIN_FRAME_ECHO_MIX_PERMILLE..=MAX_FRAME_ECHO_MIX_PERMILLE).contains(&mix_permille),
-        "Примесь эха кадра должна быть от {MIN_FRAME_ECHO_MIX_PERMILLE} до {MAX_FRAME_ECHO_MIX_PERMILLE}‰"
-    );
+    if mix_end_permille.is_some() {
+        ensure!(
+            valid_frame_echo_mixes(mix_permille, mix_end_permille),
+            "Линейная примесь эха кадра требует разных начального и конечного значений от 0 до {MAX_FRAME_ECHO_MIX_PERMILLE}‰"
+        );
+    } else {
+        ensure!(
+            valid_frame_echo_mixes(mix_permille, None),
+            "Примесь эха кадра должна быть от {MIN_FRAME_ECHO_MIX_PERMILLE} до {MAX_FRAME_ECHO_MIX_PERMILLE}‰"
+        );
+    }
     let scale = u128::from(fps);
     let from = u128::from(start) * 1000 / scale;
     let to = (u128::from(end) * 1000).div_ceil(scale);
@@ -244,6 +282,43 @@ pub fn frame_echo_frame_shadow(
         "Эхо кадра выходит за первые 24 часа источника"
     );
     Ok((from as u64, to as u64))
+}
+
+#[inline]
+fn valid_frame_echo_mixes(mix_permille: u16, mix_end_permille: Option<u16>) -> bool {
+    if let Some(last) = mix_end_permille {
+        mix_permille <= MAX_FRAME_ECHO_MIX_PERMILLE
+            && last <= MAX_FRAME_ECHO_MIX_PERMILLE
+            && mix_permille != last
+    } else {
+        (MIN_FRAME_ECHO_MIX_PERMILLE..=MAX_FRAME_ECHO_MIX_PERMILLE).contains(&mix_permille)
+    }
+}
+
+/// Mix at a physical recipient ordinal on the authored half-open interval.
+/// The final key is at end - 1. No-donor frames do not move either key.
+/// FPS-specific shape and source bounds are checked by the shadow validator.
+pub fn frame_echo_mix_at(
+    start: u64,
+    end: u64,
+    n: u64,
+    mix_permille: u16,
+    mix_end_permille: Option<u16>,
+) -> Option<u16> {
+    let len = end.checked_sub(start)?;
+    if !(2..=120).contains(&len)
+        || !(start..end).contains(&n)
+        || !valid_frame_echo_mixes(mix_permille, mix_end_permille)
+    {
+        return None;
+    }
+    let Some(last) = mix_end_permille else {
+        return Some(mix_permille);
+    };
+    let span = u128::from(len - 1);
+    let elapsed = u128::from(n - start);
+    let numerator = u128::from(mix_permille) * (span - elapsed) + u128::from(last) * elapsed;
+    Some(((numerator + span / 2) / span) as u16)
 }
 
 /// Physical ordinal of the one immutable past donor. All coordinates use
@@ -471,9 +546,16 @@ impl TemporalStroke {
                 end_frame,
                 delay_frames,
                 mix_permille,
+                mix_end_permille,
             } => ensure!(
-                frame_echo_frame_shadow(fps, start_frame, end_frame, delay_frames, mix_permille)?
-                    == (self.start_ms, self.end_ms),
+                frame_echo_frame_shadow_with_ramp(
+                    fps,
+                    start_frame,
+                    end_frame,
+                    delay_frames,
+                    mix_permille,
+                    mix_end_permille,
+                )? == (self.start_ms, self.end_ms),
                 "Миллисекундное отображение эха кадра не совпадает с точными кадровыми границами"
             ),
         }
@@ -578,14 +660,22 @@ impl TemporalStroke {
             end_frame,
             delay_frames,
             mix_permille,
+            mix_end_permille,
         } = self.mode
         else {
             return None;
         };
         if !unit(self.strength)
             || self.strength == 0.0
-            || frame_echo_frame_shadow(fps, start_frame, end_frame, delay_frames, mix_permille)
-                .ok()?
+            || frame_echo_frame_shadow_with_ramp(
+                fps,
+                start_frame,
+                end_frame,
+                delay_frames,
+                mix_permille,
+                mix_end_permille,
+            )
+            .ok()?
                 != (self.start_ms, self.end_ms)
         {
             return None;
@@ -605,9 +695,15 @@ impl TemporalStroke {
             0,
             delay_frames,
         )?;
-        let shadow =
-            frame_echo_frame_shadow(fps, start_frame, end_frame, delay_frames, mix_permille)
-                .ok()?;
+        let shadow = frame_echo_frame_shadow_with_ramp(
+            fps,
+            start_frame,
+            end_frame,
+            delay_frames,
+            mix_permille,
+            mix_end_permille,
+        )
+        .ok()?;
         Some((
             shadow,
             TemporalMode::FrameEcho {
@@ -616,6 +712,7 @@ impl TemporalStroke {
                 end_frame,
                 delay_frames,
                 mix_permille,
+                mix_end_permille,
             },
         ))
     }
@@ -1460,9 +1557,33 @@ mod frame_echo_tests {
         delay_frames: u8,
         mix_permille: u16,
     ) -> TemporalStroke {
-        let (start_ms, end_ms) =
-            frame_echo_frame_shadow(fps, start_frame, end_frame, delay_frames, mix_permille)
-                .unwrap();
+        item_with_mix(
+            fps,
+            start_frame,
+            end_frame,
+            delay_frames,
+            mix_permille,
+            None,
+        )
+    }
+
+    pub(super) fn item_with_mix(
+        fps: u32,
+        start_frame: u64,
+        end_frame: u64,
+        delay_frames: u8,
+        mix_permille: u16,
+        mix_end_permille: Option<u16>,
+    ) -> TemporalStroke {
+        let (start_ms, end_ms) = frame_echo_frame_shadow_with_ramp(
+            fps,
+            start_frame,
+            end_frame,
+            delay_frames,
+            mix_permille,
+            mix_end_permille,
+        )
+        .unwrap();
         TemporalStroke {
             id: 79,
             start_ms,
@@ -1473,6 +1594,7 @@ mod frame_echo_tests {
                 end_frame,
                 delay_frames,
                 mix_permille,
+                mix_end_permille,
             },
             points: vec![BrushPoint { x: 0.21, y: 0.82 }],
             radius: 0.15,
@@ -1549,7 +1671,8 @@ mod frame_echo_tests {
                     start_frame: 1,
                     end_frame: 6,
                     delay_frames: 3,
-                    mix_permille: 736
+                    mix_permille: 736,
+                    mix_end_permille: None,
                 }
             );
             assert_eq!(
@@ -1697,6 +1820,210 @@ mod frame_echo_tests {
         let delay = serde_json::from_str::<TemporalMode>(delay_wire)?;
         assert!(!delay.is_exact_frame_mode());
         assert_eq!(serde_json::to_string(&delay)?, delay_wire);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod frame_echo_ramp_tests {
+    use super::frame_echo_tests::item_with_mix;
+    use super::*;
+
+    #[test]
+    fn endpoint_mix_matches_signed_rational_oracle_and_never_uses_ms() {
+        let mut ties = 0;
+        for len in 2u64..=120 {
+            for (lo, hi) in [
+                (0u16, 1000u16),
+                (1000, 0),
+                (999, 13),
+                (11, 909),
+                (0, 1),
+                (1, 0),
+            ] {
+                for start in [0, 119, u64::MAX - len] {
+                    let end = start + len;
+                    let den = (len - 1) as i64;
+                    for k in 0..len {
+                        // Independent signed-step Euclidean rounding, not the
+                        // implementation's nonnegative endpoint-weight sum.
+                        let delta = (i64::from(hi) - i64::from(lo)) * k as i64;
+                        let floor = delta.div_euclid(den);
+                        let rem = delta.rem_euclid(den);
+                        let expected = i64::from(lo) + floor + i64::from(rem * 2 >= den);
+                        let got = frame_echo_mix_at(start, end, start + k, lo, Some(hi)).unwrap();
+                        assert_eq!(i64::from(got), expected);
+                        if rem * 2 == den {
+                            ties += 1;
+                        }
+                    }
+                    assert_eq!(frame_echo_mix_at(start, end, start, lo, Some(hi)), Some(lo));
+                    assert_eq!(
+                        frame_echo_mix_at(start, end, end - 1, lo, Some(hi)),
+                        Some(hi)
+                    );
+                    assert_eq!(frame_echo_mix_at(start, end, end, lo, Some(hi)), None);
+                }
+            }
+        }
+        assert!(ties > 0);
+        assert_eq!(frame_echo_mix_at(4, 7, 5, 0, Some(1)), Some(1));
+        assert_eq!(frame_echo_mix_at(4, 7, 5, 1, Some(0)), Some(1));
+        assert_eq!(frame_echo_mix_at(4, 7, 5, 736, None), Some(736));
+        for (start, end, n, lo, hi) in [
+            (0, 2, 0, 0, None),
+            (0, 2, 0, 1001, None),
+            (0, 2, 0, 1, Some(1)),
+            (0, 2, 0, 0, Some(0)),
+            (0, 2, 0, 1001, Some(1)),
+            (0, 2, 0, 1, Some(1001)),
+            (8, 7, 8, 1, None),
+            (8, 8, 8, 1, None),
+            (8, 9, 8, 1, None),
+            (8, 129, 8, 0, Some(1000)),
+            (8, 10, 7, 1, None),
+            (8, 10, 10, 0, Some(1000)),
+        ] {
+            assert_eq!(frame_echo_mix_at(start, end, n, lo, hi), None);
+        }
+    }
+
+    #[test]
+    fn rebase_preserves_authored_phase_before_first_donor_and_both_endpoints() -> Result<()> {
+        for fps in [24u32, 60, 120] {
+            let input = u64::from(fps) / 4;
+            let source = item_with_mix(fps, input + 1, input + 6, 3, 1000, Some(0));
+            source.validate()?;
+            let saved = serde_json::to_vec(&source)?;
+            let local = source.trimmed_local(250, 750).unwrap();
+            let TemporalMode::FrameEcho {
+                fps: actual_fps,
+                start_frame,
+                end_frame,
+                delay_frames,
+                mix_permille,
+                mix_end_permille,
+            } = local.mode
+            else {
+                panic!("Echo changed mode during rebase")
+            };
+            assert_eq!(
+                (
+                    actual_fps,
+                    start_frame,
+                    end_frame,
+                    delay_frames,
+                    mix_permille,
+                    mix_end_permille
+                ),
+                (fps, 1, 6, 3, 1000, Some(0))
+            );
+            assert_eq!(
+                (local.start_ms, local.end_ms),
+                frame_echo_frame_shadow_with_ramp(fps, 1, 6, 3, 1000, Some(0))?
+            );
+            assert_eq!(local.points, source.points);
+            assert_eq!(
+                (local.radius, local.feather, local.strength),
+                (source.radius, source.feather, source.strength)
+            );
+            for (n, expected) in [(1, 1000u16), (2, 750), (3, 500), (4, 250), (5, 0)] {
+                assert_eq!(
+                    frame_echo_mix_at(1, 6, n, mix_permille, mix_end_permille),
+                    Some(expected)
+                );
+                assert_eq!(
+                    frame_echo_mix_at(input + 1, input + 6, input + n, 1000, Some(0)),
+                    Some(expected)
+                );
+            }
+            assert_eq!(frame_echo_donor(1, 6, 1, 0, 3), None);
+            assert_eq!(frame_echo_donor(1, 6, 2, 0, 3), None);
+            // The first valid donor must receive the already-progressed 500‰,
+            // not re-start the animation at 1000‰.
+            assert_eq!(frame_echo_donor(1, 6, 3, 0, 3), Some(0));
+            assert_eq!(frame_echo_donor(1, 6, 5, 0, 3), Some(2));
+            assert_eq!(
+                frame_echo_mix_at(1, 6, 6, mix_permille, mix_end_permille),
+                None
+            );
+            assert_eq!(
+                source.active_range(250, 750),
+                Some(source.start_ms..source.end_ms)
+            );
+            assert!(source.trimmed_local(251, 750).is_none());
+            let half = u64::from(fps) / 2;
+            let crossing = item_with_mix(fps, half - 1, half + 4, 1, 0, Some(1000));
+            assert!(crossing.trimmed_local(250, 500).is_none());
+            assert!(crossing.trimmed_local(500, 750).is_none());
+            let no_donor = item_with_mix(fps, input + 1, input + 3, 8, 0, Some(1000));
+            no_donor.validate()?;
+            assert!(no_donor.trimmed_local(250, 750).is_none());
+            let malformed_shadow = TemporalStroke {
+                start_ms: source.start_ms + 1,
+                ..source.clone()
+            };
+            assert!(malformed_shadow.validate().is_err());
+            assert!(malformed_shadow.trimmed_local(250, 750).is_none());
+            let dormant = TemporalStroke {
+                strength: 0.0,
+                ..source.clone()
+            };
+            dormant.validate()?;
+            assert!(dormant.trimmed_local(250, 750).is_none());
+            assert_eq!(serde_json::to_vec(&source)?, saved);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn optional_named_endpoint_is_canonical_not_null_or_an_equal_key() -> Result<()> {
+        let old = r#"{"FrameEcho":{"fps":120,"start_frame":119,"end_frame":124,"delay_frames":4,"mix_permille":736}}"#;
+        let new = r#"{"FrameEcho":{"fps":120,"start_frame":119,"end_frame":124,"delay_frames":4,"mix_permille":736,"mix_end_permille":0}}"#;
+        let up = r#"{"FrameEcho":{"fps":120,"start_frame":119,"end_frame":124,"delay_frames":4,"mix_permille":0,"mix_end_permille":1000}}"#;
+        for (wire, start, end) in [(old, 736, None), (new, 736, Some(0)), (up, 0, Some(1000))] {
+            let mode = serde_json::from_str::<TemporalMode>(wire)?;
+            let checked = item_with_mix(120, 119, 124, 4, start, end);
+            checked.validate()?;
+            assert_eq!(mode, checked.mode);
+            assert_eq!(serde_json::to_string(&mode)?, wire);
+            assert_eq!(
+                serde_json::from_value::<TemporalMode>(serde_json::to_value(mode)?)?,
+                mode
+            );
+        }
+        let shadow = frame_echo_frame_shadow(120, 119, 124, 4, 736)?;
+        assert_eq!(shadow, (991, 1034));
+        assert_eq!(
+            frame_echo_frame_shadow_with_ramp(120, 119, 124, 4, 0, Some(1000))?,
+            shadow
+        );
+        assert!(frame_echo_frame_shadow(120, 119, 124, 4, 0).is_err());
+        for v in [
+            "null", "-1", "1001", "65536", "1.0", "true", "\"0\"", "{}", "[]", "736",
+        ] {
+            let bad = new.replace(
+                "\"mix_end_permille\":0",
+                &format!("\"mix_end_permille\":{v}"),
+            );
+            assert!(serde_json::from_str::<TemporalMode>(&bad).is_err(), "{bad}");
+        }
+        for bad in [
+            new.replace("736", "1001"),
+            new.replace("736", "-1"),
+            new.replace("736", "0"),
+            new.replace("736", "736.0"),
+            new.replace(
+                "\"mix_end_permille\":0",
+                "\"mix_end_permille\":0,\"mix_end_permille\":1",
+            ),
+            new.replace("\"mix_permille\":736,", ""),
+            new.replace("\"mix_end_permille\":0", "\"mix_endpoint\":0"),
+            old.replace("736", "0"),
+            r#"{"FrameEcho":[120,119,124,4,0,1000]}"#.into(),
+        ] {
+            assert!(serde_json::from_str::<TemporalMode>(&bad).is_err(), "{bad}");
+        }
         Ok(())
     }
 }

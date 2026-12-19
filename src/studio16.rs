@@ -6,10 +6,11 @@ use kadrs::compose::{
     verify_temporal_half_speed_clip, verify_temporal_reverse_clip, TemporalReverseWitness,
 };
 use kadrs::temporal_brush::{
-    double_speed_donor, double_speed_frame_shadow, frame_echo_donor, frame_echo_frame_shadow,
-    half_speed_donor, half_speed_frame_shadow, reverse_frame_shadow, reverse_trim_frames,
-    BrushPoint, TemporalMode, TemporalStroke, MAX_TEMPORAL_DELAY_MS, MAX_TEMPORAL_POINTS,
-    MAX_TEMPORAL_RADIUS, MAX_TEMPORAL_STROKES_PER_CLIP, MAX_TEMPORAL_TIME_MS, MIN_TEMPORAL_RADIUS,
+    double_speed_donor, double_speed_frame_shadow, frame_echo_donor,
+    frame_echo_frame_shadow_with_ramp, half_speed_donor, half_speed_frame_shadow,
+    reverse_frame_shadow, reverse_trim_frames, BrushPoint, TemporalMode, TemporalStroke,
+    MAX_TEMPORAL_DELAY_MS, MAX_TEMPORAL_POINTS, MAX_TEMPORAL_RADIUS, MAX_TEMPORAL_STROKES_PER_CLIP,
+    MAX_TEMPORAL_TIME_MS, MIN_TEMPORAL_RADIUS,
 };
 
 use kadrs::impact::ImpactPulse;
@@ -374,6 +375,8 @@ struct ReverseInput {
     end: String,
     delay_frames: String,
     mix_permille: String,
+    linear_mix: bool,
+    mix_end_permille: String,
 }
 
 impl ReverseInput {
@@ -383,6 +386,8 @@ impl ReverseInput {
             end: end.to_string(),
             delay_frames: "2".into(),
             mix_permille: "500".into(),
+            linear_mix: false,
+            mix_end_permille: "1000".into(),
         }
     }
 
@@ -392,11 +397,16 @@ impl ReverseInput {
         if let TemporalMode::FrameEcho {
             delay_frames,
             mix_permille,
+            mix_end_permille,
             ..
         } = mode
         {
             input.delay_frames = delay_frames.to_string();
             input.mix_permille = mix_permille.to_string();
+            input.linear_mix = mix_end_permille.is_some();
+            input.mix_end_permille = mix_end_permille
+                .unwrap_or(if mix_permille == 1000 { 0 } else { 1000 })
+                .to_string();
         }
         Some(input)
     }
@@ -410,7 +420,7 @@ impl ReverseInput {
         input
     }
 
-    fn echo_values(&self) -> Result<(u8, u16)> {
+    fn echo_values(&self) -> Result<(u8, u16, Option<u16>)> {
         let exact_u16 = |value: &str| {
             (!value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
                 .then(|| value.parse::<u16>().ok())
@@ -419,10 +429,24 @@ impl ReverseInput {
         let delay = exact_u16(&self.delay_frames)
             .filter(|value| (1..=8).contains(value))
             .context("Задержка: введите целое число от 1 до 8 кадров.")?;
-        let mix = exact_u16(&self.mix_permille)
-            .filter(|value| (1..=1000).contains(value))
-            .context("Примесь: введите целое число от 1 до 1000‰.")?;
-        Ok((delay as u8, mix))
+        if self.linear_mix {
+            let first = exact_u16(&self.mix_permille)
+                .filter(|value| *value <= 1000)
+                .context("Примесь в начале: введите целое число от 0 до 1000‰.")?;
+            let last = exact_u16(&self.mix_end_permille)
+                .filter(|value| *value <= 1000)
+                .context("Примесь в конце: введите целое число от 0 до 1000‰.")?;
+            anyhow::ensure!(
+                first != last,
+                "Начальная и конечная примесь должны различаться."
+            );
+            Ok((delay as u8, first, Some(last)))
+        } else {
+            let mix = exact_u16(&self.mix_permille)
+                .filter(|value| (1..=1000).contains(value))
+                .context("Примесь: введите целое число от 1 до 1000‰.")?;
+            Ok((delay as u8, mix, None))
+        }
     }
 
     fn exact(
@@ -480,8 +504,15 @@ impl ReverseInput {
                 double_speed_frame_shadow(fps, first, last)?,
             ),
             ExactKind::FrameEcho => {
-                let (delay_frames, mix_permille) = self.echo_values()?;
-                let shadow = frame_echo_frame_shadow(fps, first, last, delay_frames, mix_permille)?;
+                let (delay_frames, mix_permille, mix_end_permille) = self.echo_values()?;
+                let shadow = frame_echo_frame_shadow_with_ramp(
+                    fps,
+                    first,
+                    last,
+                    delay_frames,
+                    mix_permille,
+                    mix_end_permille,
+                )?;
                 anyhow::ensure!(
                     last.checked_sub(1).and_then(|n| frame_echo_donor(first, last, n, span.first, delay_frames)).is_some(),
                     "В окне нет ни одного кадра с донором внутри обрезки. Продлите окно или уменьшите задержку."
@@ -493,6 +524,7 @@ impl ReverseInput {
                         end_frame: last,
                         delay_frames,
                         mix_permille,
+                        mix_end_permille,
                     },
                     shadow,
                 )
@@ -2188,14 +2220,23 @@ fn show_editor(ui: &mut egui::Ui, state: &mut TemporalUi, view: View<'_>) -> Opt
                 if let TemporalMode::FrameEcho {
                     delay_frames,
                     mix_permille,
+                    mix_end_permille,
                     ..
                 } = proof.stamp.stroke.mode
                 {
                     use std::fmt::Write;
-                    let _ = write!(
-                        summary,
-                        " · задержка {delay_frames} кадр. · примесь {mix_permille}‰"
-                    );
+                    if let Some(last_mix) = mix_end_permille {
+                        let last = end_frame - 1;
+                        let _ = write!(
+                            summary,
+                            " · задержка {delay_frames} кадр. · линейная примесь: #{start_frame} {mix_permille}‰, #{last} {last_mix}‰"
+                        );
+                    } else {
+                        let _ = write!(
+                            summary,
+                            " · задержка {delay_frames} кадр. · примесь {mix_permille}‰"
+                        );
+                    }
                 }
                 ui.label(Rich::new(summary).small().monospace().color(design::MINT));
             }
@@ -3141,12 +3182,7 @@ fn echo_mapping_text(start: u64, end: u64, trim_in: u64, delay: u8) -> String {
 }
 
 fn echo_fields(ui: &mut egui::Ui, input: &mut ReverseInput) {
-    for (label, id, value, hint) in [
-        ("Задержка, кадры", "kadrs79.echo.delay", &mut input.delay_frames,
-         "1–8 физических кадров назад. Донор берётся из исходного кадра до наложения эха."),
-        ("Примесь, ‰", "kadrs79.echo.mix", &mut input.mix_permille,
-         "1–1000‰. 500‰ — половина донорного кадра в центре мазка при силе 100%; границы мягче при растушёвке."),
-    ] {
+    fn field(ui: &mut egui::Ui, label: &str, id: &str, value: &mut String, hint: &str) {
         ui.label(label);
         ui.add(
             egui::TextEdit::singleline(value)
@@ -3158,6 +3194,35 @@ fn echo_fields(ui: &mut egui::Ui, input: &mut ReverseInput) {
         .on_hover_text(hint);
         ui.end_row();
     }
+    field(
+        ui,
+        "Задержка, кадры",
+        "kadrs79.echo.delay",
+        &mut input.delay_frames,
+        "1–8 физических кадров назад. Донор берётся из исходного кадра до наложения эха.",
+    );
+    let (label, hint) = if input.linear_mix {
+        (
+            "Примесь в начале, ‰",
+            "0–1000‰ на включённом кадре Source IN.",
+        )
+    } else {
+        ("Примесь, ‰", "1–1000‰. 500‰ — половина донорного кадра в центре мазка при силе 100%; границы мягче при растушёвке.")
+    };
+    field(ui, label, "kadrs79.echo.mix", &mut input.mix_permille, hint);
+    if input.linear_mix {
+        field(
+            ui,
+            "Примесь в конце, ‰",
+            "kadrs.echo.mix-end",
+            &mut input.mix_end_permille,
+            "0–1000‰ на последнем включённом кадре: Source OUT минус один.",
+        );
+    }
+    ui.checkbox(&mut input.linear_mix, "Линейная примесь")
+        .on_hover_text("Примесь меняется от Source IN до Source OUT минус один. Если донора нет, текущий кадр не смешивается, но отсчёт примеси не сдвигается.");
+    ui.label("");
+    ui.end_row();
 }
 
 fn reverse_control_panel(
@@ -3256,8 +3321,15 @@ fn reverse_control_panel(
         ExactKind::Reverse => ui.weak("Реверс не совмещается со следованием XY и огибающей Impact. Проект с ним сохраняется как v37."),
         ExactKind::HalfSpeed => ui.weak("Полускорость не совмещается со следованием XY и огибающей Impact. Экспорт на исходной частоте; проект v44."),
         ExactKind::DoubleSpeed => ui.weak("Без интерполяции, оптического потока, следования XY и Impact. Экспорт на исходной частоте; проект v45."),
-        ExactKind::FrameEcho => ui.weak("Активное эхо: единый проверенный SDR BT.709 (TV) на всей V1. Неизвестный или смешанный цвет, переходы и другая обработка кадра не допускаются.")
-            .on_hover_text("От 1 до 8 обычных клипов V1, у каждого проверяется оригинал. TV — ограниченный диапазон. Без чёрного промежутка в начале и активных видеоналожений или 3D. Сила 0% сохраняет мазок без обработки. Звук не меняется; результат в Program после применения. До 1920×1080, экспорт на исходной частоте, проект v52."),
+        ExactKind::FrameEcho => {
+            let version = if reverse.input.as_ref().is_some_and(|input| input.linear_mix) {
+                "v54"
+            } else {
+                "v52"
+            };
+            ui.weak("Активное эхо: единый проверенный SDR BT.709 (TV) на всей V1. Неизвестный или смешанный цвет, переходы и другая обработка кадра не допускаются.")
+                .on_hover_text(format!("От 1 до 8 обычных клипов V1, у каждого проверяется оригинал. TV — ограниченный диапазон. Без чёрного промежутка в начале и активных видеоналожений или 3D. Сила 0% сохраняет мазок без обработки. Звук не меняется; результат в Program после применения. До 1920×1080, экспорт на исходной частоте, проект {version}."))
+        }
     };
     let valid = match result {
         Ok(mapped) => {
@@ -3276,14 +3348,31 @@ fn reverse_control_panel(
                     );
                 }
                 Some((ExactKind::FrameEcho, _, first, end)) => {
-                    if let (TemporalMode::FrameEcho { delay_frames, .. }, Some(Ok(span))) =
-                        (stroke.mode, limits)
+                    if let (
+                        TemporalMode::FrameEcho {
+                            delay_frames,
+                            mix_permille,
+                            mix_end_permille,
+                            ..
+                        },
+                        Some(Ok(span)),
+                    ) = (stroke.mode, limits)
                     {
                         ui.label(
                             Rich::new(echo_mapping_text(first, end, span.first, delay_frames))
                                 .small()
                                 .color(MUTE),
                         );
+                        if let Some(last_mix) = mix_end_permille {
+                            let last = end - 1;
+                            ui.label(
+                                Rich::new(format!(
+                                    "Линейная примесь: Source #{first} {mix_permille}‰, #{last} {last_mix}‰ (последний кадр)."
+                                ))
+                                .small()
+                                .color(MUTE),
+                            );
+                        }
                     }
                 }
                 _ => {}
@@ -3726,7 +3815,24 @@ fn stroke_list(
                 let label = match exact_window(stroke.mode) {
                     Some((kind, fps, start_frame, end_frame)) => {
                         let label = kind.label();
-                        format!("#{} · {label} · Source [{start_frame}, {end_frame}) · {fps} кадр/с{dormant}", stroke.id)
+                        let mut text = format!(
+                            "#{} · {label} · Source [{start_frame}, {end_frame}) · {fps} кадр/с",
+                            stroke.id
+                        );
+                        if let TemporalMode::FrameEcho {
+                            mix_permille,
+                            mix_end_permille: Some(last_mix),
+                            ..
+                        } = stroke.mode
+                        {
+                            use std::fmt::Write;
+                            let _ = write!(
+                                text,
+                                " · линейная примесь: начало {mix_permille}‰, конец {last_mix}‰"
+                            );
+                        }
+                        text.push_str(dormant);
+                        text
                     }
                     None => format!(
                         "#{} · {} · {}–{} мс{}",
@@ -3899,6 +4005,7 @@ mod tests {
                 end_frame: 47,
                 delay_frames: 6,
                 mix_permille: 625,
+                mix_end_permille: None,
             }
         );
         assert_eq!((authored.start_ms, authored.end_ms), (250, 392));
@@ -3928,7 +4035,7 @@ mod tests {
         };
         assert_eq!(
             ReverseInput::default_echo(shortest).echo_values()?,
-            (1, 500)
+            (1, 500, None)
         );
         assert!(ReverseInput::default_echo(shortest)
             .exact(ExactKind::FrameEcho, shortest, &stroke)
@@ -3949,7 +4056,108 @@ mod tests {
             assert!(input.echo_values().is_err(), "{mix}");
         }
         input.mix_permille = "1000".into();
-        assert_eq!(input.echo_values().unwrap(), (8, 1000));
+        assert_eq!(input.echo_values().unwrap(), (8, 1000, None));
+    }
+
+    #[test]
+    fn echo_ramp_fields_are_opt_in_and_reopen_exactly() -> Result<()> {
+        let span = ReverseBounds {
+            fps: 120,
+            first: 30,
+            end: 48,
+        };
+        let stroke = new_draft(&target(), &[], 2170).unwrap().stroke;
+        let mut input = ReverseInput::new(30, 47);
+        input.delay_frames = "6".into();
+        input.mix_permille = "0".into();
+        assert!(input.exact(ExactKind::FrameEcho, span, &stroke).is_err());
+        input.linear_mix = true;
+        for bad in ["", "+1000", "1001", "3.5", " 625", "-3", "0"] {
+            input.mix_end_permille = bad.into();
+            assert!(input.echo_values().is_err(), "{bad}");
+        }
+        input.mix_end_permille = "1000".into();
+        let ramp = input.exact(ExactKind::FrameEcho, span, &stroke)?;
+        assert_eq!(
+            ramp.mode,
+            TemporalMode::FrameEcho {
+                fps: 120,
+                start_frame: 30,
+                end_frame: 47,
+                delay_frames: 6,
+                mix_permille: 0,
+                mix_end_permille: Some(1000),
+            }
+        );
+        assert_eq!((ramp.start_ms, ramp.end_ms), (250, 392));
+        assert_eq!(ReverseInput::for_mode(ramp.mode), Some(input.clone()));
+        input.mix_permille = "625".into();
+        input.mix_end_permille = "0".into();
+        assert_eq!(input.echo_values()?, (6, 625, Some(0)));
+        let decreasing = input.exact(ExactKind::FrameEcho, span, &stroke)?;
+        assert_eq!(ReverseInput::for_mode(decreasing.mode), Some(input.clone()));
+        input.linear_mix = false;
+        assert_eq!(input.echo_values()?, (6, 625, None));
+        let cleared = input.exact(ExactKind::FrameEcho, span, &stroke)?;
+        assert!(matches!(
+            cleared.mode,
+            TemporalMode::FrameEcho {
+                mix_permille: 625,
+                mix_end_permille: None,
+                ..
+            }
+        ));
+        let fresh = ReverseInput::default_echo(span);
+        assert!(!fresh.linear_mix);
+        assert_eq!(fresh.echo_values()?, (2, 500, None));
+        Ok(())
+    }
+
+    #[test]
+    fn echo_ramp_raw_endpoint_edit_retires_running_review_even_if_restored() -> Result<()> {
+        let span = ReverseBounds {
+            fps: 120,
+            first: 30,
+            end: 48,
+        };
+        let draft = new_draft(&target(), &[], 2170).unwrap().stroke;
+        let mut input = ReverseInput::new(30, 47);
+        input.linear_mix = true;
+        input.mix_end_permille = "0".into();
+        let stroke = input.exact(ExactKind::FrameEcho, span, &draft)?;
+        let mut reverse = ReverseUi::default();
+        reverse.set_stroke(Some(&stroke));
+        assert_eq!(reverse.input.as_ref(), Some(&input));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (_tx, rx) = mpsc::channel();
+        reverse.job = Some(ReverseJob {
+            stamp: ReverseStamp {
+                rev: 1,
+                project: None,
+                selection: None,
+                clip: 8,
+                media: Media {
+                    path: PathBuf::from("fixture.mp4"),
+                    duration_ms: 1000,
+                    has_audio: false,
+                },
+                trim: (250, 400),
+                input,
+                stroke: stroke.clone(),
+                original: None,
+            },
+            cancel: Arc::clone(&cancel),
+            rx,
+        });
+        assert!(!reverse.observe_exact(&stroke));
+        reverse.input.as_mut().unwrap().mix_end_permille = "000".into();
+        assert!(reverse.observe_exact(&stroke));
+        assert!(cancel.load(Ordering::Acquire));
+        reverse.input.as_mut().unwrap().mix_end_permille = "0".into();
+        assert!(reverse.observe_exact(&stroke));
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(reverse.checked.is_none());
+        Ok(())
     }
 
     #[test]
@@ -4051,14 +4259,53 @@ mod tests {
             draw(mouse(verify, false)).0,
             Some(Action::VerifyReverse)
         ));
+        let (_, static_fields) = draw(vec![]);
+        let linear = pos(&static_fields, "Линейная примесь");
+        draw(mouse(linear, true));
+        draw(mouse(linear, false));
+        let (_, ramp_fields) = draw(vec![]);
+        let _start_label = pos(&ramp_fields, "Примесь в начале, ‰");
+        let _end_label = pos(&ramp_fields, "Примесь в конце, ‰");
+        let end = pos(&ramp_fields, "1000");
+        draw(mouse(end, true));
+        draw(mouse(end, false));
+        draw(vec![
+            Event::Key {
+                key: Key::A,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers {
+                    ctrl: true,
+                    command: true,
+                    ..Modifiers::NONE
+                },
+            },
+            Event::Text("0".into()),
+        ]);
+        let (_, ramp_edited) = draw(vec![]);
+        let _typed = pos(&ramp_edited, "0");
+        let ramp_verify = pos(&ramp_edited, "Проверить эхо");
+        let ramp_apply = pos(&ramp_edited, "Применить мазок");
+        draw(mouse(ramp_apply, true));
+        assert!(
+            draw(mouse(ramp_apply, false)).0.is_none(),
+            "Selecting a ramp never authorizes Apply"
+        );
+        draw(mouse(ramp_verify, true));
+        assert!(matches!(
+            draw(mouse(ramp_verify, false)).0,
+            Some(Action::VerifyReverse)
+        ));
         let input = reverse.input.as_ref().unwrap();
-        assert_eq!(input.echo_values().unwrap(), (2, 625));
+        assert_eq!(input.echo_values().unwrap(), (2, 625, Some(0)));
         assert!(reverse.checked.is_none());
         assert!(matches!(
             stroke.mode,
             TemporalMode::FrameEcho {
                 delay_frames: 2,
                 mix_permille: 625,
+                mix_end_permille: Some(0),
                 ..
             }
         ));

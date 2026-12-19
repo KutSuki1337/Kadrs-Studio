@@ -10,9 +10,10 @@ use crate::foundation::temporal_cache::{
 use crate::media::wait_bounded_with_cancel;
 use crate::temporal_brush::{
     double_speed_distinct_donors, double_speed_donor, frame_echo_blend8, frame_echo_donor,
-    half_speed_donor, BrushPoint, TemporalMode, TemporalStroke, MAX_FRAME_ECHO_DELAY_FRAMES,
-    MAX_TEMPORAL_DOUBLE_SPEED_CLIP_MS, MAX_TEMPORAL_FRAME_ECHO_CLIP_MS,
-    MAX_TEMPORAL_HALF_SPEED_CLIP_MS, MAX_TEMPORAL_REVERSE_CLIP_MS, MAX_TEMPORAL_STROKES_PER_CLIP,
+    frame_echo_mix_at, half_speed_donor, BrushPoint, TemporalMode, TemporalStroke,
+    MAX_FRAME_ECHO_DELAY_FRAMES, MAX_TEMPORAL_DOUBLE_SPEED_CLIP_MS,
+    MAX_TEMPORAL_FRAME_ECHO_CLIP_MS, MAX_TEMPORAL_HALF_SPEED_CLIP_MS, MAX_TEMPORAL_REVERSE_CLIP_MS,
+    MAX_TEMPORAL_STROKES_PER_CLIP,
 };
 use crate::temporal_follow::TemporalFollow;
 use crate::temporal_impact::ResolvedTemporalImpact;
@@ -172,6 +173,7 @@ enum Donor {
         end: u64,
         delay: u8,
         mix: u16,
+        mix_end_permille: Option<u16>,
     },
 }
 
@@ -212,12 +214,14 @@ impl Donor {
                 end_frame,
                 delay_frames,
                 mix_permille,
+                mix_end_permille,
                 ..
             } => Self::FrameEcho {
                 first: start_frame,
                 end: end_frame,
                 delay: delay_frames,
                 mix: mix_permille,
+                mix_end_permille,
             },
         }
     }
@@ -997,12 +1001,27 @@ impl<'a> Kernel<'a> {
                         .and_then(|cache| cache.peek(&self.key(frame, 1)))
                         .context("Missing immutable Temporal Brush Double-Speed donor")?
                 }
-                Donor::FrameEcho { mix, .. } => {
+                Donor::FrameEcho {
+                    first,
+                    end,
+                    mix,
+                    mix_end_permille,
+                    ..
+                } => {
                     let Some(frame) = stroke.donor.ordinal(n) else {
                         // The past frame lies before the trim. Keep this
                         // recipient original; it still feeds future history.
                         continue;
                     };
+                    // The exact decoder rebases n and both authored endpoints
+                    // by the same trim origin. A missing donor above does not
+                    // move the ramp start. A zero mix only skips painting;
+                    // original history still advances once below.
+                    let mix = frame_echo_mix_at(first, end, n, mix, mix_end_permille)
+                        .context("Invalid normalized Temporal Brush Frame Echo mix")?;
+                    if mix == 0 {
+                        continue;
+                    }
                     let prior = self
                         .history
                         .as_ref()
@@ -1649,6 +1668,125 @@ mod tests {
             data.fill(value + c as u8 * 12);
         }
         frame
+    }
+
+    #[test]
+    fn frame_echo_ramp_paints_the_authored_half_open_window_from_original_history() {
+        use crate::temporal_brush::frame_echo_frame_shadow_with_ramp;
+
+        const W: usize = 32;
+        const H: usize = 18;
+        const TRIM_IN: u64 = 250;
+        const TRIM_OUT: u64 = 750;
+        let cases: [(&str, u64, u8, Option<u16>, &[u16]); 5] = [
+            (
+                "missing donor does not rebase ramp",
+                1,
+                3,
+                Some(1000),
+                &[0, 250, 500, 750, 1000],
+            ),
+            (
+                "zero with donor still supplies original history",
+                2,
+                1,
+                Some(1000),
+                &[0, 250, 500, 750, 1000],
+            ),
+            (
+                "decreasing to no paint at the final authored frame",
+                2,
+                1,
+                Some(0),
+                &[733, 489, 244, 0],
+            ),
+            ("half-up at midpoint", 2, 1, Some(400), &[101, 251, 400]),
+            ("legacy constant", 1, 3, None, &[736, 736, 736, 736, 736]),
+        ];
+        let stop = AtomicBool::new(false);
+        for fps in [24, 60, 120] {
+            let trim_in_frame = TRIM_IN * u64::from(fps) / 1000;
+            let count = (TRIM_OUT - TRIM_IN) * u64::from(fps) / 1000;
+            // Distinct fixture samples per nearby physical frame and per plane.
+            let sample_value = |n: u64, plane: usize| 30 + 20 * (n % 8) as u8 + 12 * plane as u8;
+            for (name, first, delay, end_mix, expected_mixes) in cases {
+                let end = first + expected_mixes.len() as u64;
+                let source_in = trim_in_frame + first;
+                let source_out = trim_in_frame + end;
+                let start_mix = expected_mixes[0];
+                let (start_ms, end_ms) = frame_echo_frame_shadow_with_ramp(
+                    fps, source_in, source_out, delay, start_mix, end_mix,
+                )
+                .unwrap();
+                let authored = stroke(
+                    1,
+                    start_ms,
+                    end_ms,
+                    TemporalMode::FrameEcho {
+                        fps,
+                        start_frame: source_in,
+                        end_frame: source_out,
+                        delay_frames: delay,
+                        mix_permille: start_mix,
+                        mix_end_permille: end_mix,
+                    },
+                    point(9, 8, W as u32, H as u32),
+                );
+                let local = authored.trimmed_local(TRIM_IN, TRIM_OUT).unwrap();
+                let plan = plan(W as u32, H as u32, fps, count, &[local], &stop)
+                    .unwrap()
+                    .unwrap();
+                assert!(plan.anchor_frames().is_empty());
+                assert_eq!(plan.delay_capacity, usize::from(delay));
+                let paint = &plan.strokes[0];
+                let alpha = |x, y| {
+                    if (paint.rect.x0..paint.rect.x1).contains(&x)
+                        && (paint.rect.y0..paint.rect.y1).contains(&y)
+                    {
+                        paint.alpha[(y - paint.rect.y0) * paint.rect.width() + x - paint.rect.x0]
+                    } else {
+                        0
+                    }
+                };
+                assert_eq!(alpha(9, 8), 255);
+                assert!((1..255).contains(&alpha(11, 8)));
+                assert_eq!(alpha(20, 8), 0);
+                let mut kernel = Kernel::new(&plan, 42, Vec::new()).unwrap();
+                let mut output = vec![0; plan.layout.byte_len()];
+                for n in 0..count {
+                    let input = flat(sample_value(n, 0), W, H);
+                    kernel.frame(n, &input, &mut output, &stop).unwrap();
+                    let reference = if (first..end).contains(&n) {
+                        n.checked_sub(u64::from(delay))
+                            .map(|before| (before, expected_mixes[(n - first) as usize]))
+                    } else {
+                        None
+                    };
+                    if reference.is_none_or(|(_, mix)| mix == 0) {
+                        assert_eq!(output, input, "{name} at {fps} fps, frame {n}");
+                        continue;
+                    }
+                    let (before, mix) = reference.unwrap();
+                    for y in 0..H {
+                        for x in 0..W {
+                            let expected: [u8; 3] = std::array::from_fn(|plane| {
+                                let weight = u64::from(alpha(x, y)) * u64::from(mix);
+                                let now = u64::from(sample_value(n, plane));
+                                // The reference is the unpainted fixture, never prior output.
+                                let donor = u64::from(sample_value(before, plane));
+                                ((now * (255_000 - weight) + donor * weight + 127_500) / 255_000)
+                                    as u8
+                            });
+                            assert_eq!(
+                                sample(&output, W, H, x, y),
+                                expected,
+                                "{name} at {fps} fps, frame {n}, pixel {x},{y}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

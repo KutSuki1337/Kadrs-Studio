@@ -67,7 +67,8 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 
-pub(crate) const PROJECT_VERSION: u32 = ANIMATED_CONSTANT_TRANSITION_VERSION;
+pub(crate) const PROJECT_VERSION: u32 = TEMPORAL_FRAME_ECHO_RAMP_VERSION;
+const TEMPORAL_FRAME_ECHO_RAMP_VERSION: u32 = 54;
 const ANIMATED_CONSTANT_TRANSITION_VERSION: u32 = 53;
 const TEMPORAL_FRAME_ECHO_VERSION: u32 = 52;
 const IMPACT_DUCK_OFFSET_VERSION: u32 = 51;
@@ -4698,6 +4699,18 @@ impl Timeline {
             .any(|preset| preset.version == ANIMATED_CONSTANT_PRESET_VERSION)
     }
 
+    fn has_temporal_frame_echo_ramp(&self) -> bool {
+        self.temporal_strokes.values().flatten().any(|stroke| {
+            matches!(
+                stroke.mode,
+                TemporalMode::FrameEcho {
+                    mix_end_permille: Some(_),
+                    ..
+                }
+            )
+        })
+    }
+
     fn has_weight_combine_transitions(&self) -> bool {
         self.transition_graphs
             .values()
@@ -4707,7 +4720,9 @@ impl Timeline {
     /// Keep vanilla saves readable by Kadrs 0.12/0.13; older applications
     /// refuse variant data they cannot correctly render rather than drop it.
     pub(crate) fn project_schema_version(&self) -> u32 {
-        if self.has_animated_constant_transition() {
+        if self.has_temporal_frame_echo_ramp() {
+            TEMPORAL_FRAME_ECHO_RAMP_VERSION
+        } else if self.has_animated_constant_transition() {
             ANIMATED_CONSTANT_TRANSITION_VERSION
         } else if self.temporal_frame_echo_binding().is_some() {
             TEMPORAL_FRAME_ECHO_VERSION
@@ -6613,9 +6628,14 @@ impl Timeline {
 
     pub(crate) fn check_timeline_schema(&self, version: u32) -> Result<()> {
         ensure!(
-            (version == ANIMATED_CONSTANT_TRANSITION_VERSION)
-                == self.has_animated_constant_transition(),
-            "Кривая Mix на стыке Transition Lab требует версии таймлайна {ANIMATED_CONSTANT_TRANSITION_VERSION}, и эта версия допустима только с такой кривой"
+            (version == TEMPORAL_FRAME_ECHO_RAMP_VERSION) == self.has_temporal_frame_echo_ramp(),
+            "Линейная примесь Frame Echo требует версии таймлайна {TEMPORAL_FRAME_ECHO_RAMP_VERSION}, и эта версия допустима только с линейной примесью"
+        );
+        let has_mix_curve = self.has_animated_constant_transition();
+        ensure!(
+            (version >= ANIMATED_CONSTANT_TRANSITION_VERSION || !has_mix_curve)
+                && (version != ANIMATED_CONSTANT_TRANSITION_VERSION || has_mix_curve),
+            "Кривая Mix на стыке Transition Lab требует версии таймлайна {ANIMATED_CONSTANT_TRANSITION_VERSION} или новее; версия {ANIMATED_CONSTANT_TRANSITION_VERSION} допустима только с такой кривой"
         );
         let has_echo = self.temporal_frame_echo_binding().is_some();
         ensure!(
@@ -11318,12 +11338,99 @@ mod frame_echo_timeline_tests {
                 end_frame,
                 delay_frames,
                 mix_permille,
+                mix_end_permille: None,
             },
             points: vec![BrushPoint { x: 0.4, y: 0.55 }],
             radius: 0.15,
             feather: 0.29,
             strength: 0.7,
         })
+    }
+
+    #[test]
+    fn echo_ramp_requires_v54_and_round_trips_without_rewriting_v52() -> Result<()> {
+        use crate::branches::BranchStore;
+
+        let dir = tempfile::tempdir()?;
+        let (mut cut, _, target) = fixture(dir.path(), 60)?;
+        let path = dir.path().join("linear echo.kadrs");
+        let malformed = dir.path().join("invalid linear echo.kadrs");
+        let legacy = echo(60, 32, 38, 4)?;
+        cut.set_temporal_strokes(target, vec![legacy.clone()])?;
+        cut.save(&path)?;
+        let old_static = fs::read(&path)?;
+        let legacy_wire: Value = serde_json::from_slice(&old_static)?;
+        let slot = target.to_string();
+        assert_eq!(legacy_wire["version"], 52);
+        assert!(legacy_wire["timeline"]["temporal_strokes"][&slot][0]["mode"]["FrameEcho"]
+            .get("mix_end_permille")
+            .is_none());
+
+        let mut ramp = legacy.clone();
+        if let TemporalMode::FrameEcho {
+            mix_permille,
+            mix_end_permille,
+            ..
+        } = &mut ramp.mode
+        {
+            *mix_permille = 0;
+            *mix_end_permille = Some(1000);
+        } else {
+            unreachable!("The test fixture is a Frame Echo");
+        }
+        let mut active = cut.clone();
+        active.set_temporal_strokes(target, vec![ramp.clone()])?;
+        assert_eq!(active.video_spans(), cut.video_spans());
+        assert_eq!(active.audio, cut.audio);
+        let change = MergePlan::compare(Some(&cut), &cut, &active)?;
+        assert!(change
+            .rows()
+            .iter()
+            .any(|row| row.key == MergeKey::Other && row.status == MergeStatus::Unsupported));
+        assert!(change.check_supported_branch_child().is_err());
+
+        let branches = BranchStore::for_project(&path)?;
+        let base = branches.snapshot("Static echo", &cut)?;
+        let next = branches.snapshot("Linear echo", &active)?;
+        assert_eq!(branches.load(base.id)?.1, cut);
+        assert_eq!(branches.load(next.id)?.1, active);
+        let restored = branches.restore(next.id, &cut)?;
+        assert_eq!(restored.timeline, active);
+        assert!(restored.safety_revision.is_some());
+        assert_eq!(fs::read(&path)?, old_static);
+
+        active.save(&path)?;
+        let good = fs::read(&path)?;
+        let wire: Value = serde_json::from_slice(&good)?;
+        assert_eq!(wire["version"], 54);
+        assert_eq!(
+            wire["timeline"]["temporal_strokes"][&slot][0]["mode"]["FrameEcho"]["mix_end_permille"],
+            1000
+        );
+        assert_eq!(Timeline::load(&path)?.temporal_strokes_for(target), &[ramp]);
+
+        for version in [52_u32, 53] {
+            let mut bad = wire.clone();
+            bad["version"] = version.into();
+            fs::write(&malformed, serde_json::to_vec(&bad)?)?;
+            assert!(Timeline::load(&malformed).is_err());
+        }
+        let mut absent = legacy_wire;
+        absent["version"] = 54.into();
+        fs::write(&malformed, serde_json::to_vec(&absent)?)?;
+        assert!(Timeline::load(&malformed).is_err());
+        for endpoint in [json!(null), json!(0), json!(1001), json!(0.7)] {
+            let mut bad = wire.clone();
+            bad["timeline"]["temporal_strokes"][&slot][0]["mode"]["FrameEcho"]["mix_end_permille"] =
+                endpoint;
+            fs::write(&malformed, serde_json::to_vec(&bad)?)?;
+            assert!(Timeline::load(&malformed).is_err());
+        }
+        assert_eq!(fs::read(&path)?, good);
+        active.set_temporal_strokes(target, vec![legacy])?;
+        active.save(&path)?;
+        assert_eq!(fs::read(&path)?, old_static);
+        Ok(())
     }
 
     #[test]

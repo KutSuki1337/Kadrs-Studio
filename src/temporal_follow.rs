@@ -706,6 +706,7 @@ mod tests {
             end_frame: 124,
             delay_frames: 4,
             mix_permille: 700,
+            mix_end_permille: None,
         };
         let (left, right) =
             crate::temporal_brush::frame_echo_frame_shadow(120, 119, 124, 4, 700).unwrap();

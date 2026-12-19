@@ -194,6 +194,7 @@ fn v53_keeps_v52_echo_v51_duck_weight_combine_and_old_exact_branch_policy() -> R
             end_frame: 36,
             delay_frames: 4,
             mix_permille: 637,
+            mix_end_permille: None,
         },
         points: vec![BrushPoint { x: 0.45, y: 0.5 }],
         radius: 0.1,
@@ -213,10 +214,32 @@ fn v53_keeps_v52_echo_v51_duck_weight_combine_and_old_exact_branch_policy() -> R
     let reopened = Timeline::load(&path)?;
     assert_eq!(reopened, active);
     assert_eq!(wire(&path)?["version"], 53);
-    assert_eq!(reopened.temporal_strokes_for(echo), &[stroke]);
+    assert_eq!(
+        reopened.temporal_strokes_for(echo),
+        std::slice::from_ref(&stroke)
+    );
     assert_eq!(reopened.impact_duck_offsets, old.impact_duck_offsets);
     assert_eq!(reopened.transition_graph(other), Some(&weights));
     ensure!(reopened.audio == old.audio && reopened.video_spans() == old.video_spans());
+    // The highest schema must preserve both features when they coexist in saved
+    // state, without adding support for this combination to the renderer.
+    let active_static_bytes = fs::read(&path)?;
+    let mut ramped = reopened.clone();
+    let mut ramp = stroke.clone();
+    let TemporalMode::FrameEcho {
+        mix_end_permille, ..
+    } = &mut ramp.mode
+    else {
+        unreachable!("The fixture is a Frame Echo");
+    };
+    *mix_end_permille = Some(0);
+    ramped.set_temporal_strokes(echo, vec![ramp])?;
+    ramped.save(&path)?;
+    assert_eq!(wire(&path)?["version"], 54);
+    assert_eq!(Timeline::load(&path)?, ramped);
+    assert_eq!(ramped.transition_graph(mix), Some(&mix_preset));
+    active.save(&path)?;
+    assert_eq!(fs::read(&path)?, active_static_bytes);
     // This is storage coexistence, not proof of an allowed active render
     // with Echo and any transition. The existing renderer still refuses it.
     for (current, incoming) in [(&old, &active), (&active, &old)] {
