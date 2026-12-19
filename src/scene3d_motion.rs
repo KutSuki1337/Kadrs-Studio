@@ -664,6 +664,10 @@ fn pose(
     cache: Option<&SceneFrameCache>,
 ) -> Result<SceneDocument> {
     ensure!(!cancel.load(Ordering::Relaxed), "Scene rendering canceled");
+    ensure!(
+        !scene.transparent_background || scene.supports_transparent_background(),
+        "Прозрачный фон доступен только для статичной 3D-сцены без анимации и скелетов"
+    );
     time.require_in(scene.duration_ms)?;
     ensure!(
         scene.objects.len() <= MAX_SCENE_OBJECTS
@@ -756,6 +760,7 @@ fn pose(
         mesh_rig_offsets: BTreeMap::new(),
         mesh_rig_rotations: BTreeMap::new(),
         animation: SceneAnimation::default(),
+        transparent_background: scene.transparent_background,
     })
 }
 

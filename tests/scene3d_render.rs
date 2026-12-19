@@ -52,6 +52,7 @@ fn scene(objects: Vec<SceneObject>) -> SceneDocument {
         background: BG,
         objects,
         animation: Default::default(),
+        transparent_background: false,
     }
 }
 

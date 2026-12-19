@@ -60,6 +60,7 @@ fn fixed() -> SceneDocument {
         background: [9, 17, 25],
         objects: vec![object(20), object(3)],
         animation: SceneAnimation::default(),
+        transparent_background: false,
     }
 }
 

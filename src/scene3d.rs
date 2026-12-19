@@ -228,6 +228,10 @@ pub struct SceneDocument {
     /// Omit a static scene's empty animation for byte-compatible v16 projects.
     #[serde(default, skip_serializing_if = "SceneAnimation::is_empty")]
     pub animation: SceneAnimation,
+    /// A camera ray that misses all geometry reveals the underlying edit.
+    /// Keep the authored RGB background intact for the opaque mode.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub transparent_background: bool,
 }
 
 impl Default for SceneDocument {
@@ -290,7 +294,17 @@ impl SceneDocument {
             mesh_rig_rotations: BTreeMap::new(),
             mesh_materials: BTreeMap::new(),
             animation: SceneAnimation::default(),
+            transparent_background: false,
         }
+    }
+
+    /// Only static, unrigged authored scenes can use a transparent background.
+    /// Even a dormant or uninstanced rig belongs to this authored scene.
+    pub fn supports_transparent_background(&self) -> bool {
+        self.animation.is_empty()
+            && self.mesh_rigs.is_empty()
+            && self.mesh_rig_offsets.is_empty()
+            && self.mesh_rig_rotations.is_empty()
     }
 
     /// Insert one path-free mesh and a white-tinted editable instance.
@@ -338,6 +352,10 @@ impl SceneDocument {
         rig: SceneRig,
         name: &str,
     ) -> Result<(SceneMeshId, u64)> {
+        ensure!(
+            !self.transparent_background,
+            "Отключите прозрачный фон перед добавлением скелета в 3D-сцену"
+        );
         ensure!(
             self.mesh_rigs.len() < MAX_SCENE_RIGS,
             "At most {MAX_SCENE_RIGS} rigs are supported per scene"
@@ -619,6 +637,10 @@ impl SceneDocument {
     pub fn validate(&self) -> Result<()> {
         ensure!(self.id.0 != 0, "Scene asset ID cannot be zero");
         ensure!(self.revision != 0, "Scene revision cannot be zero");
+        ensure!(
+            !self.transparent_background || self.supports_transparent_background(),
+            "Прозрачный фон доступен только для статичной 3D-сцены без анимации и скелетов"
+        );
         validate_name(&self.name)?;
         ensure!(
             (1..=MAX_SCENE_DURATION_MS).contains(&self.duration_ms),

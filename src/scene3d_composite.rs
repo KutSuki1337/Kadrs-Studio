@@ -1,15 +1,16 @@
-//! Job-local still compositor for the opaque S1 scene lane.
+//! Job-local still compositor for the S1 scene lane.
 //! A scene document is immutable for a render job. Rasterize each used
 //! document revision once at the effective canvas, then hold those pixels
 //! through each authored interval without encoding an intermediate movie.
+//! Opaque and animated production routes stay separate from straight alpha.
 
 use super::scene3d_stream::{MotionSource, MotionSpan};
 use crate::scene3d::SceneId;
 use crate::scene3d_motion::{render_scene_rgb_at, SceneTime};
-use crate::scene3d_render::mesh_render_work;
+use crate::scene3d_render::{mesh_render_work, render_scene_rgba};
 use crate::timeline::Timeline;
 use anyhow::{ensure, Context, Result};
-use std::collections::BTreeMap;
+use std::collections::{btree_map::Entry, BTreeMap};
 use std::fs::OpenOptions;
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -19,6 +20,7 @@ use std::sync::atomic::AtomicBool;
 const MAX_SIDE: u32 = 3_840;
 const MAX_CANVAS_PIXELS: u128 = 2_560 * 1_440;
 const MAX_RASTER_PIXELS: u128 = 32_000_000;
+const MAX_STATIC_PAYLOAD_BYTES: u128 = 96_000_000;
 const MAX_ACTIVE_PIXEL_FRAMES: u128 = 1_000_000_000;
 const MAX_MOTION_ACTIVE: u128 = 240_000_000;
 const MAX_MOTION_WINDOW: u128 = 360_000_000;
@@ -28,14 +30,42 @@ const MAX_MESH_JOB_WORK: u128 = 1_000_000_000;
 const MAX_SKIN_EVAL_FRAMES: u128 = 3_600;
 const MAX_SKIN_WEIGHT_SLOTS: u128 = 16_777_216;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RasterFormat {
+    Ppm,
+    Pam,
+}
+
+impl RasterFormat {
+    fn channels(self) -> usize {
+        match self {
+            Self::Ppm => 3,
+            Self::Pam => 4,
+        }
+    }
+
+    fn codec(self) -> &'static str {
+        match self {
+            Self::Ppm => "ppm",
+            Self::Pam => "pam",
+        }
+    }
+
+    fn filename(self, i: usize) -> String {
+        format!("s1-scene-{i:02}.{}", self.codec())
+    }
+}
+
 struct Raster {
     id: SceneId,
+    format: RasterFormat,
     slots: Vec<usize>,
 }
 
 struct Interval {
     start: u64,
     end: u64,
+    straight_alpha: bool,
 }
 
 pub(super) struct Plan {
@@ -59,6 +89,7 @@ impl Plan {
             motion: vec![],
         };
         let mut raster_slots = BTreeMap::<SceneId, usize>::new();
+        let mut static_payload = 0_u128;
         let mut pixel_frames = 0_u128;
         let mut motion_pixel_frames = 0_u128;
         let mut mesh_work = 0_u128;
@@ -92,6 +123,12 @@ impl Plan {
                 "S1 exceeds the one billion active pixel-frame budget; shorten the S1 clips or lower the output canvas/FPS"
             );
             let temporal = doc.has_temporal_content();
+            // Validated scene documents already refuse animated or rigged
+            // transparency. The motion pipe must never silently discard A.
+            ensure!(
+                !doc.transparent_background || doc.supports_transparent_background(),
+                "Прозрачный фон S1 доступен только для статичной сцены без скелета"
+            );
             if !raster_slots.contains_key(&doc.id) || temporal {
                 let evaluated_frames = if temporal { end - start } else { 1 };
                 // Moving instantiated rigs solve each emitted frame.
@@ -139,20 +176,38 @@ impl Plan {
                 });
                 continue;
             }
-            let slot = *raster_slots.entry(clip.scene_id).or_insert_with(|| {
-                let slot = plan.rasters.len();
-                plan.rasters.push(Raster {
-                    id: clip.scene_id,
-                    slots: vec![],
-                });
-                slot
-            });
-            ensure!(
-                plan.rasters.len() as u128 * area <= MAX_RASTER_PIXELS,
-                "S1 exceeds the 32 million unique scene raster pixels; use fewer distinct scenes or lower the output canvas"
-            );
+            let format = if doc.transparent_background {
+                RasterFormat::Pam
+            } else {
+                RasterFormat::Ppm
+            };
+            let slot = match raster_slots.entry(clip.scene_id) {
+                Entry::Occupied(entry) => *entry.get(),
+                Entry::Vacant(entry) => {
+                    let slot = plan.rasters.len();
+                    ensure!(
+                        (slot as u128 + 1) * area <= MAX_RASTER_PIXELS,
+                        "S1 exceeds the 32 million unique scene raster pixels; use fewer distinct scenes or lower the output canvas"
+                    );
+                    static_payload += area * format.channels() as u128;
+                    ensure!(
+                        static_payload <= MAX_STATIC_PAYLOAD_BYTES,
+                        "Статичные сцены S1 превышают 96 МБ растров: уменьшите холст или число разных сцен"
+                    );
+                    plan.rasters.push(Raster {
+                        id: clip.scene_id,
+                        format,
+                        slots: vec![],
+                    });
+                    *entry.insert(slot)
+                }
+            };
             plan.rasters[slot].slots.push(plan.intervals.len());
-            plan.intervals.push(Interval { start, end });
+            plan.intervals.push(Interval {
+                start,
+                end,
+                straight_alpha: format == RasterFormat::Pam,
+            });
         }
         if let (Some(first), Some(last)) = (plan.motion.first(), plan.motion.last()) {
             ensure!(
@@ -194,20 +249,35 @@ impl Plan {
                 .scenes3d
                 .get(&raster.id)
                 .context("S1 scene disappeared")?;
-            let rgb =
-                render_scene_rgb_at(doc, SceneTime::at_ms(0), self.width, self.height, cancel)
-                    .with_context(|| format!("Cannot rasterize S1 scene {:?}", raster.id))?;
-            let expected = 3 * self.width as usize * self.height as usize;
-            ensure!(rgb.len() == expected, "S1 raster has an invalid RGB layout");
+            let pixels = match raster.format {
+                RasterFormat::Ppm => {
+                    render_scene_rgb_at(doc, SceneTime::at_ms(0), self.width, self.height, cancel)
+                }
+                RasterFormat::Pam => render_scene_rgba(doc, self.width, self.height, cancel),
+            }
+            .with_context(|| format!("Cannot rasterize S1 scene {:?}", raster.id))?;
+            let expected = raster.format.channels() * self.width as usize * self.height as usize;
+            ensure!(
+                pixels.len() == expected,
+                "S1 raster has an invalid pixel layout"
+            );
+            super::check_cancel(cancel)?;
             let file = OpenOptions::new()
                 .create_new(true)
                 .write(true)
-                .open(workspace.join(name(i)))
+                .open(workspace.join(raster.format.filename(i)))
                 .context("Cannot reserve a private S1 raster")?;
             let mut out = BufWriter::new(file);
-            write!(out, "P6\n{} {}\n255\n", self.width, self.height)
-                .context("Cannot write S1 raster header")?;
-            for chunk in rgb.chunks(64 * 1024) {
+            match raster.format {
+                RasterFormat::Ppm => write!(out, "P6\n{} {}\n255\n", self.width, self.height),
+                RasterFormat::Pam => write!(
+                    out,
+                    "P7\nWIDTH {}\nHEIGHT {}\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n",
+                    self.width, self.height
+                ),
+            }
+            .context("Cannot write S1 raster header")?;
+            for chunk in pixels.chunks(64 * 1024) {
                 super::check_cancel(cancel)?;
                 out.write_all(chunk)
                     .context("Cannot write private S1 raster")?;
@@ -219,8 +289,10 @@ impl Plan {
         Ok(())
     }
 
-    /// S1 is opaque above composed V1/V2, before Impact and text. Every
-    /// secondary has a finite frame count on the exact shared project clock.
+    /// S1 is above composed V1/V2, before Impact and text. Every secondary
+    /// has a finite frame count on the exact shared project clock. The PAM
+    /// branch keeps straight alpha until this overlay; only the secondary is
+    /// converted to YUVA420. With 4:2:0, edge cells can share chroma samples.
     /// No secondary label is added to the audio graph.
     pub(super) fn append(
         &self,
@@ -246,14 +318,14 @@ impl Plan {
                     "-framerate",
                     &fps.to_string(),
                     "-c:v",
-                    "ppm",
+                    raster.format.codec(),
                     "-threads",
                     "1",
                     "-max_pixels",
                     &MAX_CANVAS_PIXELS.to_string(),
                     "-i",
                 ])
-                .arg(name(i));
+                .arg(raster.format.filename(i));
             let labels = raster
                 .slots
                 .iter()
@@ -264,8 +336,12 @@ impl Plan {
             } else {
                 String::new()
             };
+            let format = match raster.format {
+                RasterFormat::Ppm => "yuv420p",
+                RasterFormat::Pam => "yuva420p",
+            };
             graph.push(format!(
-                "[{input}:v:0]format=yuv420p,setsar=1{split}{labels}"
+                "[{input}:v:0]format={format},setsar=1{split}{labels}"
             ));
         }
         for (i, interval) in self.intervals.iter().enumerate() {
@@ -279,17 +355,18 @@ impl Plan {
             // The quarter-frame guard only avoids floating-point rounding in
             // FFmpeg's enable clock; integer interval ownership is unchanged.
             let output = format!("s1out{i}");
+            let alpha = if interval.straight_alpha {
+                "alpha=straight:"
+            } else {
+                ""
+            };
             graph.push(format!(
                 "[{picture}][s1hold{i}]overlay=shortest=0:format=yuv420:eof_action=pass:repeatlast=0:\
-                 enable='gte(t*{fps},{start}-0.25)*lt(t*{fps},{end}-0.25)'[{output}]"
+                 {alpha}enable='gte(t*{fps},{start}-0.25)*lt(t*{fps},{end}-0.25)'[{output}]"
             ));
             *picture = output;
         }
     }
-}
-
-fn name(i: usize) -> String {
-    format!("s1-scene-{i:02}.ppm")
 }
 
 #[cfg(test)]
@@ -435,7 +512,7 @@ mod tests {
             .unwrap();
             assert_eq!(rasterized, 2);
             assert_eq!(fs::read_dir(held.path()).unwrap().count(), 2);
-            let ppm = fs::read(held.path().join(name(0))).unwrap();
+            let ppm = fs::read(held.path().join(RasterFormat::Ppm.filename(0))).unwrap();
             assert!(ppm.starts_with(b"P6\n128 72\n255\n"));
             assert_eq!(ppm.len(), b"P6\n128 72\n255\n".len() + 128 * 72 * 3);
             drop(held);
@@ -474,6 +551,128 @@ mod tests {
                 "{fps} fps: decoded stereo PCM"
             );
         }
+    }
+
+    fn make_transparent(timeline: &mut Timeline, id: SceneId) {
+        let mut scene = timeline.scenes3d[&id].clone();
+        scene.transparent_background = true;
+        timeline.update_scene_3d(id, scene).unwrap();
+    }
+
+    #[test]
+    fn transparent_scene_has_one_tight_pam_for_two_plain_intervals_and_keeps_opaque_ppm() {
+        let mut timeline = Timeline::default();
+        timeline.base.width = 128;
+        timeline.base.height = 72;
+        timeline.base.fps = 24;
+        let transparent = flat(&mut timeline, "Uncovered camera", [122, 33, 241]);
+        make_transparent(&mut timeline, transparent);
+        let opaque = flat(&mut timeline, "Legacy RGB", [191, 55, 33]);
+        timeline.add_scene_clip(transparent, 0, 40, 165).unwrap();
+        timeline.add_scene_clip(opaque, 125, 10, 135).unwrap();
+        timeline.add_scene_clip(transparent, 250, 400, 525).unwrap();
+        let plan = Plan::from_timeline(&timeline).unwrap();
+        assert_eq!(plan.input_count(), 2);
+        assert!(plan.motion_source(&timeline).is_none());
+        let staging = tempfile::tempdir().unwrap();
+        let mut rasterized = 0;
+        plan.stage(&timeline, staging.path(), &AtomicBool::new(false), || {
+            rasterized += 1
+        })
+        .unwrap();
+        assert_eq!(rasterized, 2);
+        assert_eq!(fs::read_dir(staging.path()).unwrap().count(), 2);
+        let pam = fs::read(staging.path().join("s1-scene-00.pam")).unwrap();
+        let header = b"P7\nWIDTH 128\nHEIGHT 72\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n";
+        assert_eq!(&pam[..header.len()], header);
+        let pixels = &pam[header.len()..];
+        assert_eq!(pixels.len(), 128 * 72 * 4);
+        assert!(pixels.iter().all(|&x| x == 0));
+        let ppm = fs::read(staging.path().join("s1-scene-01.ppm")).unwrap();
+        let header = b"P6\n128 72\n255\n";
+        assert_eq!(&ppm[..header.len()], header);
+        assert!(ppm[header.len()..]
+            .chunks_exact(3)
+            .all(|p| p == [191, 55, 33]));
+
+        let mut child = Command::new("ffmpeg");
+        let mut next = 4;
+        let mut graph = vec![];
+        let mut picture = "existing-underlay".to_owned();
+        plan.append(&mut child, &mut next, &mut graph, &mut picture);
+        assert_eq!(next, 6);
+        assert_eq!(picture, "s1out2");
+        let argv = child
+            .get_args()
+            .map(|arg| arg.to_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            argv.windows(2)
+                .filter(|pair| pair[0] == "-protocol_whitelist")
+                .count(),
+            2
+        );
+        assert_eq!(
+            argv.windows(2)
+                .filter(|pair| *pair == ["-protocol_whitelist", "file"])
+                .count(),
+            2
+        );
+        assert!(argv.windows(2).any(|p| p == ["-c:v", "pam"]));
+        assert!(argv.windows(2).any(|p| p == ["-c:v", "ppm"]));
+        assert_eq!(
+            graph[0],
+            "[4:v:0]format=yuva420p,setsar=1,split=2[s1raw0][s1raw2]"
+        );
+        assert_eq!(graph[1], "[5:v:0]format=yuv420p,setsar=1[s1raw1]");
+        assert!(graph[2].contains("setpts=N+0"));
+        assert!(graph[4].contains("setpts=N+3"));
+        assert!(graph[6].contains("setpts=N+6"));
+        assert!(graph[3].contains("alpha=straight:enable='gte(t*24,0-0.25)*lt(t*24,3-0.25)'"));
+        assert_eq!(graph[5], "[s1out0][s1hold1]overlay=shortest=0:format=yuv420:eof_action=pass:repeatlast=0:enable='gte(t*24,3-0.25)*lt(t*24,6-0.25)'[s1out1]");
+        assert!(graph[7].contains("alpha=straight:enable='gte(t*24,6-0.25)*lt(t*24,9-0.25)'"));
+
+        let canceled = tempfile::tempdir().unwrap();
+        assert!(plan
+            .stage(
+                &timeline,
+                canceled.path(),
+                &AtomicBool::new(true),
+                || panic!("canceled stage")
+            )
+            .is_err());
+        assert_eq!(fs::read_dir(canceled.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn mixed_static_raster_payload_counts_both_formats_and_only_unique_scenes() {
+        let mut timeline = Timeline::default();
+        timeline.base.width = 2_560;
+        timeline.base.height = 1_440;
+        timeline.base.fps = 24;
+        let scenes: Vec<_> = (0..7)
+            .map(|i| {
+                let id = flat(&mut timeline, &format!("Budget {i}"), [1, 2, 3]);
+                if i < 5 {
+                    make_transparent(&mut timeline, id);
+                }
+                timeline.add_scene_clip(id, 50 * i, 0, 50).unwrap();
+                id
+            })
+            .collect();
+        // 5×4+2×3 bytes per pixel = 95,846,400 total. Another placement
+        // of a used scene needs no private raster. No actual large allocation.
+        timeline.add_scene_clip(scenes[0], 350, 50, 100).unwrap();
+        let accepted = Plan::from_timeline(&timeline).unwrap();
+        assert_eq!(accepted.raster_count(), 7);
+        assert_eq!(accepted.intervals.len(), 8);
+        make_transparent(&mut timeline, scenes[5]);
+        // 6×4+1×3 = 99,532,800 bytes but still only 25,804,800 unique pixels.
+        assert!(Plan::from_timeline(&timeline)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("96 МБ"));
     }
 
     #[test]

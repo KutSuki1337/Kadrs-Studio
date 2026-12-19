@@ -619,7 +619,31 @@ pub fn render_scene_rgb(
     height: u32,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>> {
-    if !doc.mesh_rigs.is_empty() {
+    render_scene::<false>(doc, width, height, cancel)
+}
+
+/// Render one immutable SceneDocument into tightly packed straight RGBA8.
+/// Alpha is object coverage: a nearest hit keeps its normal shaded RGB and
+/// is opaque, even when its color matches the authored background. A miss
+/// is [0, 0, 0, 0] only for an opted-in scene. No RGB frame is made first.
+pub fn render_scene_rgba(
+    doc: &SceneDocument,
+    width: u32,
+    height: u32,
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>> {
+    render_scene::<true>(doc, width, height, cancel)
+}
+
+fn render_scene<const RGBA: bool>(
+    doc: &SceneDocument,
+    width: u32,
+    height: u32,
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>> {
+    // Opted-in scenes must pass validation as authored, with no pruning of
+    // even dormant rigs that would otherwise hide an unsupported combination.
+    if !doc.transparent_background && !doc.mesh_rigs.is_empty() {
         check_raster_canvas(width, height, cancel)?;
         require_evaluated(doc)?;
         // No referenced rigs remain, but this public entry can receive a
@@ -650,11 +674,11 @@ pub fn render_scene_rgb(
         raster_doc.mesh_rigs.clear();
         raster_doc.mesh_rig_offsets.clear();
         raster_doc.mesh_rig_rotations.clear();
-        return render_scene_rgb(&raster_doc, width, height, cancel);
+        return render_scene::<RGBA>(&raster_doc, width, height, cancel);
     }
     check_frame(doc, width, height, cancel)?;
     let prepared = PreparedSceneMeshes::from_validated(doc, cancel, None, false)?;
-    render_core(doc, width, height, cancel, &prepared)
+    render_core::<RGBA>(doc, width, height, cancel, &prepared)
 }
 
 /// The playing S1 lane can reuse the same immutable BVH through every
@@ -667,7 +691,7 @@ pub(crate) fn render_scene_rgb_prepared(
     prepared: &PreparedSceneMeshes,
 ) -> Result<Vec<u8>> {
     check_frame(doc, width, height, cancel)?;
-    render_core(doc, width, height, cancel, prepared)
+    render_core::<false>(doc, width, height, cancel, prepared)
 }
 
 /// Build only the missing BVHs for this already sampled frame. Stable
@@ -681,7 +705,7 @@ pub(crate) fn render_scene_rgb_reusing_prepared(
 ) -> Result<Vec<u8>> {
     check_frame(doc, width, height, cancel)?;
     let prepared = PreparedSceneMeshes::from_validated(doc, cancel, Some(reusable), false)?;
-    render_core(doc, width, height, cancel, &prepared)
+    render_core::<false>(doc, width, height, cancel, &prepared)
 }
 
 fn require_evaluated(doc: &SceneDocument) -> Result<()> {
@@ -832,7 +856,7 @@ pub(crate) fn project_object_axes(
     Ok(Some((center, visible)))
 }
 
-fn render_core(
+fn render_core<const RGBA: bool>(
     doc: &SceneDocument,
     width: u32,
     height: u32,
@@ -892,9 +916,20 @@ fn render_core(
         });
     }
     check_cancel(cancel)?;
-    let mut rgb = Vec::new();
-    rgb.try_reserve_exact(pixels as usize * 3)
+    let channels = if RGBA { 4 } else { 3 };
+    let bytes = usize::try_from(pixels)?
+        .checked_mul(channels)
+        .context("3D scene frame size overflows")?;
+    let mut frame = Vec::new();
+    frame
+        .try_reserve_exact(bytes)
         .context("Not enough memory for the 3D scene frame")?;
+    let [r, g, b] = doc.background;
+    let miss = if RGBA && doc.transparent_background {
+        [0, 0, 0, 0]
+    } else {
+        [r, g, b, 255]
+    };
     let mut row = Vec::with_capacity(objects.len());
     let mut mesh_budget = mesh::Budget::new(cancel);
     let step_x = 2.0 / f64::from(width);
@@ -941,14 +976,17 @@ fn render_core(
                     }
                 }
             }
-            let color = nearest.map_or(doc.background, |(object, hit)| {
-                object.shade(hit, nearest_uv, light, ambient, intensity)
-            });
-            rgb.extend_from_slice(&color);
+            let pixel = if let Some((object, hit)) = nearest {
+                let [r, g, b] = object.shade(hit, nearest_uv, light, ambient, intensity);
+                [r, g, b, 255]
+            } else {
+                miss
+            };
+            frame.extend_from_slice(&pixel[..channels]);
         }
     }
     check_cancel(cancel)?;
-    Ok(rgb)
+    Ok(frame)
 }
 
 #[cfg(test)]
@@ -1020,5 +1058,175 @@ mod prepared_tests {
             .unwrap_err()
             .to_string()
             .contains("changed after preparation"));
+    }
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    use crate::{
+        scene3d::{SceneLight, SceneObject},
+        scene3d_motion::SceneCameraKey,
+        scene_mesh::MeshTriangle,
+    };
+
+    fn axial_scene() -> SceneDocument {
+        let mut scene = SceneDocument::default();
+        scene.camera = SceneCamera {
+            position: [0.0, 0.0, 3.0],
+            target: [0.0; 3],
+            fov_y_degrees: 90.0,
+        };
+        scene.light = SceneLight {
+            direction: [0.0, 0.0, 1.0],
+            intensity: 0.0,
+            ambient: 0.5,
+        };
+        scene.background = [57, 88, 111];
+        scene.objects.clear();
+        scene
+    }
+
+    #[test]
+    fn coverage_is_nearest_geometry_not_a_background_color_key() {
+        let cancel = AtomicBool::new(false);
+        let mut scene = axial_scene();
+        scene.objects = vec![
+            SceneObject {
+                id: 1,
+                name: "Rear cube".into(),
+                primitive: ScenePrimitive::Cube,
+                transform: SceneTransform {
+                    scale: [2.0, 2.0, 1.0],
+                    ..Default::default()
+                },
+                color: [0; 3],
+            },
+            SceneObject {
+                id: 2,
+                name: "Front cube".into(),
+                primitive: ScenePrimitive::Cube,
+                transform: SceneTransform {
+                    translation: [0.0, 0.0, 0.5],
+                    ..Default::default()
+                },
+                color: [114, 176, 222], // Exact equality only AFTER diffuse shading.
+            },
+        ];
+        let (w, h) = (17, 13);
+        let rgb = render_scene_rgb(&scene, w, h, &cancel).unwrap();
+        let opaque = render_scene_rgba(&scene, w, h, &cancel).unwrap();
+        scene.transparent_background = true;
+        let covered = render_scene_rgba(&scene, w, h, &cancel).unwrap();
+        assert_eq!(covered.len(), (w * h * 4) as usize);
+        assert_eq!(opaque.len(), covered.len());
+        assert_eq!(rgb.len(), (w * h * 3) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                // In this axial camera, screen rays meet the front faces
+                // at world depth 2 (side-1 near) and 2.5 (side-2 far).
+                // At 90deg vertical FoV, one pixel projects to 2*depth/h
+                // world units; a centered pixel hits iff its center is
+                // within the corresponding half-side on BOTH axes.
+                let dx = x.abs_diff(w / 2);
+                let dy = y.abs_diff(h / 2);
+                let (r, g, b, a) = if dx <= 1 && dy <= 1 {
+                    (57, 88, 111, 255)
+                } else if dx <= 2 && dy <= 2 {
+                    (0, 0, 0, 255)
+                } else {
+                    (0, 0, 0, 0)
+                };
+                let expected_rgb = if a == 255 {
+                    [r, g, b]
+                } else {
+                    scene.background
+                };
+                let i = (y * w + x) as usize;
+                assert_eq!(&covered[i * 4..][..4], &[r, g, b, a], "ray {x},{y}");
+                assert_eq!(&rgb[i * 3..][..3], &expected_rgb, "ray {x},{y}");
+                assert_eq!(&opaque[i * 4..][..3], &expected_rgb, "ray {x},{y}");
+                assert_eq!(opaque[i * 4 + 3], 255, "ray {x},{y}");
+            }
+        }
+        // RGB callers still use the authored RGB background, not alpha.
+        assert_eq!(render_scene_rgb(&scene, w, h, &cancel).unwrap(), rgb);
+    }
+
+    #[test]
+    fn empty_scene_and_checked_dimensions_and_cancel() {
+        let cancel = AtomicBool::new(false);
+        let mut scene = axial_scene();
+        assert_eq!(
+            render_scene_rgba(&scene, 1, 1, &cancel).unwrap(),
+            [57, 88, 111, 255]
+        );
+        scene.transparent_background = true;
+        assert_eq!(render_scene_rgba(&scene, 1, 2, &cancel).unwrap(), [0; 8]);
+        for (w, h) in [
+            (0, 1),
+            (1, 0),
+            (3_841, 1),
+            (3_000, 3_000),
+            (u32::MAX, u32::MAX),
+        ] {
+            let error = render_scene_rgba(&scene, w, h, &cancel).unwrap_err();
+            assert!(error.to_string().contains("3D scene canvas"), "{error:#}");
+        }
+        cancel.store(true, Ordering::Relaxed);
+        let error = render_scene_rgba(&scene, 17, 13, &cancel).unwrap_err();
+        assert!(error.to_string().contains("canceled"), "{error:#}");
+        cancel.store(false, Ordering::Relaxed);
+        scene.animation.camera.push(SceneCameraKey {
+            ms: 100,
+            value: scene.camera,
+        });
+        let error = render_scene_rgba(&scene, 17, 13, &cancel).unwrap_err();
+        assert!(error.to_string().contains("invalid 3D scene"), "{error:#}");
+    }
+
+    #[test]
+    fn textured_unrigged_hit_keeps_opaque_nearest_face_color() {
+        let cancel = AtomicBool::new(false);
+        let mut scene = axial_scene();
+        let (id, _) = scene
+            .insert_mesh(
+                SceneMesh {
+                    positions: vec![[-1.0, -0.75, 0.0], [1.0, -0.75, 0.0], [0.0, 1.0, 0.0]],
+                    triangles: vec![MeshTriangle {
+                        indices: [0, 1, 2],
+                        color: [255; 3],
+                        double_sided: true,
+                    }],
+                },
+                "Tagged triangle",
+            )
+            .unwrap();
+        scene.mesh_materials.insert(
+            id,
+            Arc::new(SceneMaterial {
+                base_color: Arc::new(SceneBaseColor {
+                    width: 2,
+                    height: 1,
+                    rgb: vec![255, 0, 0, 14, 28, 196],
+                    triangle_uv: vec![[[0.75, 0.0]; 3]],
+                }),
+                gain_percent: 100,
+            }),
+        );
+        let rgb = render_scene_rgb(&scene, 17, 13, &cancel).unwrap();
+        scene.transparent_background = true;
+        let rgba = render_scene_rgba(&scene, 17, 13, &cancel).unwrap();
+        let center = 6 * 17 + 8;
+        assert_eq!(&rgba[center * 4..][..4], &[7, 14, 98, 255]);
+        assert_eq!(&rgba[..4], &[0; 4]);
+        for (opaque, with_alpha) in rgb.chunks_exact(3).zip(rgba.chunks_exact(4)) {
+            if with_alpha[3] == 255 {
+                assert_eq!(opaque, &with_alpha[..3]);
+            } else {
+                assert_eq!(with_alpha, &[0; 4]);
+                assert_eq!(opaque, &scene.background);
+            }
+        }
     }
 }

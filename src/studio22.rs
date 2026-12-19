@@ -7,6 +7,7 @@ use kadrs::scene3d_motion::{
     evaluate_scene, project_rig_joint_axes, render_scene_rgb_at, ProjectedRigAxes, SceneCameraKey,
     SceneObjectTrack, SceneTime, SceneTransformKey,
 };
+use kadrs::scene3d_render::render_scene_rgba;
 use kadrs::{
     glb_import::{import_scene_glb, ImportedSceneGlb},
     scene_material::{SceneMaterial, MAX_MATERIAL_DIM, MAX_SCENE_MATERIALS},
@@ -180,6 +181,48 @@ impl Session {
 
     fn dirty(&self) -> bool {
         self.draft != self.before
+    }
+
+    fn set_transparent_background(&mut self, value: bool) -> Result<bool> {
+        if self.draft.transparent_background == value {
+            return Ok(false);
+        }
+        anyhow::ensure!(
+            !value || self.draft.supports_transparent_background(),
+            "Прозрачный фон доступен только для статичной сцены без ключей и скелета."
+        );
+        self.draft.transparent_background = value;
+        self.playing = None;
+        self.seek(self.time);
+        self.status = None;
+        Ok(true)
+    }
+
+    fn alpha_edit(&self) -> bool {
+        self.before.transparent_background
+            || self.draft.transparent_background
+            || self
+                .image
+                .as_ref()
+                .is_some_and(|image| image.scene.transparent_background)
+    }
+
+    fn camera_image(&self, raster: (u32, u32)) -> Option<&Painted> {
+        self.image.as_ref().filter(|image| {
+            let crosses_alpha =
+                self.draft.transparent_background || image.scene.transparent_background;
+            !crosses_alpha || image.is_current(self, raster)
+        })
+    }
+
+    fn can_apply(&self, busy: bool, raster: (u32, u32)) -> bool {
+        !busy
+            && self.dirty()
+            && (!self.alpha_edit()
+                || self
+                    .image
+                    .as_ref()
+                    .is_some_and(|image| image.is_current(self, raster)))
     }
 
     fn set_rig_percent(&mut self, mesh: SceneMeshId, percent: f32) -> Result<()> {
@@ -686,8 +729,39 @@ struct Painted {
     projected_joint: Option<ProjectedRigAxes>,
 }
 
+impl Painted {
+    fn is_current(&self, edit: &Session, raster: (u32, u32)) -> bool {
+        self.scene == edit.draft
+            && self.time == edit.time
+            && self.size == raster
+            && self.joint == edit.preview_joint()
+    }
+}
+
+// The worker explicitly identifies the raster it rendered. A coherent
+// checkerboard preview cannot be synthesized from a previous opaque texture.
+enum ViewportPixels {
+    OpaqueRgb(Vec<u8>),
+    TransparentRgba(Vec<u8>),
+}
+impl ViewportPixels {
+    fn into_image(self, size: (u32, u32), transparent: bool) -> Option<egui::ColorImage> {
+        let size = [size.0 as usize, size.1 as usize];
+        let count = size[0] * size[1];
+        match self {
+            Self::OpaqueRgb(rgb) if !transparent && rgb.len() == count * 3 => {
+                Some(egui::ColorImage::from_rgb(size, &rgb))
+            }
+            Self::TransparentRgba(rgba) if transparent && rgba.len() == count * 4 => {
+                Some(egui::ColorImage::from_rgba_unmultiplied(size, &rgba))
+            }
+            _ => None,
+        }
+    }
+}
+
 struct ViewportFrame {
-    rgb: Vec<u8>,
+    pixels: ViewportPixels,
     projected_joint: Option<ProjectedRigAxes>,
 }
 
@@ -864,11 +938,21 @@ impl Studio {
         {
             return;
         }
-        let (width, height) = job.size;
+        let transparent = job.scene.transparent_background;
         match result {
-            Ok(frame) if frame.rgb.len() == (width * height * 3) as usize => {
-                let pixels =
-                    egui::ColorImage::from_rgb([width as usize, height as usize], &frame.rgb);
+            Ok(frame) => {
+                let Some(pixels) = frame.pixels.into_image(job.size, transparent) else {
+                    edit.note(
+                        if transparent {
+                            "Получен неполный RGBA-кадр."
+                        } else {
+                            "Получен неполный RGB-кадр."
+                        },
+                        true,
+                    );
+                    ctx.request_repaint();
+                    return;
+                };
                 let texture = if let Some(image) = &mut edit.image {
                     image.texture.set(pixels, egui::TextureOptions::LINEAR);
                     image.texture.clone()
@@ -884,7 +968,6 @@ impl Studio {
                     projected_joint: frame.projected_joint,
                 });
             }
-            Ok(_) => edit.note("Получен неполный RGB-кадр.", true),
             Err(error) => edit.note(format!("Кадр не построен: {error:#}"), true),
         }
         ctx.request_repaint();
@@ -920,8 +1003,22 @@ impl Studio {
                 let frame = (|| {
                     let _guard = viewport_gate(&gate, &worker_cancel)?;
                     let (width, height) = size;
-                    let rgb =
-                        render_scene_rgb_at(&worker_doc, time, width, height, &worker_cancel)?;
+                    let pixels = if worker_doc.transparent_background {
+                        ViewportPixels::TransparentRgba(render_scene_rgba(
+                            &worker_doc,
+                            width,
+                            height,
+                            &worker_cancel,
+                        )?)
+                    } else {
+                        ViewportPixels::OpaqueRgb(render_scene_rgb_at(
+                            &worker_doc,
+                            time,
+                            width,
+                            height,
+                            &worker_cancel,
+                        )?)
+                    };
                     let projected_joint = joint.and_then(|target| {
                         project_rig_joint_axes(
                             &worker_doc,
@@ -936,7 +1033,7 @@ impl Studio {
                         .flatten()
                     });
                     Ok(ViewportFrame {
-                        rgb,
+                        pixels,
                         projected_joint,
                     })
                 })();
@@ -1044,6 +1141,11 @@ impl Studio {
             .scenes3d
             .iter()
             .any(|(id, scene)| *id != edit.before.id && !scene.mesh_materials.is_empty());
+        let other_transparent = self
+            .cut
+            .scenes3d
+            .iter()
+            .any(|(id, doc)| *id != edit.before.id && doc.transparent_background);
         let importing = self.scene22.mesh_busy();
         let import_cancelled = self
             .scene22
@@ -1056,14 +1158,31 @@ impl Studio {
             .stroke(Stroke::new(1.0_f32, design::LINE))
             .corner_radius(6_u8)
             .inner_margin(16);
+        let mut alpha_changed = false;
         let response = egui::Modal::new(egui::Id::new(WINDOW))
             .backdrop_color(C::from_black_alpha(156))
             .frame(popup)
             .show(ctx, |ui| {
                 ui.set_width(width);
-                form(
+                let edit = self.scene22.edit.as_mut().expect("shown scene");
+                // Only the new static alpha workflow follows live property edits.
+                // The old opaque and animated editor keeps its original refresh policy.
+                let alpha_before = edit.draft.transparent_background;
+                // No SceneDocument/Arc-map allocation on idle or pointer hover.
+                // Explicit Add/Remove/Import/Seek use their own refresh paths.
+                let editing_input = ui.input(|input| {
+                    input.pointer.any_down()
+                        || input.events.iter().any(|event| {
+                            !matches!(
+                                event,
+                                egui::Event::PointerMoved(_) | egui::Event::MouseMoved(_)
+                            )
+                        })
+                });
+                let prior = (alpha_before && editing_input).then(|| edit.draft.clone());
+                let action = form(
                     ui,
-                    self.scene22.edit.as_mut().expect("shown scene"),
+                    edit,
                     &choices,
                     busy,
                     project_has_rigs,
@@ -1072,11 +1191,18 @@ impl Studio {
                     other_rotations,
                     project_has_materials,
                     other_materials,
+                    other_transparent,
                     importing,
                     import_cancelled,
                     height,
                     raster,
-                )
+                );
+                alpha_changed = alpha_before != edit.draft.transparent_background
+                    || prior.as_ref().is_some_and(|doc| *doc != edit.draft);
+                if alpha_changed {
+                    edit.seek(edit.time);
+                }
+                action
             });
         let close = response.should_close();
         let shortcut = !importing
@@ -1087,12 +1213,20 @@ impl Studio {
                     egui::Key::G,
                 ))
             });
-        if let Some(action) = response
-            .inner
+        // A coalesced Escape/backdrop and Apply must not save the alpha draft.
+        // This priority is limited to the new workflow, not legacy opaque UI.
+        let alpha_edit = self.scene22.edit.as_ref().is_some_and(Session::alpha_edit);
+        if let Some(action) = (close && alpha_edit)
+            .then_some(Action::Close)
+            .or(response.inner)
             .or_else(|| close.then_some(Action::Close))
             .or_else(|| shortcut.then_some(Action::PickMesh))
         {
             self.scene_action(ctx, action);
+            ctx.request_repaint();
+        }
+        if alpha_changed {
+            self.scene_preview_tick(ctx);
             ctx.request_repaint();
         }
     }
@@ -1222,6 +1356,8 @@ impl Studio {
                 if let Some(edit) = &mut self.scene22.edit {
                     if let Err(error) = edit.add(shape) {
                         edit.note(format!("{error:#}"), true);
+                    } else if edit.draft.transparent_background {
+                        edit.seek(edit.time);
                     }
                 }
             }
@@ -1257,7 +1393,8 @@ impl Studio {
                 let Some(edit) = &self.scene22.edit else {
                     return;
                 };
-                if !edit.dirty() || self.scene_busy() {
+                let raster = viewport_size(self.cut.base.width, self.cut.base.height);
+                if !edit.can_apply(self.scene_busy(), raster) {
                     return;
                 }
                 let id = edit.before.id;
@@ -1659,6 +1796,7 @@ fn form(
     other_rotations: bool,
     project_has_materials: bool,
     other_materials: bool,
+    other_transparent: bool,
     importing: bool,
     import_cancelled: bool,
     height: f32,
@@ -1666,6 +1804,7 @@ fn form(
 ) -> Option<Action> {
     let mut action = None;
     let dirty = edit.dirty();
+    let saves_transparency = other_transparent || edit.draft.transparent_background;
     let saves_rotations = other_rotations || !edit.draft.mesh_rig_rotations.is_empty();
     let saves_materials = other_materials || !edit.draft.mesh_materials.is_empty();
     let new_material = edit
@@ -1681,7 +1820,9 @@ fn form(
                 .color(design::TEXT),
         );
         ui.label(Rich::new("S1 / CPU").small().strong().color(TINT));
-        if saves_materials {
+        if saves_transparency {
+            ui.label(Rich::new("Формат v59").small().strong().color(design::MINT));
+        } else if saves_materials {
             ui.label(Rich::new("Формат v24").small().strong().color(design::MINT));
         }
         ui.separator();
@@ -1744,7 +1885,9 @@ fn form(
         .keys()
         .any(|id| !edit.before.mesh_assets.contains_key(id))
     {
-        let version = if saves_materials {
+        let version = if saves_transparency {
+            59
+        } else if saves_materials {
             24
         } else if saves_rotations {
             23
@@ -1775,14 +1918,16 @@ fn form(
             .strong()
             .color(design::TITLE),
         );
-        if new_material && !project_has_materials {
+        if new_material && !project_has_materials && !saves_transparency {
             weak(ui, "Формат v24 сохраняет текстуру вместе с ключами костей. Старые Kadrs не откроют файл. После сохранения GLB и PNG не нужны.");
         } else {
             weak(ui, format!("Старые версии Kadrs не откроют файл v{version}. После применения и сохранения исходный GLB не требуется."));
         }
     }
     if !edit.draft.mesh_rig_rotations.is_empty() && edit.before.mesh_rig_rotations.is_empty() {
-        let warning = if saves_materials {
+        let warning = if saves_transparency {
+            "Ключи вращения в черновике · проект сохраняется в v59 из-за прозрачной сцены."
+        } else if saves_materials {
             "Ключи вращения в черновике · формат v24 из-за встроенных текстур."
         } else if project_has_rotations {
             "Ключи вращения в черновике · проект остаётся в формате v23."
@@ -1791,7 +1936,9 @@ fn form(
         };
         ui.label(Rich::new(warning).small().strong().color(design::TITLE));
     } else if !edit.draft.mesh_rig_offsets.is_empty() && edit.before.mesh_rig_offsets.is_empty() {
-        let warning = if saves_materials {
+        let warning = if saves_transparency {
+            "Ключи смещения в черновике · проект сохраняется в v59 из-за прозрачной сцены."
+        } else if saves_materials {
             "Ключи смещения в черновике · формат v24 из-за встроенных текстур."
         } else if saves_rotations {
             "Ключи смещения в черновике · проект сохраняется в формате v23."
@@ -1805,7 +1952,9 @@ fn form(
     if project_has_rotations && !saves_rotations {
         weak(
             ui,
-            if saves_materials {
+            if saves_transparency {
+                "Последний ключ вращения удалён в черновике. Прозрачная сцена сохраняет формат v59."
+            } else if saves_materials {
                 "Последний ключ вращения удалён в черновике. Формат v24 сохраняется из-за встроенных текстур."
             } else {
                 "Последний ключ вращения удалён в черновике. После применения для сохранения больше не потребуется v23."
@@ -1914,7 +2063,7 @@ fn form(
             action = Some(Action::Render);
         }
         if ui
-            .add_enabled(!busy && edit.dirty(), main_button("Применить сцену"))
+            .add_enabled(edit.can_apply(busy, raster), main_button("Применить сцену"))
             .clicked()
         {
             action = Some(Action::Apply);
@@ -1962,21 +2111,20 @@ fn viewer(ui: &mut egui::Ui, edit: &Session, height: f32, raster: (u32, u32)) {
     let (rect, _) = ui.allocate_exact_size(dim, Sense::hover());
     let p = ui.painter_at(rect);
     p.rect_filled(rect, 4.0, design::MONITOR);
-    if let Some(image) = &edit.image {
+    if let Some(image) = edit.camera_image(raster) {
         let native = image.texture.size_vec2();
         let scale = (rect.width() / native.x).min(rect.height() / native.y);
         let view = Rect::from_center_size(rect.center(), native * scale);
+        if image.scene.transparent_background {
+            paint_scene_checker(&p, view);
+        }
         p.image(
             image.texture.id(),
             view,
             Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
             C::WHITE,
         );
-        if image.scene == edit.draft
-            && image.time == edit.time
-            && image.size == raster
-            && image.joint == edit.preview_joint()
-        {
+        if image.is_current(edit, raster) {
             if let (Some(target), Some(([u, v], endpoints))) = (image.joint, image.projected_joint)
             {
                 let map =
@@ -2039,6 +2187,28 @@ fn viewer(ui: &mut egui::Ui, edit: &Session, height: f32, raster: (u32, u32)) {
             design::MUTED,
         );
     }
+}
+
+// This painter is private to the camera viewport. The checkerboard neither
+// touches the raytraced RGBA data nor enters Program, drafts or exported files.
+fn paint_scene_checker(painter: &egui::Painter, view: Rect) {
+    if !view.is_positive() || !view.is_finite() {
+        return;
+    }
+    const TILE: f32 = 12.0;
+    let painter = painter.with_clip_rect(view);
+    painter.rect_filled(view, 0.0, C::from_rgb(39, 49, 64));
+    let rows = (view.height() / TILE).ceil() as usize;
+    let cols = (view.width() / TILE).ceil() as usize;
+    let mut squares = egui::Mesh::default();
+    for row in 0..rows {
+        for col in ((row + 1) % 2..cols).step_by(2) {
+            let min = view.min + egui::vec2(col as f32 * TILE, row as f32 * TILE);
+            let rect = Rect::from_min_size(min, egui::vec2(TILE, TILE)).intersect(view);
+            squares.add_colored_rect(rect, C::from_rgb(67, 82, 102));
+        }
+    }
+    painter.add(egui::Shape::mesh(squares));
 }
 
 fn transport(ui: &mut egui::Ui, edit: &mut Session) -> Option<Action> {
@@ -2256,6 +2426,25 @@ fn keys_form(ui: &mut egui::Ui, edit: &mut Session) -> Option<Action> {
     action
 }
 
+fn scene_background_option(ui: &mut egui::Ui, edit: &mut Session) -> egui::Response {
+    let mut transparent = edit.draft.transparent_background;
+    let response = ui
+        .add_enabled(
+            transparent || edit.draft.supports_transparent_background(),
+            egui::Checkbox::new(&mut transparent, "Прозрачный фон"),
+        )
+        .on_hover_text("Только фон камеры. Объекты, включая плоскость, остаются непрозрачными.")
+        .on_disabled_hover_text(
+            "Только статичные сцены без ключей камеры и объектов и без скелета.",
+        );
+    if response.changed() {
+        if let Err(error) = edit.set_transparent_background(transparent) {
+            edit.note(format!("{error:#}"), true);
+        }
+    }
+    response
+}
+
 fn properties(ui: &mut egui::Ui, edit: &mut Session) -> Option<Action> {
     let mut action = None;
     ui.label(Rich::new("Сцена").strong().color(TINT));
@@ -2275,8 +2464,24 @@ fn properties(ui: &mut egui::Ui, edit: &mut Session) -> Option<Action> {
                 .speed(5.0),
         );
         ui.label("Фон");
-        ui.color_edit_button_srgb(&mut edit.draft.background);
+        if edit.draft.transparent_background {
+            ui.add_enabled_ui(false, |ui| {
+                ui.color_edit_button_srgb(&mut edit.draft.background)
+                    .on_disabled_hover_text("Цвет сохраняется для непрозрачного фона.");
+            });
+        } else {
+            ui.color_edit_button_srgb(&mut edit.draft.background);
+        }
     });
+    scene_background_option(ui, edit);
+    if edit.draft.transparent_background {
+        weak(ui, "Объекты остаются непрозрачными. Шахматка — только здесь; в Program видны нижние дорожки.");
+    } else if !edit.draft.supports_transparent_background() {
+        weak(
+            ui,
+            "Прозрачный фон недоступен: в сцене есть ключи или скелет.",
+        );
+    }
     if min_duration > 1 {
         weak(
             ui,
@@ -2315,6 +2520,9 @@ fn properties(ui: &mut egui::Ui, edit: &mut Session) -> Option<Action> {
         }
     });
     match edit.panel {
+        Panel::Keys if edit.draft.transparent_background => {
+            weak(ui, "Чтобы редактировать ключи, выключите прозрачный фон.");
+        }
         Panel::Keys => return keys_form(ui, edit),
         Panel::Bones => bones_form(ui, edit),
         Panel::Material => material_form(ui, edit),
@@ -3513,6 +3721,156 @@ mod tests {
         assert!(edit.set_material_gain(facts.asset, 200)?);
         assert!(edit.set_material_gain(facts.asset, 100)?);
         assert!(!edit.dirty());
+        Ok(())
+    }
+
+    #[test]
+    fn transparent_draft_preserves_rgb_and_keeps_animation_and_dormant_rigs_intact() -> Result<()> {
+        let mut baseline = SceneDocument::default();
+        baseline.background = [183, 28, 149];
+        let mut edit = Session::new(baseline.clone(), 150, SceneTime::at_us(540_007));
+        assert!(!edit.set_transparent_background(false)?);
+        assert!(!edit.refresh && !edit.dirty());
+        assert!(edit.set_transparent_background(true)?);
+        assert!(edit.draft.transparent_background && edit.refresh && edit.dirty());
+        assert_eq!(edit.before, baseline);
+        assert_eq!(edit.draft.background, [183, 28, 149]);
+        assert_eq!(edit.time, SceneTime::at_us(540_007));
+        assert!(!edit.can_apply(false, PREVIEW_SIZE));
+        assert!(edit.set_transparent_background(false)?);
+        assert_eq!(edit.draft, baseline);
+
+        let mut keyed = baseline.clone();
+        keyed.animation.camera.push(SceneCameraKey {
+            ms: 0,
+            value: keyed.camera,
+        });
+        let mut edit = Session::new(keyed.clone(), 150, SceneTime::at_ms(0));
+        assert!(edit.set_transparent_background(true).is_err());
+        assert_eq!(edit.draft, keyed);
+        assert!(!edit.refresh);
+
+        let mut asset = imported_triangle(900_000);
+        asset.rig.as_mut().expect("rig").animation.clear();
+        let (mut rigged, _, _) = with_imported_glb(&baseline, asset, "Dormant")?;
+        rigged.objects.clear();
+        assert!(!rigged.mesh_rigs.is_empty());
+        let mut edit = Session::new(rigged.clone(), 150, SceneTime::at_ms(0));
+        assert!(edit.set_transparent_background(true).is_err());
+        assert_eq!(edit.draft, rigged);
+        Ok(())
+    }
+
+    #[test]
+    fn real_scene_checkbox_can_opt_out_after_key_attempt_without_committing_the_draft() -> Result<()>
+    {
+        let baseline = SceneDocument::default();
+        let mut edit = Session::new(baseline.clone(), 0, SceneTime::at_ms(0));
+        edit.set_transparent_background(true)?;
+        edit.key_draft = Some(KeyDraft {
+            target: KeyTarget::Camera,
+            old_ms: None,
+            ms: 0,
+            pose: Pose::Camera(baseline.camera),
+        });
+        assert!(edit.store_key().is_err());
+        assert!(edit.draft.transparent_background && edit.draft.animation.is_empty());
+        let ctx = egui::Context::default();
+        let mut run = |events| {
+            let mut observed = None;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(320.0, 144.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let r = scene_background_option(ui, &mut edit);
+                        observed = Some((r.rect, r.enabled()));
+                    });
+                },
+            );
+            observed.expect("checkbox visible")
+        };
+        let (rect, enabled) = run(Vec::new());
+        assert!(enabled);
+        let pos = rect.center();
+        for pressed in [true, false] {
+            run(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+        assert!(!edit.draft.transparent_background);
+        assert_eq!(edit.before, baseline);
+        assert_eq!(edit.draft, baseline);
+        assert!(edit.refresh && !edit.dirty());
+        Ok(())
+    }
+
+    #[test]
+    fn transparent_texture_and_apply_require_the_current_raster_and_draft() -> Result<()> {
+        let size = (2, 1);
+        let mut edit = Session::new(SceneDocument::default(), 0, SceneTime::at_ms(0));
+        let ctx = egui::Context::default();
+        let rgb = ViewportPixels::OpaqueRgb(vec![31, 57, 89, 228, 111, 30]);
+        let rgba = ViewportPixels::TransparentRgba(vec![0, 0, 0, 0, 228, 111, 30, 255]);
+        assert!(ViewportPixels::OpaqueRgb(vec![0; 6])
+            .into_image(size, true)
+            .is_none());
+        assert!(ViewportPixels::TransparentRgba(vec![0; 8])
+            .into_image(size, false)
+            .is_none());
+        assert!(ViewportPixels::TransparentRgba(vec![0; 7])
+            .into_image(size, true)
+            .is_none());
+        let rgb = rgb.into_image(size, false).expect("legacy RGB");
+        let rgba = rgba.into_image(size, true).expect("new RGBA");
+        assert_eq!(
+            rgb.pixels,
+            [C::from_rgb(31, 57, 89), C::from_rgb(228, 111, 30)]
+        );
+        assert_eq!(rgba.pixels, [C::TRANSPARENT, C::from_rgb(228, 111, 30)]);
+        let make_frame = |edit: &Session, pixels| Painted {
+            scene: edit.draft.clone(),
+            time: edit.time,
+            size,
+            texture: ctx.load_texture("test-scene", pixels, egui::TextureOptions::LINEAR),
+            joint: None,
+            projected_joint: None,
+        };
+        edit.image = Some(make_frame(&edit, rgb.clone()));
+        assert!(edit.camera_image(size).is_some());
+        edit.set_transparent_background(true)?;
+        assert!(edit.camera_image(size).is_none());
+        assert!(!edit.can_apply(false, size));
+        edit.image = Some(make_frame(&edit, rgba.clone()));
+        assert!(edit.camera_image(size).is_some());
+        assert!(edit.can_apply(false, size));
+        assert!(!edit.can_apply(true, size));
+        assert!(!edit.can_apply(false, (4, 2)));
+        edit.seek(SceneTime::at_ms(17));
+        assert!(edit.camera_image(size).is_none());
+        assert!(!edit.can_apply(false, size));
+        edit.image = Some(make_frame(&edit, rgba));
+        edit.set_transparent_background(false)?;
+        edit.draft.background = [5, 6, 7];
+        assert!(edit.camera_image(size).is_none());
+        assert!(!edit.can_apply(false, size));
+        edit.image = Some(make_frame(&edit, rgb));
+        assert!(edit.can_apply(false, size));
+        // Ordinary opaque draft/apply route still never needs a live texture.
+        edit.image = None;
+        assert!(edit.can_apply(false, size));
         Ok(())
     }
 
