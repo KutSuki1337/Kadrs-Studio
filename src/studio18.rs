@@ -4,16 +4,19 @@ use super::*;
 use kadrs::branches_compare::{MergeChoice, MergeKey, MergeRow, MergeStatus};
 use kadrs::{
     branches::{
-        BranchStore, Merged, PreparedEchoEndMerge, PreparedMerge, PreparedNativeSlipMerge,
+        BranchStore, Merged, PreparedEchoEndMerge, PreparedImpactXMerge, PreparedMerge, PreparedNativeSlipMerge,
         PreparedWeightModeMerge, Revision, RevisionId, RevisionRow, MAX_NAME_CHARS,
     },
     branches_echo_end::{echo_end_target, EchoEndChoice, EchoEndReview},
     branches_echo_end_source::{verify_echo_end_source, EchoEndSourceWitness},
+    branches_impact_x::{impact_x_target, ImpactXChoice},
+    branches_impact_x_source::{verify_impact_x_source, ImpactXSourceWitness},
     branches_native_slip::{NativeSlipChoice, NativeSlipReview},
     branches_native_slip_source::{verify_native_branch_slip_source, NativeSlipSourceWitness},
     branches_weight_mode::{WeightModeChoice, WeightModeReview},
     branches_weight_mode_source::{verify_weight_mode_sources, WeightModeSourceWitness},
     foundation::graph::WeightCombineOp,
+    impact_preview::ImpactAbFrame,
     native_v1::NativeSpan,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -43,6 +46,7 @@ enum MergeMode {
     NativeSlip,
     WeightMode,
     EchoEnd,
+    ImpactX,
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -92,6 +96,12 @@ pub(super) struct BranchMergeUi {
     echo_choice: Option<EchoEndChoice>,
     echo_parent: Option<RevisionId>,
     echo_name: String,
+    x_current: Option<RevisionId>,
+    x_incoming: Option<RevisionId>,
+    x_review: Option<XReview>,
+    x_choice: Option<ImpactXChoice>,
+    x_parent: Option<RevisionId>,
+    x_name: String,
     selected: BTreeSet<usize>,
     decisions: BTreeMap<usize, MergeChoice>,
     confirm: bool,
@@ -112,10 +122,29 @@ impl BranchMergeUi {
         self.weight_choice = None;
         self.echo_review = None;
         self.echo_choice = None;
+        self.x_review = None;
+        self.x_choice = None;
         self.selected.clear();
         self.decisions.clear();
         self.confirm = false;
         self.notice = None;
+    }
+
+    fn after_mode_choice(&mut self, previous: MergeMode) {
+        if self.mode == previous {
+            return;
+        }
+        if previous == MergeMode::ImpactX {
+            if let Some(flag) = self
+                .job
+                .as_ref()
+                .filter(|job| matches!(job.stage, Stage::XRead))
+                .and_then(|job| job.cancel.as_ref())
+            {
+                flag.store(true, Ordering::Release);
+            }
+        }
+        self.clear_review();
     }
 
     fn message(&mut self, message: impl Into<String>, error: bool) {
@@ -144,6 +173,11 @@ impl BranchMergeUi {
                 .is_some_and(|(review, choice)| {
                     weight_choice_allowed(review.checked.prepared.review().can_take(), choice)
                 }),
+            MergeMode::ImpactX => self
+                .x_review
+                .as_ref()
+                .zip(self.x_choice)
+                .is_some_and(|(review, choice)| impact_x_choice_allowed(review.can_take(), choice)),
             MergeMode::EchoEnd => {
                 self.echo_review
                     .as_ref()
@@ -202,6 +236,15 @@ impl BranchMergeUi {
     fn echo_pair(&self, clip: Option<u64>) -> Option<EchoPair> {
         let (clip, current, incoming) = (clip?, self.echo_current?, self.echo_incoming?);
         (current != incoming).then_some(EchoPair {
+            clip,
+            current,
+            incoming,
+        })
+    }
+
+    fn x_pair(&self, clip: Option<u64>) -> Option<XPair> {
+        let (clip, current, incoming) = (clip?, self.x_current?, self.x_incoming?);
+        (current != incoming).then_some(XPair {
             clip,
             current,
             incoming,
@@ -268,6 +311,72 @@ fn echo_choice_allowed(can_take: bool, choice: EchoEndChoice) -> bool {
     matches!(choice, EchoEndChoice::KeepCurrent) || can_take
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct XPair {
+    clip: u64,
+    current: RevisionId,
+    incoming: RevisionId,
+}
+struct XChecked {
+    prepared: PreparedImpactXMerge,
+    witness: ImpactXSourceWitness,
+}
+struct XReview {
+    stamp: Arc<Stamp>,
+    pair: XPair,
+    checked: Arc<XChecked>,
+    pictures: Option<XPictures>,
+}
+impl XReview {
+    fn can_take(&self) -> bool {
+        self.checked.prepared.review().can_take()
+            && self.checked.witness.frame().is_some()
+            && self.pictures.is_some()
+    }
+}
+fn impact_x_choice_allowed(can_take: bool, choice: ImpactXChoice) -> bool {
+    matches!(choice, ImpactXChoice::KeepCurrent) || can_take
+}
+
+struct XPictures {
+    ordinal: u64,
+    fps: u32,
+    current: egui::TextureHandle,
+    incoming: egui::TextureHandle,
+    same_pixels: bool,
+}
+impl XPictures {
+    fn from_ab(ctx: &egui::Context, frame: &ImpactAbFrame, expected_fps: u32) -> Result<Self> {
+        let (w, h) = (frame.width as usize, frame.height as usize);
+        let bytes = w
+            .checked_mul(h)
+            .and_then(|n| n.checked_mul(4))
+            .context("Impact X A/B raster overflow")?;
+        anyhow::ensure!(
+            w > 0
+                && h > 0
+                && frame.fps == expected_fps
+                && frame.before.len() == bytes
+                && frame.after.len() == bytes,
+            "Incomplete Impact X A/B frame"
+        );
+        let upload = |name, rgba: &[u8]| {
+            ctx.load_texture(
+                name,
+                egui::ColorImage::from_rgba_unmultiplied([w, h], rgba),
+                egui::TextureOptions::LINEAR,
+            )
+        };
+        Ok(Self {
+            ordinal: frame.frame,
+            fps: frame.fps,
+            current: upload("Branch Impact X current", &frame.before),
+            incoming: upload("Branch Impact X incoming", &frame.after),
+            same_pixels: frame.before == frame.after,
+        })
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Stage {
     Read,
@@ -279,6 +388,9 @@ enum Stage {
     EchoRead,
     EchoCommit,
     EchoSave,
+    XRead,
+    XCommit,
+    XSave,
 }
 struct Pending {
     stage: Stage,
@@ -294,6 +406,14 @@ enum Reply {
         Arc<Stamp>,
         NativePair,
         NativeSlipChoice,
+        Result<Option<MergeAndList>>,
+    ),
+    XSaved(Arc<Stamp>, Result<(Revision, Result<Vec<RevisionRow>>)>),
+    XPrepared(Arc<Stamp>, XPair, Result<XChecked>),
+    XCommitted(
+        Arc<Stamp>,
+        XPair,
+        ImpactXChoice,
         Result<Option<MergeAndList>>,
     ),
     EchoSaved(Arc<Stamp>, Result<(Revision, Result<Vec<RevisionRow>>)>),
@@ -323,6 +443,7 @@ enum Action {
     Commit,
     CancelProof,
     SaveEchoChild,
+    SaveXChild,
 }
 fn row_enabled(based: bool, row: &MergeRow) -> bool {
     based
@@ -407,6 +528,9 @@ impl Studio {
                         | Stage::EchoRead
                         | Stage::EchoCommit
                         | Stage::EchoSave
+                        | Stage::XRead
+                        | Stage::XCommit
+                        | Stage::XSave
                 )
             })
     }
@@ -417,7 +541,7 @@ impl Studio {
         };
         if matches!(
             stage,
-            Stage::NativeRead | Stage::WeightRead | Stage::EchoRead
+            Stage::NativeRead | Stage::WeightRead | Stage::EchoRead | Stage::XRead
         ) && (self.closing
             || self.exiting
             || self.pending.is_some()
@@ -430,7 +554,7 @@ impl Studio {
             // must be reconciled under the ordinary stale checks.
             self.branch_cancel_proof(true);
         }
-        self.branch_merge_poll();
+        self.branch_merge_poll(ctx);
         if self.branch_special_pending().is_some() {
             ctx.request_repaint_after(Duration::from_millis(40));
         }
@@ -438,7 +562,7 @@ impl Studio {
 
     pub(super) fn branch_merge_window(&mut self, ctx: &egui::Context) {
         if self.branch_special_pending().is_none() {
-            self.branch_merge_poll();
+            self.branch_merge_poll(ctx);
         }
         if !self.merge18.open {
             return;
@@ -456,6 +580,17 @@ impl Studio {
         } else {
             Err(String::new())
         };
+        let x_target = if self.merge18.mode == MergeMode::ImpactX {
+            self.selected_impact_x_clip()
+                .map_err(|error| format!("{error:#}"))
+        } else {
+            Err(String::new())
+        };
+        if let Some(review) = &self.merge18.x_review {
+            if !self.impact_x_context_matches(&review.stamp, review.pair) {
+                self.branch_merge_stale();
+            }
+        }
         if let Some(review) = &self.merge18.echo_review {
             if !self.echo_context_matches(&review.stamp, review.pair) {
                 self.branch_merge_stale();
@@ -490,6 +625,7 @@ impl Studio {
                     native_target,
                     &weight_target,
                     &echo_target,
+                    &x_target,
                 )
             });
         let close = response.should_close();
@@ -512,6 +648,14 @@ impl Studio {
                 self.branch_cancel_proof(matches!(action, Action::Close));
             }
             return;
+        }
+        if self.merge18.mode == MergeMode::ImpactX {
+            match action {
+                Action::Prepare => return self.branch_x_prepare(ctx),
+                Action::Commit => return self.branch_x_commit(ctx),
+                Action::SaveXChild => return self.branch_x_save_child(ctx),
+                _ => {}
+            }
         }
         if self.merge18.mode == MergeMode::EchoEnd {
             match action {
@@ -555,7 +699,7 @@ impl Studio {
             }
             Action::Confirm => self.merge18.confirm = self.merge18.can_commit(),
             Action::CancelConfirm => self.merge18.confirm = false,
-            Action::CancelProof | Action::SaveEchoChild => {}
+            Action::CancelProof | Action::SaveEchoChild | Action::SaveXChild => {}
             Action::Reject => {
                 self.merge18.clear_review();
                 self.merge18.message(
@@ -606,7 +750,10 @@ impl Studio {
                         }
                         PrepareMode::Siblings(current, incoming)
                     }
-                    MergeMode::NativeSlip | MergeMode::WeightMode | MergeMode::EchoEnd => return,
+                    MergeMode::NativeSlip
+                    | MergeMode::WeightMode
+                    | MergeMode::EchoEnd
+                    | MergeMode::ImpactX => return,
                 };
                 self.merge18.clear_review();
                 let stamp = Arc::new(Stamp {
@@ -656,7 +803,10 @@ impl Studio {
                         }
                         (SelectionPlan::Siblings(choices), summary.take)
                     }
-                    MergeMode::NativeSlip | MergeMode::WeightMode | MergeMode::EchoEnd => return,
+                    MergeMode::NativeSlip
+                    | MergeMode::WeightMode
+                    | MergeMode::EchoEnd
+                    | MergeMode::ImpactX => return,
                 };
                 if !review
                     .stamp
@@ -1297,6 +1447,339 @@ impl Studio {
         self.note(message);
     }
 
+    fn selected_impact_x_clip(&self) -> Result<u64> {
+        let lang = self.merge18.lang;
+        let Some(Selection::Video(id)) = self.choice else {
+            bail!(
+                "{}",
+                lang.t(
+                    "Выберите клип V1 с установленным смещением X.",
+                    "Select a V1 clip with Impact X already assigned."
+                )
+            );
+        };
+        if self.cut.track_locks.v1_edit || !self.cut.track_locks.video_edit.is_empty() {
+            bail!(
+                "{}",
+                lang.t(
+                    "Снимите блокировку видеодорожек.",
+                    "Unlock the video tracks first."
+                )
+            );
+        }
+        // Cheap paint-only hint. The worker checks the whole model, canonical
+        // bytes, sealed siblings and actual source separately.
+        if !matches!(self.cut.base.clips.as_slice(), [clip] if clip.id == id)
+            || self.cut.native_v1.is_some()
+            || self.cut.impact_x_displacement.is_none()
+            || !matches!(self.cut.base.fps, 24 | 60 | 120)
+        {
+            bail!(
+                "{}",
+                lang.t(
+                    "Нужен один обычный клип V1 с установленным Impact X.",
+                    "One ordinary V1 clip with an existing Impact X binding is required."
+                )
+            );
+        }
+        Ok(id)
+    }
+
+    fn branch_x_save_child(&mut self, ctx: &egui::Context) {
+        if self.closing
+            || self.exiting
+            || self.pending.is_some()
+            || self.progress.is_some()
+            || self.recovery_blocks_editor()
+        {
+            return;
+        }
+        let (Some(path), Some(parent), Ok(clip)) = (
+            self.file.clone(),
+            self.merge18.x_parent,
+            self.selected_impact_x_clip(),
+        ) else {
+            return;
+        };
+        let name = self.merge18.x_name.trim().to_owned();
+        if name.is_empty()
+            || !self
+                .merge18
+                .revisions
+                .iter()
+                .any(|r| r.id == parent && r.parent.is_none())
+        {
+            return;
+        }
+        self.merge18.clear_review();
+        if let Err(error) = super::studio11::bounded_branch_snapshot(&self.cut) {
+            self.merge18.message(format!("{error:#}"), true);
+            return;
+        }
+        let stamp = Arc::new(Stamp {
+            path,
+            rev: self.rev,
+            cut: Arc::new(self.cut.clone()),
+        });
+        self.branch_merge_launch(ctx, Stage::XSave, None, move || {
+            let result = impact_x_target(&stamp.cut, clip)
+                .and_then(|_| BranchStore::for_project(&stamp.path))
+                .and_then(|store| {
+                    store
+                        .snapshot_impact_x_child(&name, &stamp.cut, parent, clip)
+                        .map(|child| (child, store.list()))
+                });
+            Reply::XSaved(stamp, result)
+        });
+    }
+
+    fn impact_x_context_matches(&self, stamp: &Stamp, pair: XPair) -> bool {
+        self.merge18.open
+            && self.merge18.mode == MergeMode::ImpactX
+            && matches!(self.choice, Some(Selection::Video(clip)) if clip == pair.clip)
+            && self.merge18.x_pair(Some(pair.clip)) == Some(pair)
+            && self.file.as_deref().map(Path::as_os_str) == Some(stamp.path.as_os_str())
+            && self.rev == stamp.rev
+    }
+
+    fn branch_x_prepare(&mut self, ctx: &egui::Context) {
+        if self.closing
+            || self.exiting
+            || self.pending.is_some()
+            || self.progress.is_some()
+            || self.recovery_blocks_editor()
+        {
+            return;
+        }
+        let Some(path) = self.file.clone() else {
+            return;
+        };
+        let tools = match self.tools() {
+            Ok(tools) => tools,
+            Err(error) => {
+                self.merge18.message(format!("{error:#}"), true);
+                return;
+            }
+        };
+        let target = self.selected_impact_x_clip();
+        let Some(pair) = self.merge18.x_pair(target.ok()) else {
+            return;
+        };
+        let lang = self.merge18.lang;
+        self.merge18.clear_review();
+        if let Err(error) = super::studio11::bounded_branch_snapshot(&self.cut) {
+            self.merge18.message(
+                format!(
+                    "{}: {error:#}",
+                    lang.t(
+                        "Не удалось подготовить сравнение",
+                        "Could not prepare comparison"
+                    )
+                ),
+                true,
+            );
+            return;
+        }
+        let stamp = Arc::new(Stamp {
+            path,
+            rev: self.rev,
+            cut: Arc::new(self.cut.clone()),
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        let work_cancel = cancel.clone();
+        if let Some(token) = &self.draft_cancel {
+            token.store(true, Ordering::Release);
+        }
+        let gate = self.render_gate.clone();
+        self.branch_merge_launch(ctx, Stage::XRead, Some(cancel), move || {
+            let result = (|| {
+                if work_cancel.load(Ordering::Relaxed) {
+                    bail!("Проверка Impact X отменена");
+                }
+                impact_x_target(&stamp.cut, pair.clip)?;
+                let store = BranchStore::for_project(&stamp.path)?;
+                let prepared = store.prepare_impact_x_sibling(
+                    pair.current,
+                    pair.incoming,
+                    &stamp.cut,
+                    pair.clip,
+                )?;
+                let _gate = impact_x_render_gate(&gate, &work_cancel)?;
+                let witness =
+                    verify_impact_x_source(&tools, prepared.review(), &stamp.cut, &work_cancel)?;
+                Ok(XChecked { prepared, witness })
+            })();
+            Reply::XPrepared(stamp, pair, result)
+        });
+    }
+
+    fn branch_x_reviewed(
+        &mut self,
+        ctx: &egui::Context,
+        stamp: Arc<Stamp>,
+        pair: XPair,
+        result: Result<XChecked>,
+    ) {
+        if !self.merge18.open {
+            return;
+        }
+        if !self.impact_x_context_matches(&stamp, pair)
+            || !stamp.matches(self.file.as_deref(), self.rev, &self.cut)
+        {
+            self.branch_merge_stale();
+            return;
+        }
+        let result = result.and_then(|checked| {
+            let pictures = checked
+                .witness
+                .frame()
+                .map(|frame| XPictures::from_ab(ctx, frame, checked.prepared.review().fps()))
+                .transpose()?;
+            Ok(XReview {
+                stamp,
+                pair,
+                checked: Arc::new(checked),
+                pictures,
+            })
+        });
+        match result {
+            Ok(review) => {
+                self.merge18.x_review = Some(review);
+            }
+            Err(error) => {
+                let lang = self.merge18.lang;
+                self.merge18.message(
+                    format!(
+                        "{}: {error:#}",
+                        lang.t("Смещение X не проверено", "Impact X could not be verified")
+                    ),
+                    true,
+                );
+            }
+        }
+    }
+
+    fn branch_x_commit(&mut self, ctx: &egui::Context) {
+        if !self.merge18.confirm
+            || self.closing
+            || self.exiting
+            || self.pending.is_some()
+            || self.progress.is_some()
+            || self.recovery_blocks_editor()
+        {
+            return;
+        }
+        let Some((review, choice)) = self.merge18.x_review.as_ref().zip(self.merge18.x_choice)
+        else {
+            return;
+        };
+        if !self.impact_x_context_matches(&review.stamp, review.pair)
+            || !review
+                .stamp
+                .matches(self.file.as_deref(), self.rev, &self.cut)
+            || self.selected_impact_x_clip().ok() != Some(review.pair.clip)
+        {
+            self.branch_merge_stale();
+            return;
+        }
+        if !impact_x_choice_allowed(review.can_take(), choice) {
+            self.merge18.confirm = false;
+            return;
+        }
+        let stamp = review.stamp.clone();
+        let pair = review.pair;
+        let checked = review.checked.clone();
+        self.merge18.confirm = false;
+        self.merge18.notice = None;
+        self.branch_merge_launch(ctx, Stage::XCommit, None, move || {
+            let result = BranchStore::for_project(&stamp.path).and_then(|store| {
+                store
+                    .commit_impact_x_sibling(
+                        &checked.prepared,
+                        &stamp.cut,
+                        choice,
+                        &checked.witness,
+                    )
+                    .map(|merged| merged.map(|merged| (merged, store.list())))
+            });
+            Reply::XCommitted(stamp, pair, choice, result)
+        });
+    }
+
+    fn branch_x_committed(
+        &mut self,
+        stamp: Arc<Stamp>,
+        pair: XPair,
+        choice: ImpactXChoice,
+        result: Result<Option<MergeAndList>>,
+    ) {
+        if !self.impact_x_context_matches(&stamp, pair)
+            || !stamp.matches(self.file.as_deref(), self.rev, &self.cut)
+        {
+            if let Ok(Some((_, rows))) = result {
+                if self.file.as_deref().map(Path::as_os_str) == Some(stamp.path.as_os_str()) {
+                    self.branch_refresh_after_merge(rows);
+                }
+                if self.merge18.open {
+                    let lang = self.merge18.lang;
+                    self.merge18.clear_review();
+                    self.merge18.message(lang.t(
+                        "Монтаж изменился. Перенос не принят; резервный снимок уже создан.",
+                        "The edit changed. Merge not adopted; a safety revision was already created.",
+                    ), true);
+                }
+            } else if self.merge18.open {
+                self.branch_merge_stale();
+            }
+            return;
+        }
+        let lang = self.merge18.lang;
+        let message = match result {
+            Ok(Some((merged, rows))) => {
+                let safety = merged.safety_revision.id.get();
+                let before = std::mem::replace(&mut self.cut, merged.timeline);
+                push(&mut self.history, before);
+                self.redo.clear();
+                self.invalidate();
+                self.sync_edit();
+                self.branch_refresh_after_merge(rows);
+                self.merge18.revisions = self.branch_merge_revisions();
+                match lang {
+                    Language::Ru => format!("Перенесено только смещение X для V1 #{}. Резервная ревизия #{safety:02}. Файл проекта не сохранён.", pair.clip),
+                    Language::En => format!("Only Impact X for V1 #{} was merged. Safety revision #{safety:02}. Project file not saved.", pair.clip),
+                }
+            }
+            Ok(None) => match choice {
+                ImpactXChoice::KeepCurrent => lang.t(
+                    "Оставлено текущее смещение X. Монтаж, Undo и снимки не изменились.",
+                    "Kept current Impact X. The edit, Undo and snapshots are unchanged.",
+                ),
+                ImpactXChoice::TakeIncoming => lang.t(
+                    "Смещение X не изменилось. Монтаж, Undo и снимки не изменились.",
+                    "Impact X is unchanged. The edit, Undo and snapshots are unchanged.",
+                ),
+            }
+            .to_owned(),
+            Err(error) => {
+                self.merge18.clear_review();
+                self.merge18.message(
+                    format!(
+                        "{}: {error:#}",
+                        lang.t(
+                            "Смещение X не перенесено. Проверьте заново",
+                            "Impact X not merged. Verify again",
+                        )
+                    ),
+                    true,
+                );
+                return;
+            }
+        };
+        self.merge18.clear_review();
+        self.merge18.message(message.clone(), false);
+        self.note(message);
+    }
+
     fn selected_native_slip_clip(&self) -> Option<u64> {
         let Some(Selection::Video(id)) = self.choice else {
             return None;
@@ -1580,7 +2063,7 @@ impl Studio {
         );
     }
 
-    fn branch_merge_poll(&mut self) {
+    fn branch_merge_poll(&mut self, ctx: &egui::Context) {
         let Some(pending) = &self.merge18.job else {
             return;
         };
@@ -1663,6 +2146,41 @@ impl Studio {
             }
             Reply::NativeCommitted(stamp, pair, choice, result) => {
                 self.branch_native_slip_committed(stamp, pair, choice, result);
+            }
+            Reply::XSaved(stamp, result) => {
+                let same_path =
+                    self.file.as_deref().map(Path::as_os_str) == Some(stamp.path.as_os_str());
+                match result {
+                    Ok((child, rows)) if same_path => {
+                        self.branch_refresh_after_merge(rows);
+                        self.merge18.revisions = self.branch_merge_revisions();
+                        self.merge18.x_name.clear();
+                        self.merge18.message(
+                            match lang {
+                                Language::Ru => format!(
+                                    "Сохранена дочерняя ревизия Impact X #{}. Файл проекта не изменён.",
+                                    child.id.get()
+                                ),
+                                Language::En => format!(
+                                    "Impact X child #{} saved. The project file is unchanged.",
+                                    child.id.get()
+                                ),
+                            },
+                            false,
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(error) if self.merge18.open && same_path => {
+                        self.merge18.message(format!("{error:#}"), true)
+                    }
+                    Err(_) => {}
+                }
+            }
+            Reply::XPrepared(stamp, pair, result) => {
+                self.branch_x_reviewed(ctx, stamp, pair, result)
+            }
+            Reply::XCommitted(stamp, pair, choice, result) => {
+                self.branch_x_committed(stamp, pair, choice, result)
             }
             Reply::EchoSaved(stamp, result) => {
                 let same_path =
@@ -1776,6 +2294,7 @@ fn show_merge(
     native_target: Option<u64>,
     weight_target: &Result<u64, String>,
     echo_target: &Result<u64, String>,
+    x_target: &Result<u64, String>,
 ) -> Option<Action> {
     let mut action = None;
     let busy = state.job.is_some();
@@ -1823,11 +2342,14 @@ fn show_merge(
                 MergeMode::EchoEnd,
                 lang.t("Конец эха", "Echo endpoint"),
             );
+            ui.selectable_value(
+                &mut state.mode,
+                MergeMode::ImpactX,
+                lang.t("Смещение X", "Impact X"),
+            );
         });
     });
-    if state.mode != old_mode {
-        state.clear_review();
-    }
+    state.after_mode_choice(old_mode);
     if state.mode == MergeMode::NativeSlip {
         return show_native_slip(ui, state, native_target);
     }
@@ -1836,6 +2358,9 @@ fn show_merge(
     }
     if state.mode == MergeMode::EchoEnd {
         return show_echo_end(ui, state, echo_target);
+    }
+    if state.mode == MergeMode::ImpactX {
+        return show_impact_x_merge(ui, state, x_target);
     }
     let siblings = state.mode == MergeMode::Siblings;
     ui.label(
@@ -1948,7 +2473,10 @@ fn show_merge(
                 | Stage::WeightCommit
                 | Stage::EchoRead
                 | Stage::EchoCommit
-                | Stage::EchoSave => {
+                | Stage::EchoSave
+                | Stage::XRead
+                | Stage::XCommit
+                | Stage::XSave => {
                     unreachable!("Specialized reviews have a separate view")
                 }
             });
@@ -2991,6 +3519,367 @@ fn show_echo_end(
     action
 }
 
+fn impact_x_summary(
+    [base, current, incoming]: [i16; 3],
+    can_take: bool,
+    same_schedule: bool,
+    lang: Language,
+) -> &'static str {
+    if current == incoming {
+        lang.t(
+            "Смещения X совпадают. Перенос не нужен.",
+            "Impact X values match. No merge is needed.",
+        )
+    } else if incoming == base {
+        lang.t(
+            "Входящее смещение не изменилось. Текущее значение не откатывается.",
+            "Incoming did not change X. Current will not be reverted.",
+        )
+    } else if current != base {
+        lang.t(
+            "КОНФЛИКТ: оба значения изменены. Взять входящий нельзя.",
+            "CONFLICT: both values changed. Take incoming is disabled.",
+        )
+    } else if same_schedule {
+        lang.t("На этом холсте оба значения дают один и тот же чётный сдвиг на всех кадрах. Взять входящий нельзя.", "Both values give the same even-pixel shift on every frame of this canvas. Take incoming is disabled.")
+    } else if can_take {
+        lang.t(
+            "Входящий меняет только смещение X. Текущий совпадает с родителем.",
+            "Incoming changes only Impact X. Current matches the parent.",
+        )
+    } else {
+        lang.t(
+            "Нет подтверждённого физического кадра A/B. Взять входящий нельзя.",
+            "No verified physical A/B frame. Take incoming is disabled.",
+        )
+    }
+}
+
+fn show_branches_x_ab(ui: &mut egui::Ui, pictures: &XPictures, lang: Language) {
+    ui.label(
+        Rich::new(format!(
+            "{} #{} · {} fps · {}",
+            lang.t("Program A/B, один кадр", "Program A/B, same frame"),
+            pictures.ordinal,
+            pictures.fps,
+            lang.t("от нуля", "zero-based")
+        ))
+        .monospace()
+        .strong(),
+    );
+    let tile_w = ((ui.available_width() - ui.spacing().item_spacing.x) * 0.5).max(64.0);
+    let tile_h = (ui.ctx().screen_rect().height() * 0.20).clamp(60.0, 172.0);
+    ui.horizontal_top(|ui| {
+        for (label, texture) in [
+            (lang.t("Текущий", "Current"), &pictures.current),
+            (lang.t("Входящий", "Incoming"), &pictures.incoming),
+        ] {
+            ui.vertical(|ui| {
+                ui.label(label);
+                let size = texture.size_vec2();
+                let scale = (tile_w / size.x).min(tile_h / size.y).min(1.0);
+                ui.add(egui::Image::new((texture.id(), size * scale)));
+            });
+        }
+    });
+    if pictures.same_pixels {
+        ui.weak(lang.t(
+            "На этом материале пиксели двух кадров совпали.",
+            "The two pictures have identical pixels on this material.",
+        ));
+    }
+    ui.weak(lang.t(
+        "Сравнение одного кадра без звука.",
+        "Single-frame comparison, no audio.",
+    ));
+}
+
+fn impact_x_render_gate<'a>(
+    gate: &'a Mutex<()>,
+    cancel: &AtomicBool,
+) -> Result<std::sync::MutexGuard<'a, ()>> {
+    loop {
+        anyhow::ensure!(!cancel.load(Ordering::Acquire), "Impact X A/B cancelled");
+        match gate.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(std::sync::TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(12)),
+            Err(std::sync::TryLockError::Poisoned(_)) => bail!("Impact X renderer unavailable"),
+        }
+    }
+}
+
+fn show_impact_x_merge(
+    ui: &mut egui::Ui,
+    state: &mut BranchMergeUi,
+    target: &Result<u64, String>,
+) -> Option<Action> {
+    let lang = state.lang;
+    let busy = state.job.is_some();
+    let mut action = None;
+    ui.weak(lang.t(
+        "Два сохранённых дочерних снимка одного родителя. Переносится только знаковое смещение Impact X того же маркера. Снятие X и смена маркера здесь недоступны.",
+        "Two saved children of one parent. Merge only the signed Impact X value of the same marker. Clearing X and rebinding are not supported here.",
+    ));
+    match target {
+        Ok(id) => {
+            ui.label(Rich::new(format!("V1 #{id}")).strong().color(design::MINT));
+        }
+        Err(reason) => {
+            ui.label(lang.t(
+                "Закройте сравнение и выберите обычный клип V1 с установленным Impact X.",
+                "Close comparison and select an ordinary V1 clip with Impact X already assigned.",
+            ))
+            .on_hover_text(reason);
+        }
+    }
+    let mut pair_changed = false;
+    ui.add_enabled_ui(!busy && !state.confirm, |ui| {
+        egui::CollapsingHeader::new(lang.t(
+            "Сохранить дочернюю ревизию Impact X",
+            "Save an Impact X child revision",
+        ))
+        .id_salt("branch18.impact-x-child")
+        .show(ui, |ui| {
+            ui.weak(lang.t(
+                "Сначала создайте обычную родительскую ревизию в Ветках.",
+                "Create an ordinary parent revision in Branches first.",
+            ));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(lang.t("Родитель", "Parent"));
+                let parents: Vec<_> = state
+                    .revisions
+                    .iter()
+                    .filter(|r| r.parent.is_none())
+                    .cloned()
+                    .collect();
+                revision_choice(
+                    ui,
+                    "impact-x-parent",
+                    &parents,
+                    &mut state.x_parent,
+                    None,
+                    lang,
+                    false,
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.x_name)
+                        .hint_text(lang.t("Название снимка", "Revision name"))
+                        .desired_width(160.0)
+                        .char_limit(MAX_NAME_CHARS),
+                );
+                if ui
+                    .add_enabled(
+                        target.is_ok()
+                            && !state.x_name.trim().is_empty()
+                            && parents.iter().any(|r| Some(r.id) == state.x_parent),
+                        egui::Button::new(
+                            lang.t("Сохранить дочерний Impact X", "Save Impact X child"),
+                        ),
+                    )
+                    .clicked()
+                {
+                    action = Some(Action::SaveXChild);
+                }
+            });
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(lang.t("Текущий сохранённый", "Saved Current"));
+            pair_changed |= child_choice(
+                ui,
+                "impact-x-current",
+                &state.revisions,
+                &mut state.x_current,
+                state.x_incoming,
+                lang,
+            );
+            ui.label(lang.t("Входящий", "Incoming"));
+            pair_changed |= child_choice(
+                ui,
+                "impact-x-incoming",
+                &state.revisions,
+                &mut state.x_incoming,
+                state.x_current,
+                lang,
+            );
+            if ui
+                .add_enabled(
+                    state.x_pair(target.as_ref().ok().copied()).is_some(),
+                    egui::Button::new(lang.t("Проверить Impact X", "Verify Impact X")),
+                )
+                .clicked()
+            {
+                action = Some(Action::Prepare);
+            }
+        });
+    });
+    if pair_changed {
+        state.clear_review();
+    }
+    ui.separator();
+    if let Some(job) = &state.job {
+        ui.horizontal_wrapped(|ui| {
+            ui.spinner();
+            ui.label(match job.stage {
+                Stage::XRead
+                    if job
+                        .cancel
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(Ordering::Relaxed)) =>
+                {
+                    lang.t("Останавливаем проверку…", "Stopping verification…")
+                }
+                Stage::XRead => lang.t(
+                    "Проверяем родителя, оба снимка, текущие оригиналы и кадр A/B…",
+                    "Verifying the parent, both snapshots, the current originals and the A/B frame…",
+                ),
+                Stage::XCommit => lang.t(
+                    "Повторно сверяем решение, снимки и оригиналы…",
+                    "Rechecking the decision, snapshots and originals…",
+                ),
+                Stage::XSave => {
+                    lang.t("Сохраняем дочерний снимок…", "Saving the child snapshot…")
+                }
+                _ => unreachable!("Other review has a separate view"),
+            });
+        });
+    }
+    if let Some(review) = &state.x_review {
+        let prep = &review.checked.prepared;
+        let data = prep.review();
+        ui.label(
+            Rich::new(format!(
+                "V1 #{} · {} #{} · {} fps",
+                data.clip_id(),
+                lang.t("маркер", "marker"),
+                data.pulse_id(),
+                data.fps()
+            ))
+            .strong()
+            .color(design::MINT),
+        );
+        let [base, current, incoming] = data.values();
+        for (title, rev, value) in [
+            (lang.t("Родитель", "Parent"), prep.base(), base),
+            (lang.t("Текущий", "Current"), prep.current(), current),
+            (lang.t("Входящий", "Incoming"), prep.incoming(), incoming),
+        ] {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(Rich::new(format!("{title}: {}", revision_title(rev))).strong())
+                    .on_hover_text(&rev.name);
+                ui.monospace(format!("{value:+} {}", lang.t("‰ ширины", "‰ of width")));
+            });
+        }
+        ui.label(
+            Rich::new(impact_x_summary(
+                data.values(),
+                review.can_take(),
+                review.checked.witness.same_quantized_schedule(),
+                lang,
+            ))
+            .color(design::MINT),
+        );
+        if let Some(pictures) = &review.pictures {
+            show_branches_x_ab(ui, pictures, lang);
+        }
+        ui.weak(lang.t("Проверены текущие оригиналы, не исторические копии. Звук и остальные параметры не переносятся.", "The current originals were verified, not historical copies. Audio and other parameters are not merged."))
+            .on_hover_text(data.source_path().display().to_string());
+        ui.add_enabled_ui(!busy && !state.confirm, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(
+                    &mut state.x_choice,
+                    Some(ImpactXChoice::KeepCurrent),
+                    lang.t("Оставить текущий", "Keep current"),
+                );
+                ui.add_enabled_ui(review.can_take(), |ui| {
+                    ui.selectable_value(
+                        &mut state.x_choice,
+                        Some(ImpactXChoice::TakeIncoming),
+                        lang.t("Взять входящий", "Take incoming"),
+                    );
+                });
+            });
+        });
+    } else if !busy && state.notice.is_none() {
+        ui.weak(lang.t(
+            "Монтаж должен точно совпадать с текущим снимком.",
+            "The live edit must exactly match Saved Current.",
+        ));
+    }
+    if let Some((notice, error)) = &state.notice {
+        ui.label(
+            Rich::new(notice)
+                .small()
+                .color(if *error { C::LIGHT_RED } else { design::MINT }),
+        );
+    }
+    if state.confirm {
+        ui.label(match state.x_choice {
+            Some(ImpactXChoice::KeepCurrent) => lang.t(
+                "Оставить текущее смещение: без записи и шага Undo.",
+                "Keep current: no write and no Undo step.",
+            ),
+            Some(ImpactXChoice::TakeIncoming) => lang.t(
+                "Один резервный снимок и один шаг Undo. Файл проекта не перезаписывается.",
+                "One safety snapshot and one Undo step. The project file is not overwritten.",
+            ),
+            None => lang.t("Выберите решение.", "Select a decision."),
+        });
+    }
+    ui.separator();
+    ui.horizontal_wrapped(|ui| {
+        if state.confirm {
+            if ui
+                .add_enabled(
+                    !busy && state.can_commit(),
+                    mint_button(lang.t("Подтвердить решение", "Confirm decision").into()),
+                )
+                .clicked()
+            {
+                action = Some(Action::Commit);
+            }
+            if ui
+                .add_enabled(!busy, egui::Button::new(lang.t("Назад", "Back")))
+                .clicked()
+            {
+                action = Some(Action::CancelConfirm);
+            }
+        } else if ui
+            .add_enabled(
+                !busy && state.can_commit(),
+                mint_button(lang.t("Продолжить", "Continue").into()),
+            )
+            .clicked()
+        {
+            action = Some(Action::Confirm);
+        }
+        if state.x_review.is_some()
+            && ui
+                .add_enabled(!busy, egui::Button::new(lang.t("Отклонить", "Reject")))
+                .clicked()
+        {
+            action = Some(Action::Reject);
+        }
+        let cancel = state.job.as_ref().and_then(|job| job.cancel.as_ref());
+        if cancel.is_some_and(|flag| !flag.load(Ordering::Relaxed))
+            && ui
+                .button(lang.t("Отменить проверку", "Cancel verification"))
+                .clicked()
+        {
+            action = Some(Action::CancelProof);
+        }
+        if ui
+            .add_enabled(
+                !busy || cancel.is_some(),
+                egui::Button::new(lang.t("Закрыть", "Close")),
+            )
+            .clicked()
+        {
+            action = Some(Action::Close);
+        }
+    });
+    action
+}
+
 fn native_span_labels(span: NativeSpan) -> (String, String) {
     (
         format!("Program [{}, {})", span.start, span.end),
@@ -3429,6 +4318,83 @@ mod tests {
         ui.weight_choice = Some(WeightModeChoice::TakeIncoming);
         ui.clear_review();
         assert!(ui.weight_choice.is_none());
+    }
+
+    #[test]
+    fn branches_impact_x_requires_explicit_distinct_children_and_a_physical_frame() {
+        let a = RevisionId::new(2).unwrap();
+        let b = RevisionId::new(3).unwrap();
+        let mut ui = BranchMergeUi {
+            mode: MergeMode::ImpactX,
+            x_current: Some(a),
+            x_incoming: Some(a),
+            ..BranchMergeUi::default()
+        };
+        assert_eq!(ui.x_pair(Some(1)), None);
+        ui.x_incoming = Some(b);
+        assert_eq!(
+            ui.x_pair(Some(1)),
+            Some(XPair {
+                clip: 1,
+                current: a,
+                incoming: b
+            })
+        );
+        assert_eq!(ui.x_pair(None), None);
+        assert!(!ui.can_commit());
+        assert!(impact_x_choice_allowed(false, ImpactXChoice::KeepCurrent));
+        assert!(!impact_x_choice_allowed(false, ImpactXChoice::TakeIncoming));
+        assert!(impact_x_choice_allowed(true, ImpactXChoice::TakeIncoming));
+        assert!(
+            impact_x_summary([100, 100, -100], true, false, Language::Ru)
+                .contains("совпадает с родителем")
+        );
+        assert!(
+            impact_x_summary([100, 100, -100], false, false, Language::En).contains("No verified")
+        );
+        assert!(impact_x_summary([100, 100, 99], false, true, Language::En)
+            .contains("same even-pixel shift"));
+        assert!(
+            impact_x_summary([100, 50, -100], false, false, Language::En).starts_with("CONFLICT:")
+        );
+        assert!(impact_x_summary([100, 50, 100], false, false, Language::En)
+            .contains("not be reverted"));
+        assert!(
+            impact_x_summary([100, 50, 50], false, false, Language::En).contains("values match")
+        );
+    }
+
+    #[test]
+    fn branches_impact_x_switching_modes_retires_pending_review_and_decision() {
+        let (_, rx) = mpsc::channel();
+        let token = Arc::new(AtomicBool::new(false));
+        let mut ui = BranchMergeUi {
+            mode: MergeMode::EchoEnd,
+            x_choice: Some(ImpactXChoice::TakeIncoming),
+            confirm: true,
+            job: Some(Pending {
+                stage: Stage::XRead,
+                rx,
+                cancel: Some(token.clone()),
+            }),
+            ..BranchMergeUi::default()
+        };
+        ui.after_mode_choice(MergeMode::ImpactX);
+        assert!(token.load(Ordering::Acquire));
+        assert!(!ui.confirm && ui.x_choice.is_none());
+        assert!(
+            ui.job.is_some(),
+            "busy protection remains until worker reconciles"
+        );
+        let cut = Arc::new(Timeline::default());
+        let stamp = Stamp {
+            path: PathBuf::from("project.kadrs"),
+            rev: 8,
+            cut: cut.clone(),
+        };
+        assert!(stamp.matches(Some(&stamp.path), 8, &cut));
+        assert!(!stamp.matches(Some(&stamp.path), 9, &cut));
+        assert!(!stamp.matches(Some(Path::new("other.kadrs")), 8, &cut));
     }
 
     #[test]

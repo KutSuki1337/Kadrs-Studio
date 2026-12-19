@@ -19,6 +19,10 @@ pub(crate) struct Plan {
     border: u32,
     strongest: u64,
     crop_x: String,
+    // Preserve the compiler's exact integer schedule for sibling review.
+    // The filter text and the real render use these same run boundaries.
+    runs: Vec<(u64, i32)>,
+    frames: u64,
 }
 
 impl Plan {
@@ -97,6 +101,8 @@ impl Plan {
             border,
             strongest,
             crop_x,
+            runs,
+            frames: total_frames,
         }))
     }
 
@@ -117,6 +123,45 @@ impl Plan {
         ));
         LABEL.to_owned()
     }
+}
+
+/// Earliest physical frame of greatest absolute A/B shift difference.
+/// A missing plan is the ordinary zero-shift route on the same raster.
+/// Return None deliberately for two identical quantized schedules.
+pub(crate) fn strongest_difference_frame(
+    before: Option<&Plan>,
+    after: Option<&Plan>,
+    frames: u64,
+) -> Result<Option<u64>> {
+    ensure!(
+        (1..=MAX_SECONDS * 120).contains(&frames)
+            && [before, after]
+                .into_iter()
+                .flatten()
+                .all(|p| p.frames == frames),
+        "Кадровые планы сравнения смещения X расходятся"
+    );
+    if let (Some(a), Some(b)) = (before, after) {
+        ensure!(
+            (a.width, a.height) == (b.width, b.height),
+            "Размеры растра сравнения смещения X расходятся"
+        );
+    }
+
+    let shift = |p: Option<&Plan>, n| match p {
+        None => 0,
+        Some(p) => p.runs[p.runs.partition_point(|&(start, _)| start <= n) - 1].1,
+    };
+    let mut largest = 0;
+    let mut earliest = None;
+    for n in 0..frames {
+        let delta = shift(before, n).abs_diff(shift(after, n));
+        if delta > largest {
+            largest = delta;
+            earliest = Some(n);
+        }
+    }
+    Ok(earliest)
 }
 
 fn emit_crop_x(expr: &mut String, runs: &[(u64, i32)], border: i32) {

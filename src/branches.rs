@@ -2,6 +2,8 @@
 use crate::branches_compare::{MergeChoice, MergeKey, MergePlan};
 use crate::branches_echo_end::{EchoEndChoice, EchoEndReview};
 use crate::branches_echo_end_source::EchoEndSourceWitness;
+use crate::branches_impact_x::{ImpactXChoice, ImpactXReview};
+use crate::branches_impact_x_source::ImpactXSourceWitness;
 use crate::branches_native_slip::{NativeSlipChoice, NativeSlipReview};
 use crate::branches_native_slip_source::NativeSlipSourceWitness;
 use crate::branches_weight_mode::{WeightModeChoice, WeightModeReview};
@@ -123,6 +125,31 @@ pub struct PreparedEchoEndMerge {
 
 impl PreparedEchoEndMerge {
     pub fn review(&self) -> &EchoEndReview {
+        &self.state.review
+    }
+
+    pub fn base(&self) -> &Revision {
+        &self.state.base.0
+    }
+
+    pub fn current(&self) -> &Revision {
+        &self.state.current.0
+    }
+
+    pub fn incoming(&self) -> &Revision {
+        &self.state.incoming.0
+    }
+}
+
+/// One signed Impact X value, bound to the canonical project and three
+/// exact anchored branch files. Clones share single successful publication.
+#[derive(Clone, Debug)]
+pub struct PreparedImpactXMerge {
+    state: Arc<AnchoredSiblingState<ImpactXReview>>,
+}
+
+impl PreparedImpactXMerge {
+    pub fn review(&self) -> &ImpactXReview {
         &self.state.review
     }
 
@@ -836,6 +863,146 @@ impl BranchStore {
                 },
             )
             .context("Current edit was not checkpointed; no Frame Echo endpoint merge was applied")?;
+        *published = true;
+        Ok(Some(Merged {
+            timeline,
+            safety_revision,
+        }))
+    }
+
+    /// Capture an explicit child of an ordinary snapshot. Only the signed
+    /// magnitude of the same installed Impact X may differ, or no fields
+    /// (so a user can attest the unchanged side of a three-way comparison).
+    pub fn snapshot_impact_x_child(
+        &self,
+        name: &str,
+        timeline: &Timeline,
+        parent: RevisionId,
+        clip_id: u64,
+    ) -> Result<Revision> {
+        let store = StoreSeal::read(self)?;
+        let project_sha256 = store.project_digest(self)?;
+        let (revision, base, material) = self
+            .read_merge_revision(parent)
+            .context("Cannot read the selected Impact X parent snapshot")?;
+        ensure!(
+            revision.parent.is_none(),
+            "Impact X needs an ordinary snapshot as the immediate common parent"
+        );
+        ImpactXReview::validate_child(&base, timeline, clip_id)
+            .context("Cannot save this edit as an Impact X child")?;
+        let anchor = ParentAnchor::for_material(&material);
+        self.snapshot_anchored_checked(name, timeline, false, Some(anchor), || {
+            material.verify(self)?;
+            store.verify_project_digest(self, &project_sha256)
+        })
+    }
+
+    /// Prepare a detached comparison, without mutating the timeline or
+    /// writing branch data. Hashes and held files, not names, prove lineage.
+    pub fn prepare_impact_x_sibling(
+        &self,
+        current_id: RevisionId,
+        incoming_id: RevisionId,
+        current: &Timeline,
+        clip_id: u64,
+    ) -> Result<PreparedImpactXMerge> {
+        let store = StoreSeal::read(self)?;
+        let project_sha256 = store.project_digest(self)?;
+        let ((revision, base, material), now, incoming) =
+            self.read_anchored_siblings(current_id, incoming_id, "Impact X")?;
+        ensure!(
+            revision.parent.is_none(),
+            "Impact X needs an ordinary snapshot as the immediate common parent"
+        );
+        ensure!(
+            exact_current(&now.timeline, current)?,
+            "Live edit differs from the selected saved Current child"
+        );
+        let review = ImpactXReview::new(&base, &now.timeline, &incoming.timeline, clip_id)?;
+        let state = AnchoredSiblingState {
+            store,
+            project_sha256,
+            base: (revision, material),
+            current: (now.revision, now.material),
+            incoming: (incoming.revision, incoming.material),
+            review,
+            published: Mutex::new(false),
+        };
+        state.verify(self)?;
+        Ok(PreparedImpactXMerge {
+            state: Arc::new(state),
+        })
+    }
+
+    /// Commit only a reviewed, visibly different schedule from a true
+    /// Incoming-only edit. Keep writes nothing. Any failed validation
+    /// leaves the live caller's timeline and the canonical file untouched.
+    pub fn commit_impact_x_sibling(
+        &self,
+        prepared: &PreparedImpactXMerge,
+        current: &Timeline,
+        choice: ImpactXChoice,
+        witness: &ImpactXSourceWitness,
+    ) -> Result<Option<Merged>> {
+        let state = &prepared.state;
+        let mut published = state
+            .published
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Cannot resume an interrupted Impact X merge"))?;
+        ensure!(!*published, "This Impact X review was already committed");
+        // Stage validates Exact Current even for Keep. Before staging, also
+        // rule out a different project/store or edited branch envelopes.
+        state.verify(self)?;
+        let ((revision, base, material), now, incoming) =
+            self.read_anchored_siblings(state.current.0.id, state.incoming.0.id, "Impact X")?;
+        ensure!(
+            revision.parent.is_none()
+                && state.base.0 == revision
+                && state.base.1 == material
+                && state.current.0 == now.revision
+                && state.current.1 == now.material
+                && state.incoming.0 == incoming.revision
+                && state.incoming.1 == incoming.material,
+            "An Impact X revision changed; start a fresh review"
+        );
+        ensure!(
+            exact_current(&now.timeline, current)?,
+            "Live edit differs from the reviewed Current child"
+        );
+        let fresh = ImpactXReview::new(
+            &base,
+            &now.timeline,
+            &incoming.timeline,
+            state.review.clip_id(),
+        )?;
+        ensure!(
+            fresh == state.review,
+            "The Impact X comparison changed; review again"
+        );
+        let candidate = fresh.stage(current, choice)?;
+        witness.revalidate(&fresh)?;
+        let Some(timeline) = candidate else {
+            state.verify(self)?;
+            return Ok(None);
+        };
+        ensure!(
+            witness.frame().is_some(),
+            "Take requires a real Program A/B for the two reviewed Impact X values"
+        );
+        let safety_revision = self
+            .snapshot_checked(
+                &format!("Before merge #{}", state.incoming.0.id.get()),
+                current,
+                false,
+                || {
+                    state.verify(self)?;
+                    // Final check after fsync of the private staged revision;
+                    // not a simultaneous lock on the user-selected originals.
+                    witness.revalidate(&fresh)
+                },
+            )
+            .context("Current edit was not checkpointed; no Impact X merge was applied")?;
         *published = true;
         Ok(Some(Merged {
             timeline,

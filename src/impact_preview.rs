@@ -249,7 +249,14 @@ pub fn render_impact_x_ab(
     settings.audio_kbps = 96;
     settings.validate()?;
     witness.revalidate()?;
-    let frame = render_ab_stills(tools, before, after, settings, plan.strongest_frame(), cancel)?;
+    let frame = render_ab_stills(
+        tools,
+        before,
+        after,
+        settings,
+        plan.strongest_frame(),
+        cancel,
+    )?;
     witness.revalidate()?;
     check_cancel(cancel)?;
     Ok(ImpactXAb { frame, witness })
@@ -840,6 +847,54 @@ fn render_ab_stills(
     frame: u64,
     cancel: &AtomicBool,
 ) -> Result<ImpactAbFrame> {
+    render_ab_stills_with_clock(tools, before, after, settings, frame, None, cancel)
+}
+
+/// Only the checked sibling-source path supplies an exact expected
+/// frame count and a retained whole-file guard. Ordinary authoring and
+/// other review callers keep their original render/preview route.
+pub(crate) fn render_impact_x_sibling_stills(
+    tools: &MediaTools,
+    before: &Timeline,
+    after: &Timeline,
+    frame: u64,
+    frames: u64,
+    cancel: &AtomicBool,
+    sources_still_current: impl Fn() -> Result<()>,
+) -> Result<ImpactAbFrame> {
+    ensure!(
+        frame < frames,
+        "Кадр сравнения смещения X выходит за границы Program"
+    );
+    let mut settings = ExportSettings::from_timeline(before);
+    settings.video_rate = VideoRate::TargetKbps(REVIEW_BITRATE_KBPS);
+    settings.audio_kbps = 96;
+    settings.validate()?;
+    render_ab_stills_with_clock(
+        tools,
+        before,
+        after,
+        settings,
+        frame,
+        Some((frames, &sources_still_current)),
+        cancel,
+    )
+}
+
+fn render_ab_stills_with_clock(
+    tools: &MediaTools,
+    before: &Timeline,
+    after: &Timeline,
+    settings: ExportSettings,
+    frame: u64,
+    exact: Option<(u64, &dyn Fn() -> Result<()>)>,
+    cancel: &AtomicBool,
+) -> Result<ImpactAbFrame> {
+    let revalidate = || match exact {
+        Some((_, check)) => check(),
+        None => Ok(()),
+    };
+    revalidate()?;
     let sources = source_seals(before, cancel)?;
     let mut builder = tempfile::Builder::new();
     builder.prefix("kadrs-impact-ab-");
@@ -853,24 +908,42 @@ fn render_ab_stills(
         .context("Cannot reserve Impact review directory")?;
     let render_still = |source: &Timeline, name: &str| -> Result<Vec<u8>> {
         check_cancel(cancel)?;
+        revalidate()?;
         let file = dir.path().join(name);
         compose::render_with_settings_cancelable(tools, source, &file, &settings, cancel, |_| {})
             .context("Cannot render an Impact A/B still through the ordinary compositor")?;
         check_cancel(cancel)?;
+        revalidate()?;
         let size = fs::symlink_metadata(&file)?;
         ensure!(
             size.is_file() && (1..=MAX_REVIEW_FILE_BYTES).contains(&size.len()),
             "Временный файл сравнения Impact превышает 8 МиБ"
         );
-        let media = tools.probe(&file)?;
-        let rgba = tools.preview_program_frame(
-            &media,
-            frame,
-            settings.width,
-            settings.height,
-            settings.fps,
-        )?;
+        let rgba = if let Some((frames, _)) = exact {
+            let (media, clock) = tools.probe_baked_program(&file, settings.fps)?;
+            ensure!(
+                clock.frames() == frames,
+                "Запечённое сравнение смещения X изменило физическое число кадров"
+            );
+            tools.preview_baked_program_frame(
+                &media,
+                clock,
+                frame,
+                settings.width,
+                settings.height,
+            )?
+        } else {
+            let media = tools.probe(&file)?;
+            tools.preview_program_frame(
+                &media,
+                frame,
+                settings.width,
+                settings.height,
+                settings.fps,
+            )?
+        };
         check_cancel(cancel)?;
+        revalidate()?;
         fs::remove_file(file).context("Cannot remove temporary Impact review MP4")?;
         Ok(rgba)
     };
