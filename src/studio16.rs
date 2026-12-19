@@ -23,7 +23,14 @@ use kadrs::temporal_follow::{request_for, TemporalFollow};
 use kadrs::temporal_follow_fit::analyze_temporal_follow;
 use kadrs::temporal_impact::TemporalImpactBinding;
 
+#[path = "studio_temporal_points.rs"]
+mod points_math;
+#[cfg(test)]
+#[path = "studio_temporal_points_ui_tests.rs"]
+mod temporal_points_ui_tests;
+
 const MODAL_ID: &str = "kadrs.temporal.v16";
+const POINT_PICK_RADIUS: f32 = 11.0;
 const MIN_PICK_SPACING: f32 = 2.5;
 const MUTE: C = design::MUTED;
 
@@ -34,6 +41,7 @@ pub(super) struct TemporalUi {
     show_guide: bool,
     dragging: bool,
     pick_spacing: f32,
+    points: PointsUi,
     status: Option<(String, bool)>,
     section: Section,
     follow: FollowUi,
@@ -50,6 +58,7 @@ impl Default for TemporalUi {
             show_guide: true,
             dragging: false,
             pick_spacing: MIN_PICK_SPACING,
+            points: PointsUi::default(),
             status: None,
             section: Section::Brush,
             follow: FollowUi::default(),
@@ -57,6 +66,145 @@ impl Default for TemporalUi {
             reverse: ReverseUi::default(),
         }
     }
+}
+
+#[derive(Default)]
+struct PointsUi {
+    active: bool,
+    edited: bool,
+    stale_file: bool,
+    stamp: Option<PointsStamp>,
+    selected: Option<usize>,
+    coords: Option<PointCoords>,
+    gesture: Option<PointGesture>,
+    note: Option<&'static str>,
+}
+
+impl PointsUi {
+    fn draw_mode(&mut self) {
+        self.active = false;
+        self.selected = None;
+        self.coords = None;
+        self.gesture = None;
+        self.note = None;
+        if !self.edited {
+            self.stamp = None;
+            self.stale_file = false;
+        }
+    }
+
+    fn select(&mut self, slot: usize, vertex: BrushPoint) {
+        self.selected = Some(slot);
+        let original = [vertex.x.to_string(), vertex.y.to_string()];
+        self.coords = Some(PointCoords {
+            entered: original.clone(),
+            original,
+        });
+        self.note = None;
+    }
+
+    fn unsettled(&self) -> bool {
+        self.gesture.is_some()
+            || self.active && self.coords.as_ref().is_some_and(PointCoords::dirty)
+    }
+}
+
+struct PointsStamp {
+    rev: u64,
+    project: Option<PathBuf>,
+    selection: Option<Selection>,
+    clip: u64,
+    media: Media,
+    trim: (u64, u64),
+    saved: TemporalStroke,
+    source: PointFileStamp,
+}
+
+// Editor freshness only. Exact modes still use their stronger existing
+// held media witness; legacy Draw never depends on this filesystem check.
+#[derive(PartialEq, Eq)]
+struct PointFileStamp {
+    bytes: u64,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+    #[cfg(windows)]
+    created: std::time::SystemTime,
+}
+
+impl PointFileStamp {
+    fn read(path: &Path) -> Option<Self> {
+        if !path.is_absolute() {
+            return None;
+        }
+        let m = std::fs::symlink_metadata(path).ok()?;
+        if !m.is_file() || m.len() == 0 {
+            return None;
+        }
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Some(Self {
+            bytes: m.len(),
+            modified: m.modified().ok()?,
+            #[cfg(unix)]
+            identity: (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()),
+            #[cfg(windows)]
+            created: m.created().ok()?,
+        })
+    }
+}
+
+struct PointCoords {
+    original: [String; 2],
+    entered: [String; 2],
+}
+
+impl PointCoords {
+    fn dirty(&self) -> bool {
+        self.original != self.entered
+    }
+
+    fn value(&self, before: BrushPoint) -> Option<BrushPoint> {
+        fn axis(entered: &str, untouched: &str, before: f32) -> Option<f32> {
+            if entered == untouched {
+                return Some(before);
+            }
+            let value = entered.trim().replace(',', ".").parse::<f32>().ok()?;
+            (value.is_finite() && (0.0..=1.0).contains(&value)).then_some(value)
+        }
+        Some(BrushPoint {
+            x: axis(&self.entered[0], &self.original[0], before.x)?,
+            y: axis(&self.entered[1], &self.original[1], before.y)?,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PointGesture {
+    slot: usize,
+    vertex: BrushPoint,
+    origin: egui::Pos2,
+    canvas: Rect,
+}
+
+impl PointGesture {
+    fn value(self, at: egui::Pos2) -> Option<BrushPoint> {
+        let delta = at - self.origin;
+        if !delta.x.is_finite() || !delta.y.is_finite() || delta.length_sq() < 0.25 {
+            return None;
+        }
+        Some(BrushPoint {
+            x: (self.vertex.x + delta.x / self.canvas.width()).clamp(0.0, 1.0),
+            y: (self.vertex.y + delta.y / self.canvas.height()).clamp(0.0, 1.0),
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PointEdit {
+    Move(BrushPoint),
+    Insert,
+    Remove,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -703,6 +851,7 @@ enum Action {
     RejectImpact,
     VerifyReverse,
     CancelReverse,
+    BeginPoints,
 }
 
 impl TemporalUi {
@@ -721,6 +870,7 @@ impl TemporalUi {
         self.reverse.set_stroke(None);
         self.draft = None;
         self.dragging = false;
+        self.points = PointsUi::default();
         self.status = None;
     }
 
@@ -731,7 +881,54 @@ impl TemporalUi {
             .set_stroke(draft.as_ref().map(|draft| &draft.stroke));
         self.draft = draft;
         self.dragging = false;
+        self.points = PointsUi::default();
         self.pick_spacing = MIN_PICK_SPACING;
+        self.status = None;
+    }
+
+    fn edit_point(&mut self, slot: usize, edit: PointEdit) {
+        if self.points.stale_file {
+            return;
+        }
+        let Some(draft) = &mut self.draft else { return };
+        let mut next = draft.stroke.points.clone();
+        let selected = match edit {
+            PointEdit::Move(value) => {
+                if points_math::move_point(&mut next, slot, value) {
+                    Some(slot)
+                } else {
+                    // A valid no-op (e.g. .5 written as .500) restores the
+                    // field spelling without invalidating the checked draft.
+                    if let Some(vertex) = next.get(slot).copied() {
+                        self.points.select(slot, vertex);
+                    }
+                    return;
+                }
+            }
+            PointEdit::Insert => points_math::insert_midpoint(&mut next, slot),
+            PointEdit::Remove => points_math::remove_point(&mut next, slot),
+        };
+        let Some(selected) = selected else {
+            self.points.note = Some("Точки не изменены: нет допустимой позиции для этой операции.");
+            return;
+        };
+        if !self
+            .points
+            .stamp
+            .as_ref()
+            .is_some_and(PointsStamp::source_matches)
+        {
+            self.points.stale_file = true;
+            self.points.note =
+                Some("Исходник изменился. Закройте кисть и заново откройте нужный мазок.");
+            self.reverse.invalidate();
+            self.status = None;
+            return;
+        }
+        draft.stroke.points = next;
+        self.points.edited = true;
+        self.points.select(selected, draft.stroke.points[selected]);
+        self.reverse.invalidate();
         self.status = None;
     }
 
@@ -875,6 +1072,91 @@ impl Studio {
         self.seek(enter);
     }
 
+    fn point_authoring_idle(&self) -> bool {
+        self.temporal16.open
+            && self.temporal16.section == Section::Brush
+            && self.pending.is_none()
+            && self.media_proof_switch.is_none()
+            && !self.closing
+            && !self.exiting
+            && !self.importing
+            && self.stream.is_none()
+            && !self.autoplay
+            && self.progress.is_none()
+            && !self.recovery_blocks_editor()
+            && !self.branch_busy()
+            && !self.autocut_write_busy()
+            && !self.temporal16.follow_busy()
+            && !self.cut.track_locks.is_edit_locked(EditLane::V1)
+    }
+
+    fn begin_temporal_points(&mut self) -> Result<()> {
+        anyhow::ensure!(
+            self.point_authoring_idle(),
+            "Точки недоступны при EDIT LOCK V1 или во время другой операции."
+        );
+        let id = self.temporal16.clip_id.context("Выберите мазок V1.")?;
+        let clip = self
+            .cut
+            .base
+            .clips
+            .iter()
+            .find(|clip| clip.id == id)
+            .filter(|_| self.cut.temporal_enabled(id))
+            .context("Клип V1 недоступен для правки точек.")?;
+        let draft = self
+            .temporal16
+            .draft
+            .as_ref()
+            .context("Выберите сохранённый мазок.")?;
+        let saved = draft
+            .original
+            .as_ref()
+            .context("Сначала примените нарисованный мазок.")?;
+        anyhow::ensure!(
+            self.cut.temporal_strokes_for(id).iter().any(|s| s == saved),
+            "Сохранённый мазок уже изменился. Выберите его заново."
+        );
+        let first = *draft
+            .stroke
+            .points
+            .first()
+            .context("В контуре пока нет точек.")?;
+        anyhow::ensure!(
+            !self.temporal16.points.stale_file,
+            "Исходник изменился. Откройте сохранённый мазок заново."
+        );
+        if self.temporal16.points.edited {
+            let valid = self
+                .temporal16
+                .points
+                .stamp
+                .as_ref()
+                .is_some_and(|stamp| stamp.matches(self) && stamp.source_matches());
+            anyhow::ensure!(
+                valid,
+                "Черновик точек устарел. Откройте сохранённый мазок заново."
+            );
+        } else {
+            let source = PointFileStamp::read(&clip.media.path)
+                .context("Нужен доступный обычный файл исходника.")?;
+            self.temporal16.points.stamp = Some(PointsStamp {
+                rev: self.rev,
+                project: self.file.clone(),
+                selection: self.choice,
+                clip: id,
+                media: clip.media.clone(),
+                trim: (clip.in_ms, clip.out_ms),
+                saved: saved.clone(),
+                source,
+            });
+        }
+        self.temporal16.dragging = false;
+        self.temporal16.points.active = true;
+        self.temporal16.points.select(0, first);
+        Ok(())
+    }
+
     pub(super) fn temporal_window(&mut self, ctx: &egui::Context) {
         self.poll_temporal_follow();
         self.poll_brush_impact(ctx);
@@ -895,6 +1177,11 @@ impl Studio {
                 self.temporal16.reverse.invalidate();
                 self.temporal16.status = None;
             }
+        }
+        let cancel_points_escape = self.temporal16.points.gesture.is_some()
+            && ctx.input(|input| input.key_pressed(egui::Key::Escape));
+        if cancel_points_escape {
+            self.temporal16.points.gesture = None;
         }
         let items = targets(&self.cut);
         let selected = self.temporal16.clip_id;
@@ -954,6 +1241,14 @@ impl Studio {
             follow: follow.as_ref(),
             impact: impact.as_ref(),
             reverse: reverse.as_ref(),
+            points_idle: self.point_authoring_idle(),
+            points_current: self
+                .temporal16
+                .points
+                .stamp
+                .as_ref()
+                .is_some_and(|stamp| stamp.matches(self)),
+            points_locked: self.cut.track_locks.is_edit_locked(EditLane::V1),
         };
         let frame = egui::Frame::popup(&ctx.style())
             .fill(design::PANEL)
@@ -967,14 +1262,17 @@ impl Studio {
                 ui.set_width(width);
                 show_editor(ui, &mut self.temporal16, view)
             });
+        let prefer_close = self.temporal16.exact_brush_selected()
+            || self.temporal16.points.active
+            || self.temporal16.points.edited
+            || self.temporal16.points.stale_file;
         let should_close = response.should_close();
-        let action = if should_close && self.temporal16.exact_brush_selected() {
-            Some(Action::Close)
-        } else {
-            response
-                .inner
-                .or_else(|| should_close.then_some(Action::Close))
-        };
+        let action = settle_temporal_modal_action(
+            response.inner,
+            should_close,
+            cancel_points_escape,
+            prefer_close,
+        );
         if let Some(action) = action {
             self.temporal_action(ctx, action);
             ctx.request_repaint();
@@ -1851,7 +2149,52 @@ impl Studio {
     }
 
     fn temporal_action(&mut self, ctx: &egui::Context, action: Action) {
+        if matches!(
+            action,
+            Action::VerifyReverse | Action::Apply | Action::Remove
+        ) && (self.temporal16.points.active
+            || self.temporal16.points.edited
+            || self.temporal16.points.stale_file)
+        {
+            if self.temporal16.points.unsettled() {
+                self.temporal16
+                    .error("Сначала завершите перетаскивание или запись координат.");
+                return;
+            }
+            let current = self.point_authoring_idle()
+                && self
+                    .temporal16
+                    .points
+                    .stamp
+                    .as_ref()
+                    .is_some_and(|stamp| stamp.matches(self));
+            if !current || self.temporal16.points.stale_file {
+                self.temporal16.reverse.invalidate();
+                self.temporal16
+                    .error("Черновик точек устарел или V1 занят. Откройте мазок заново.");
+                return;
+            }
+            if !self
+                .temporal16
+                .points
+                .stamp
+                .as_ref()
+                .is_some_and(PointsStamp::source_matches)
+            {
+                self.temporal16.points.stale_file = true;
+                self.temporal16.reverse.invalidate();
+                self.temporal16
+                    .error("Исходник изменился. Откройте мазок заново.");
+                return;
+            }
+        }
         match action {
+            Action::BeginPoints => {
+                if let Err(error) = self.begin_temporal_points() {
+                    self.temporal16.error(error.to_string());
+                }
+                return;
+            }
             Action::VerifyReverse => {
                 self.start_temporal_reverse(ctx);
                 return;
@@ -2016,6 +2359,57 @@ impl Studio {
     }
 }
 
+// New Points cancellation never commits a coalesced Apply. Keep the
+// preexisting ordering for ordinary Draw when no Points change is pending.
+fn settle_temporal_modal_action(
+    inner: Option<Action>,
+    should_close: bool,
+    cancel_points_escape: bool,
+    prefer_close: bool,
+) -> Option<Action> {
+    if cancel_points_escape {
+        None
+    } else if should_close && prefer_close {
+        Some(Action::Close)
+    } else {
+        inner.or_else(|| should_close.then_some(Action::Close))
+    }
+}
+
+impl PointsStamp {
+    fn matches(&self, app: &Studio) -> bool {
+        self.rev == app.rev
+            && self.project == app.file
+            && self.selection == app.choice
+            && app.temporal16.clip_id == Some(self.clip)
+            && app.cut.temporal_enabled(self.clip)
+            && app
+                .temporal16
+                .draft
+                .as_ref()
+                .and_then(|draft| draft.original.as_ref())
+                == Some(&self.saved)
+            && app
+                .cut
+                .temporal_strokes_for(self.clip)
+                .iter()
+                .any(|s| s == &self.saved)
+            && app
+                .cut
+                .base
+                .clips
+                .iter()
+                .find(|clip| clip.id == self.clip)
+                .is_some_and(|clip| {
+                    clip.media == self.media && (clip.in_ms, clip.out_ms) == self.trim
+                })
+    }
+
+    fn source_matches(&self) -> bool {
+        PointFileStamp::read(&self.media.path).as_ref() == Some(&self.source)
+    }
+}
+
 fn brush_impact_textures(ctx: &egui::Context, frame: ImpactAbFrame) -> Result<BrushPair> {
     let (w, h) = (frame.width as usize, frame.height as usize);
     let bytes = w
@@ -2070,6 +2464,9 @@ struct View<'a> {
     follow: Option<&'a FollowView>,
     impact: Option<&'a BrushImpactView>,
     reverse: Option<&'a std::result::Result<ReverseBounds, String>>,
+    points_idle: bool,
+    points_current: bool,
+    points_locked: bool,
 }
 
 fn show_editor(ui: &mut egui::Ui, state: &mut TemporalUi, view: View<'_>) -> Option<Action> {
@@ -2136,6 +2533,7 @@ fn show_editor(ui: &mut egui::Ui, state: &mut TemporalUi, view: View<'_>) -> Opt
         }
     });
     if state.section != previous {
+        state.points.draw_mode();
         if previous == Section::Brush {
             state.reverse.invalidate();
             if state.exact_brush_selected() {
@@ -2296,9 +2694,42 @@ fn canvas_panel(
             return None;
         }
     }
+    let at_reference = view
+        .guide_reference
+        .is_none_or(|source| target.source_at(view.playhead) == Some(source));
+    let drawable =
+        target.eligible && state.draft.is_some() && state.section == Section::Brush && at_reference;
+    let points_ready = drawable && view.points_idle && view.texture.is_some();
+    let saved_points = state
+        .draft
+        .as_ref()
+        .is_some_and(|draft| draft.original.is_some() && !draft.stroke.points.is_empty());
     ui.horizontal_wrapped(|ui| {
         ui.label(Rich::new("Кадр программы").strong());
         ui.checkbox(&mut state.show_guide, "Направляющая");
+        if state.section == Section::Brush && saved_points {
+            if ui
+                .selectable_label(!state.points.active, "Рисование")
+                .clicked()
+            {
+                state.points.draw_mode();
+            }
+            if ui
+                .add_enabled(
+                    points_ready,
+                    egui::Button::new("Точки").selected(state.points.active),
+                )
+                .on_disabled_hover_text(if view.points_locked {
+                    "Точки недоступны при EDIT LOCK V1."
+                } else {
+                    "Дождитесь готового кадра программы на опоре; остановите другую операцию."
+                })
+                .clicked()
+                && !state.points.active
+            {
+                action = Some(Action::BeginPoints);
+            }
+        }
     });
     let width = ui.available_width();
     let height = (width / view.aspect).clamp(132.0, (view.max_body * 0.60).clamp(145.0, 335.0));
@@ -2331,12 +2762,21 @@ fn canvas_panel(
             );
         }
     }
-    let at_reference = view
-        .guide_reference
-        .is_none_or(|source| target.source_at(view.playhead) == Some(source));
-    let drawable =
-        target.eligible && state.draft.is_some() && state.section == Section::Brush && at_reference;
-    let hover = if drawable {
+    let point_canvas = state.points.active
+        && points_ready
+        && view.points_current
+        && !state.points.stale_file
+        && canvas.intersects(ui.clip_rect());
+    let fields_dirty = state.points.coords.as_ref().is_some_and(PointCoords::dirty);
+    let hover = if point_canvas && !fields_dirty {
+        let response = ui.interact(
+            canvas,
+            ui.id().with("temporal.points.canvas"),
+            Sense::click_and_drag(),
+        );
+        take_point_pointer(ui, &response, canvas, state);
+        response.hover_pos()
+    } else if drawable && !state.points.active {
         let response = ui
             .interact(
                 canvas,
@@ -2348,11 +2788,24 @@ fn canvas_panel(
         response.hover_pos()
     } else {
         state.dragging = false;
+        state.points.gesture = None;
         None
     };
     if let Some(draft) = &state.draft {
-        if (state.show_guide || state.dragging) && at_reference {
-            paint_guide(&painter, canvas, &draft.stroke, hover);
+        if (state.show_guide || state.dragging || point_canvas) && at_reference {
+            if point_canvas {
+                paint_points(
+                    ui,
+                    &painter,
+                    canvas,
+                    &draft.stroke,
+                    &state.points,
+                    state.show_guide,
+                    hover,
+                );
+            } else {
+                paint_guide(&painter, canvas, &draft.stroke, hover);
+            }
         }
     }
     outer_p.rect_stroke(
@@ -2377,7 +2830,40 @@ fn canvas_panel(
                 .color(design::MINT),
         );
     });
-    if drawable {
+    if state.points.active && state.section == Section::Brush {
+        ui.label(
+            Rich::new(
+                "Точки — направляющая, не черновой кадр. Перетащите номер; пустое место не рисует.",
+            )
+            .small()
+            .color(MUTE),
+        );
+        let edit_ready = points_ready
+            && view.points_current
+            && !state.points.stale_file
+            && state.points.gesture.is_none();
+        if !view.points_current {
+            ui.label(
+                Rich::new("Мазок устарел. Выберите сохранённый мазок заново.")
+                    .small()
+                    .color(C::LIGHT_RED),
+            );
+        } else if !points_ready {
+            ui.label(
+                Rich::new(if view.points_locked {
+                    "EDIT LOCK V1: точки недоступны."
+                } else {
+                    "Точки недоступны: нет готового кадра на опоре либо идёт другая операция."
+                })
+                .small()
+                .color(MUTE),
+            );
+        }
+        ui.add_enabled_ui(edit_ready, |ui| point_field_panel(ui, state));
+        if let Some(note) = state.points.note {
+            ui.label(Rich::new(note).small().color(C::LIGHT_RED));
+        }
+    } else if drawable {
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 Rich::new("Клик ставит точку, перетаскивание рисует контур.")
@@ -2428,6 +2914,266 @@ fn canvas_panel(
         }
     }
     action
+}
+
+fn picked_vertex(
+    canvas: Rect,
+    points: &[BrushPoint],
+    pos: egui::Pos2,
+    selected: Option<usize>,
+) -> Option<usize> {
+    points
+        .iter()
+        .enumerate()
+        .filter_map(|(i, point)| {
+            let dist = displayed(canvas, point).distance_sq(pos);
+            (dist <= POINT_PICK_RADIUS * POINT_PICK_RADIUS).then_some((i, dist))
+        })
+        .min_by(|(left, a), (right, b)| {
+            a.total_cmp(b)
+                .then_with(|| (Some(*left) != selected).cmp(&(Some(*right) != selected)))
+                .then_with(|| left.cmp(right))
+        })
+        .map(|(i, _)| i)
+}
+
+fn take_point_pointer(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    canvas: Rect,
+    state: &mut TemporalUi,
+) {
+    let primary = egui::PointerButton::Primary;
+    let (start, end, down, cancelled) = ui.input(|input| {
+        let mut edges = input.events.iter().filter_map(|event| match event {
+            egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                ..
+            } if *button == primary => Some((*pressed, *pos)),
+            _ => None,
+        });
+        let (start, end, ambiguous) = match (edges.next(), edges.next()) {
+            (None, None) => (None, None, false),
+            (Some((true, pos)), None) => (Some(pos), None, false),
+            (Some((false, pos)), None) => (None, Some(pos), false),
+            (Some((true, start)), Some((false, end))) if edges.next().is_none() => {
+                (Some(start), Some(end), state.points.gesture.is_some())
+            }
+            _ => (None, None, true),
+        };
+        (
+            start,
+            end,
+            input.pointer.button_down(primary),
+            ambiguous
+                || !input.focused
+                || input.key_pressed(egui::Key::Escape)
+                || input
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, egui::Event::PointerGone)),
+        )
+    });
+    if cancelled || state.points.gesture.is_some_and(|g| g.canvas != canvas) {
+        state.points.gesture = None;
+        return;
+    }
+    // Never use latest_pos or an aggregate `button_pressed` to pair button
+    // edges: one X11 frame can contain edges from two different gestures.
+    if state.points.gesture.is_none()
+        && (response.is_pointer_button_down_on()
+            || response.clicked_by(primary)
+            || response.drag_stopped_by(primary))
+    {
+        let Some(points) = state.draft.as_ref().map(|d| d.stroke.points.as_slice()) else {
+            return;
+        };
+        if let Some((pos, slot)) = start
+            .filter(|pos| canvas.intersect(ui.clip_rect()).contains(*pos))
+            .and_then(|pos| {
+                picked_vertex(canvas, points, pos, state.points.selected).map(|i| (pos, i))
+            })
+        {
+            let vertex = points[slot];
+            if state.points.selected != Some(slot) {
+                state.points.select(slot, vertex);
+            }
+            state.points.gesture = Some(PointGesture {
+                slot,
+                vertex,
+                origin: pos,
+                canvas,
+            });
+        }
+    }
+    if let Some(at) = end {
+        if let Some(gesture) = state.points.gesture.take() {
+            if let Some(point) = gesture.value(at) {
+                state.edit_point(gesture.slot, PointEdit::Move(point));
+            }
+        }
+    } else if !down {
+        state.points.gesture = None;
+    }
+}
+
+fn paint_points(
+    ui: &egui::Ui,
+    painter: &egui::Painter,
+    canvas: Rect,
+    stroke: &TemporalStroke,
+    points: &PointsUi,
+    show_guide: bool,
+    hover: Option<egui::Pos2>,
+) {
+    let ghost = points.gesture.and_then(|gesture| {
+        let at = ui.input(|input| input.pointer.latest_pos())?;
+        let value = gesture.value(at)?;
+        let mut temporary = stroke.clone();
+        points_math::move_point(&mut temporary.points, gesture.slot, value).then_some(temporary)
+    });
+    let displayed_stroke = ghost.as_ref().unwrap_or(stroke);
+    if show_guide {
+        paint_guide(painter, canvas, displayed_stroke, None);
+    }
+    let hot =
+        hover.and_then(|pos| picked_vertex(canvas, &displayed_stroke.points, pos, points.selected));
+    // Draw the selected handle on top, including overlapping exact vertices.
+    let order = (0..displayed_stroke.points.len())
+        .filter(|i| Some(*i) != points.selected)
+        .chain(
+            points
+                .selected
+                .filter(|i| *i < displayed_stroke.points.len()),
+        );
+    for i in order {
+        let vertex = &displayed_stroke.points[i];
+        let pos = displayed(canvas, vertex);
+        let selected = points.selected == Some(i);
+        let accent = if selected {
+            design::MINT
+        } else if hot == Some(i) {
+            C::WHITE
+        } else {
+            design::LINE
+        };
+        painter.circle_filled(pos, 5.0, design::MONITOR);
+        painter.circle_stroke(
+            pos,
+            if selected { 6.0 } else { 5.0 },
+            Stroke::new(if selected { 2.0_f32 } else { 1.2_f32 }, accent),
+        );
+        let y_inset = 7.0_f32.min(canvas.height() / 2.0);
+        let label_pos = egui::pos2(
+            (pos.x + 8.0)
+                .min(canvas.right() - 13.0)
+                .max(canvas.left() + 2.0),
+            (pos.y - 7.0)
+                .max(canvas.top() + y_inset)
+                .min(canvas.bottom() - y_inset),
+        );
+        let label = painter.layout_no_wrap(
+            (i + 1).to_string(),
+            egui::FontId::monospace(11.0),
+            if selected { design::MINT } else { C::WHITE },
+        );
+        let at = label_pos - egui::vec2(0.0, label.size().y / 2.0);
+        painter.rect_filled(
+            Rect::from_min_size(at, label.size()).expand(1.0),
+            2.0,
+            design::MONITOR,
+        );
+        painter.galley(at, label, C::WHITE);
+    }
+}
+
+fn point_field_panel(ui: &mut egui::Ui, state: &mut TemporalUi) {
+    let Some(points) = state.draft.as_ref().map(|d| d.stroke.points.as_slice()) else {
+        return;
+    };
+    let Some(slot) = state.points.selected.filter(|i| *i < points.len()) else {
+        return;
+    };
+    let before = points[slot];
+    let len = points.len();
+    let mut slot_next = slot;
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Точка");
+        egui::ComboBox::from_id_salt("temporal.points.index")
+            .selected_text(format!("№{} из {len}", slot + 1))
+            .width(90.0)
+            .show_ui(ui, |ui| {
+                for (i, point) in points.iter().enumerate() {
+                    ui.selectable_value(
+                        &mut slot_next,
+                        i,
+                        format!("№{} · X {:.3} · Y {:.3}", i + 1, point.x, point.y),
+                    );
+                }
+            });
+        if slot != slot_next {
+            state.points.select(slot_next, points[slot_next]);
+        }
+    });
+    if slot_next != slot {
+        return;
+    }
+    let mut op = None;
+    ui.horizontal_wrapped(|ui| {
+        if let Some(coords) = state.points.coords.as_mut() {
+            for (axis, caption) in ["X", "Y"].into_iter().enumerate() {
+                let name = ui.label(caption);
+                ui.add(
+                    egui::TextEdit::singleline(&mut coords.entered[axis])
+                        .id_salt(("temporal.points.xy", slot, axis))
+                        .desired_width(67.0)
+                        .char_limit(20)
+                        .font(egui::TextStyle::Monospace),
+                )
+                .labelled_by(name.id)
+                .on_hover_text("Нормализованная координата от 0 до 1.");
+            }
+            let parsed = coords.value(before);
+            if ui
+                .add_enabled(
+                    coords.dirty() && parsed.is_some(),
+                    egui::Button::new("Записать координаты"),
+                )
+                .clicked()
+            {
+                op = parsed.map(PointEdit::Move);
+            }
+            if coords.dirty() && ui.button("Сбросить ввод").clicked() {
+                coords.entered = coords.original.clone();
+            }
+            if coords.dirty() && parsed.is_none() {
+                ui.label(Rich::new("Введите X и Y от 0 до 1.").color(C::LIGHT_RED));
+            }
+        }
+    });
+    let typed = state.points.coords.as_ref().is_some_and(PointCoords::dirty);
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(
+                !typed && slot + 1 < len && len < MAX_TEMPORAL_POINTS,
+                egui::Button::new("Вставить середину после"),
+            )
+            .clicked()
+        {
+            op = Some(PointEdit::Insert);
+        }
+        if ui
+            .add_enabled(!typed && len > 1, egui::Button::new("Удалить точку"))
+            .clicked()
+        {
+            op = Some(PointEdit::Remove);
+        }
+    });
+    if let Some(edit) = op {
+        state.edit_point(slot, edit);
+    }
 }
 
 fn fit_canvas(available: Rect, aspect: f32) -> Rect {
@@ -3233,6 +3979,7 @@ fn reverse_control_panel(
     original: Option<&TemporalStroke>,
     limits: Option<&std::result::Result<ReverseBounds, String>>,
     busy: bool,
+    points_block: bool,
     status: &mut Option<(String, bool)>,
 ) -> Option<Action> {
     let mut action = None;
@@ -3465,7 +4212,11 @@ fn reverse_control_panel(
             }
         });
     }
-    if original.is_some() && ui.button("Удалить мазок").clicked() {
+    if original.is_some()
+        && ui
+            .add_enabled(!points_block, egui::Button::new("Удалить мазок"))
+            .clicked()
+    {
         action = Some(Action::Remove);
     }
     action
@@ -3478,7 +4229,12 @@ fn control_panel(
     target: &Target,
 ) -> Option<Action> {
     let mut action = None;
-    let busy = state.follow_busy();
+    let points_block = (state.points.active || state.points.edited || state.points.stale_file)
+        && (!view.points_idle
+            || !view.points_current
+            || state.points.unsettled()
+            || state.points.stale_file);
+    let busy = state.follow_busy() || points_block;
     let Some(draft) = &mut state.draft else {
         ui.label(Rich::new("Нет выбранного мазка.").color(MUTE));
         return None;
@@ -3611,6 +4367,7 @@ fn control_panel(
             original,
             view.reverse,
             busy,
+            points_block,
             &mut state.status,
         );
     }
@@ -3702,6 +4459,7 @@ fn control_panel(
         }
     }
     let can_apply = target.eligible
+        && !points_block
         && stroke.start_ms < stroke.end_ms
         && !stroke.points.is_empty()
         && original != Some(stroke);
@@ -3712,7 +4470,11 @@ fn control_panel(
     if ui.add_enabled(can_apply, apply).clicked() {
         action = Some(Action::Apply);
     }
-    if original.is_some() && ui.button("Удалить мазок").clicked() {
+    if original.is_some()
+        && ui
+            .add_enabled(!points_block, egui::Button::new("Удалить мазок"))
+            .clicked()
+    {
         action = Some(Action::Remove);
     }
     action
@@ -4194,6 +4956,7 @@ mod tests {
                         None,
                         Some(&limits),
                         false,
+                        false,
                         &mut status,
                     );
                 });
@@ -4466,6 +5229,185 @@ mod tests {
         draw(&mut state, vec![button(middle, false)]);
         let points = &state.draft.as_ref().unwrap().stroke.points;
         assert_eq!(points, &[BrushPoint { x: 0.4, y: 0.4 }]);
+    }
+
+    #[test]
+    fn points_escape_or_close_never_yields_coalesced_apply_and_keeps_draw_order() {
+        assert!(settle_temporal_modal_action(Some(Action::Apply), true, true, true).is_none());
+        assert!(matches!(
+            settle_temporal_modal_action(Some(Action::Apply), true, false, true),
+            Some(Action::Close)
+        ));
+        assert!(matches!(
+            settle_temporal_modal_action(Some(Action::Apply), true, false, false),
+            Some(Action::Apply)
+        ));
+        assert!(matches!(
+            settle_temporal_modal_action(Some(Action::Apply), false, false, true),
+            Some(Action::Apply)
+        ));
+    }
+
+    fn ordinary_points_state(path: PathBuf) -> TemporalUi {
+        let mut original = new_draft(&target(), &[], 2170).unwrap().stroke;
+        original.points = vec![
+            BrushPoint { x: 0.125, y: 0.25 },
+            BrushPoint { x: 0.50, y: 0.25 },
+            BrushPoint {
+                x: 0.8125,
+                y: 0.625,
+            },
+        ];
+        let source = PointFileStamp::read(&path).unwrap();
+        let mut state = TemporalUi {
+            draft: Some(edit_existing(&original)),
+            status: Some(("stable older status".into(), false)),
+            ..TemporalUi::default()
+        };
+        state.points.active = true;
+        state.points.stamp = Some(PointsStamp {
+            rev: 1,
+            project: None,
+            selection: None,
+            clip: 8,
+            media: Media {
+                path,
+                duration_ms: 1000,
+                has_audio: false,
+            },
+            trim: (410, 735),
+            saved: original.clone(),
+            source,
+        });
+        state.points.select(0, original.points[0]);
+        state
+    }
+
+    #[test]
+    fn points_real_release_changes_only_selected_vertex_and_preserves_noops() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("point-original.mov");
+        std::fs::write(&path, b"regular fixture for editor identity")?;
+        let mut state = ordinary_points_state(path);
+        let before = state.draft.as_ref().unwrap().stroke.clone();
+        let ctx = egui::Context::default();
+        let draw = |state: &mut TemporalUi, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(600.0, 400.0),
+                )),
+                focused: true,
+                events,
+                ..egui::RawInput::default()
+            };
+            let mut canvas = Rect::NOTHING;
+            let _output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let (allocated, response) =
+                        ui.allocate_exact_size(egui::vec2(320.0, 160.0), Sense::click_and_drag());
+                    canvas = allocated;
+                    take_point_pointer(ui, &response, canvas, state);
+                });
+            });
+            canvas
+        };
+        let canvas = draw(&mut state, vec![]);
+        let point = displayed(canvas, &before.points[1]);
+        let empty = canvas.min + egui::vec2(105.0, 137.0);
+        let button = |at, pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let press = |at| vec![egui::Event::PointerMoved(at), button(at, true)];
+        let up = |at| vec![egui::Event::PointerMoved(at), button(at, false)];
+        draw(&mut state, press(empty));
+        draw(&mut state, up(empty));
+        assert_eq!(state.points.selected, Some(0));
+        assert_eq!(state.draft.as_ref().unwrap().stroke, before);
+        draw(&mut state, press(point));
+        draw(&mut state, up(point));
+        assert_eq!(state.points.selected, Some(1));
+        assert!(!state.points.edited);
+        let finish = point + egui::vec2(40.0, 60.0);
+        draw(&mut state, press(point));
+        assert!(state.points.unsettled());
+        draw(&mut state, vec![egui::Event::PointerMoved(finish)]);
+        assert_eq!(
+            state.draft.as_ref().unwrap().stroke,
+            before,
+            "pointer hold is draft-unchanged"
+        );
+        draw(&mut state, vec![egui::Event::PointerGone]);
+        draw(&mut state, up(finish));
+        assert_eq!(
+            state.draft.as_ref().unwrap().stroke,
+            before,
+            "gone is cancellation"
+        );
+        assert_eq!(
+            state.status.as_ref().map(|s| s.0.as_str()),
+            Some("stable older status")
+        );
+        draw(&mut state, press(point));
+        draw(&mut state, up(finish));
+        let mut expected = before;
+        expected.points[1] = BrushPoint { x: 0.625, y: 0.625 };
+        assert_eq!(state.draft.as_ref().unwrap().stroke, expected);
+        assert!(state.status.is_none());
+        assert!(state.points.edited && !state.points.unsettled());
+        state.points.draw_mode();
+        assert!(!state.points.active && state.points.stamp.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn points_numeric_noop_invalid_and_real_edit_have_distinct_review_semantics() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("point-original.mov");
+        std::fs::write(&path, b"regular fixture for point freshness")?;
+        let mut state = ordinary_points_state(path.clone());
+        let before = state.draft.as_ref().unwrap().stroke.clone();
+        let stamp = state.points.stamp.as_ref().unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (_tx, rx) = mpsc::channel();
+        state.reverse.job = Some(ReverseJob {
+            stamp: ReverseStamp {
+                rev: stamp.rev,
+                project: None,
+                selection: None,
+                clip: stamp.clip,
+                media: stamp.media.clone(),
+                trim: stamp.trim,
+                input: ReverseInput::new(15, 16),
+                stroke: before.clone(),
+                original: Some(before.clone()),
+            },
+            cancel: Arc::clone(&cancel),
+            rx,
+        });
+        let coords = state.points.coords.as_mut().unwrap();
+        coords.entered[0] = "NaN".into();
+        assert!(coords.value(before.points[0]).is_none());
+        coords.entered[0] = "0,1250".into();
+        let same = coords.value(before.points[0]).unwrap();
+        state.edit_point(0, PointEdit::Move(same));
+        assert!(!cancel.load(Ordering::Acquire) && !state.points.edited);
+        state.edit_point(0, PointEdit::Move(BrushPoint { x: 0.125, y: 0.375 }));
+        assert!(cancel.load(Ordering::Acquire));
+        let edited = state.draft.as_ref().unwrap().stroke.clone();
+        std::fs::write(
+            &path,
+            b"this is a different regular fixture at the same path",
+        )?;
+        state.edit_point(0, PointEdit::Move(BrushPoint { x: 0.125, y: 0.5 }));
+        assert_eq!(state.draft.as_ref().unwrap().stroke, edited);
+        assert!(state.points.stale_file);
+        state.points.draw_mode();
+        assert!(!state.points.active && state.points.stale_file && state.points.stamp.is_some());
+        Ok(())
     }
 
     #[test]
