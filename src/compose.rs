@@ -52,6 +52,8 @@ mod caption_render;
 mod linked_audio_render;
 #[path = "native_v1_render.rs"]
 mod native_v1_render;
+#[path = "reverse24.rs"]
+mod reverse24;
 #[path = "pip_chroma_render.rs"]
 mod pip_chroma_render;
 pub use pip_chroma_render::PipChromaSourceWitness;
@@ -3718,6 +3720,7 @@ fn render_timeline(
     let mut temporal_spool_bytes = 0_u64;
     let mut previous_video: Option<ClipVideo> = None;
     let mut proved_vector709 = None;
+    let mut proved_reverse24 = None;
     let mut sent = 0.0_f32;
     on_progress(0.0);
     let mut report = |value: f32| {
@@ -3882,6 +3885,21 @@ fn render_timeline(
             .then(|| proxies.pick(clip, video))
             .flatten()
         });
+        let exact_reverse24 = reverse24::certify(
+            tools,
+            timeline,
+            clip,
+            reverse24::Request {
+                authored_fps,
+                program_start: span.start,
+                picture_frames: span.end - span.start,
+                total_frames,
+                original_seek_ms: seek,
+                original_streams,
+                proxy_selected: proxy.is_some(),
+            },
+            cancel,
+        )?;
         // The original input remains live for SoundPlan, with the exact
         // original audio stream and seek. Video-only substitutions need
         // no otherwise-unused second decoder/input.
@@ -3949,6 +3967,7 @@ fn render_timeline(
             .get(&clip.id)
             .and_then(|grade| grade.filter())
             .map_or_else(String::new, |filter| format!(",{filter}"));
+        let mut using_exact_reverse24 = false;
         let picture = if let Some(window) = native_window {
             format!("{}{grade},{canvas}", window.video_filter(video))
         } else if let Some(source) = conformed {
@@ -3967,6 +3986,11 @@ fn render_timeline(
                 &mut curve_budget,
             )?;
             format!("{source}{grade},{canvas}")
+        } else if let Some(exact) = exact_reverse24 {
+            let picture = exact.video_filter(&canvas);
+            using_exact_reverse24 = true;
+            proved_reverse24 = Some(exact);
+            picture
         } else {
             match retime {
                 Retime::Forward { speed } => {
@@ -4106,7 +4130,11 @@ fn render_timeline(
             seek: video_seek,
             formats,
             frames: length,
-            filter: if native_window.is_some() || conformed.is_some() || lut.is_some() {
+            filter: if native_window.is_some()
+                || conformed.is_some()
+                || lut.is_some()
+                || using_exact_reverse24
+            {
                 // A proved decoded picture is never filled by a clone.
                 // Each ordinal filter is already precisely half-open.
                 format!("{picture},format=yuv444p,{timebase}")
@@ -4890,6 +4918,10 @@ fn render_timeline(
         proxies.check_current()?;
     }
     let mut launch = |render: &mut Command| {
+        if let Some(witness) = &proved_reverse24 {
+            check_cancel(cancel)?;
+            witness.revalidate()?;
+        }
         if let Some(witness) = &proved_vector709 {
             check_cancel(cancel)?;
             witness.revalidate()?;
@@ -5008,6 +5040,10 @@ fn render_timeline(
     }
     check_cancel(cancel)?;
     if let Some(witness) = &proved_vector709 {
+        witness.revalidate()?;
+        check_cancel(cancel)?;
+    }
+    if let Some(witness) = &proved_reverse24 {
         witness.revalidate()?;
         check_cancel(cancel)?;
     }
