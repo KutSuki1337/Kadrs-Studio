@@ -119,6 +119,26 @@ struct Candidate {
     analysis: RhythmAnalysis,
 }
 
+impl Candidate {
+    fn silent_gap_timeline_samples(&self) -> Option<[u64; 2]> {
+        let gap = self.analysis.silent_gap.as_ref()?;
+        Some([
+            self.request.authored_sample(gap.first_missing_sample).ok()?,
+            self.request.authored_sample(gap.second_missing_sample).ok()?,
+        ])
+    }
+}
+
+fn analysis_status(analysis: &RhythmAnalysis) -> &'static str {
+    if analysis.grid.is_some() {
+        "Найдена устойчивая сетка. Она появится на таймлайне только после применения."
+    } else if analysis.silent_gap.is_some() {
+        "Сетка не построена. Маркеры не изменились."
+    } else {
+        "Устойчивую сетку не удалось определить. Автоматические маркеры не созданы."
+    }
+}
+
 struct Job {
     request: Request,
     cancel: Arc<AtomicBool>,
@@ -420,13 +440,8 @@ impl Studio {
                     {
                         match result {
                             Ok(analysis) => {
-                                let had_grid = analysis.grid.is_some();
+                                self.rhythm15.info(analysis_status(&analysis));
                                 self.rhythm15.candidate = Some(Candidate { request, analysis });
-                                self.rhythm15.info(if had_grid {
-                                    "Найдена устойчивая сетка. Она появится на таймлайне только после применения."
-                                } else {
-                                    "Устойчивую сетку не удалось определить. Автоматические маркеры не созданы."
-                                });
                             }
                             Err(error) => self
                                 .rhythm15
@@ -810,15 +825,33 @@ fn analysis_panel(
                 }
             }
         } else {
-            ui.label(
-                Rich::new("Устойчивой сетки нет")
-                    .strong()
-                    .color(design::TITLE),
-            );
-            ui.weak(format!(
-                "Обнаружено атак звука: {}. Они не считаются битами; BPM и фаза не определены.",
-                candidate.analysis.onsets.len(),
-            ));
+            if candidate.analysis.silent_gap.is_some() {
+                ui.label(
+                    Rich::new("Две расчётные позиции попали в почти цифровую тишину")
+                        .strong()
+                        .color(design::TITLE),
+                );
+                if let Some([first, second]) = candidate.silent_gap_timeline_samples() {
+                    ui.weak(format!(
+                        "Расчётные позиции на таймлайне: {first} и {second} сэмплов (48 кГц). Это не маркеры."
+                    ));
+                }
+                ui.label("Попробуйте проанализировать более короткий участок до или после паузы.");
+                ui.weak(format!(
+                    "Обнаружено атак звука: {}. Сетка не построена.",
+                    candidate.analysis.onsets.len(),
+                ));
+            } else {
+                ui.label(
+                    Rich::new("Устойчивой сетки нет")
+                        .strong()
+                        .color(design::TITLE),
+                );
+                ui.weak(format!(
+                    "Обнаружено атак звука: {}. Они не считаются битами; BPM и фаза не определены.",
+                    candidate.analysis.onsets.len(),
+                ));
+            }
             draw_candidates(ui, candidate);
         }
     }
@@ -1104,6 +1137,47 @@ mod tests {
         assert!(stamp.matches(&clip));
         clip.start_ms += 1;
         assert!(!stamp.matches(&clip));
+    }
+
+    #[test]
+    fn silent_gap_is_distinct_and_positions_use_timeline_clock_without_trim() {
+        let request = Request {
+            clip: SourceStamp {
+                id: 8,
+                path: PathBuf::from("sample.wav"),
+                source_duration_ms: 8_000,
+                in_ms: 760,
+                out_ms: 5_000,
+                start_ms: 2_500,
+                track: 1,
+            },
+            offset_ms: 840,
+            duration_ms: 2_000,
+        };
+        let mut candidate = Candidate {
+            request,
+            analysis: RhythmAnalysis {
+                onsets: Vec::new(),
+                grid: None,
+                silent_gap: None,
+            },
+        };
+        assert_eq!(candidate.silent_gap_timeline_samples(), None);
+        assert!(analysis_status(&candidate.analysis).starts_with("Устойчивую сетку"));
+        candidate.analysis.silent_gap = Some(kadrs::rhythm::RhythmSilentGap {
+            first_missing_sample: 24_001,
+            second_missing_sample: 48_003,
+        });
+        assert_eq!(
+            candidate.silent_gap_timeline_samples(),
+            Some([184_321, 208_323])
+        );
+        assert_eq!(
+            analysis_status(&candidate.analysis),
+            "Сетка не построена. Маркеры не изменились."
+        );
+        candidate.analysis.silent_gap.as_mut().unwrap().second_missing_sample = 96_000;
+        assert_eq!(candidate.silent_gap_timeline_samples(), None);
     }
 
     #[test]

@@ -31,6 +31,8 @@ const FINAL_TOLERANCE: f64 = 0.043 * RATE;
 const PERIOD_BIN: f64 = 240.0;
 const TEMPO_PEAKS: usize = 19;
 const PHASE_BINS: usize = 48;
+const QUIET_PCM_LIMIT: f32 = 1.0 / 32_768.0;
+const QUIET_SCAN_CHUNK: usize = 4_096; // stereo frames
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -86,10 +88,21 @@ pub struct RhythmGrid {
     pub confidence: f32,
 }
 
+/// Why one otherwise accepted legacy grid was withheld. These two positions
+/// are relative to the analyzed PCM buffer, not authorable beat markers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RhythmSilentGap {
+    pub first_missing_sample: u64,
+    pub second_missing_sample: u64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct RhythmAnalysis {
     pub onsets: Vec<RhythmOnset>,
     pub grid: Option<RhythmGrid>,
+    /// Earliest complete near-digital-silent two-slot break, if a fitted
+    /// grid would otherwise have inferred both positions across it.
+    pub silent_gap: Option<RhythmSilentGap>,
 }
 
 fn check_cancel(cancel: &AtomicBool) -> Result<()> {
@@ -112,9 +125,13 @@ pub fn analyze_rhythm(frames: &[[f32; 2]], cancel: &AtomicBool) -> Result<Rhythm
     check_cancel(cancel)?;
     validate_length(frames.len())?;
     let onsets = extract_onsets(frames, cancel)?;
-    let grid = infer_grid(&onsets, frames.len(), cancel)?;
+    let (grid, silent_gap) = infer_grid(&onsets, frames, cancel)?;
     check_cancel(cancel)?;
-    Ok(RhythmAnalysis { onsets, grid })
+    Ok(RhythmAnalysis {
+        onsets,
+        grid,
+        silent_gap,
+    })
 }
 
 fn extract_onsets(frames: &[[f32; 2]], cancel: &AtomicBool) -> Result<Vec<RhythmOnset>> {
@@ -375,24 +392,30 @@ struct Matched {
     error: f64,
 }
 
+fn assigned_attack(onset: Attack, period: f64, anchor: f64, tolerance: f64) -> Option<Matched> {
+    let index = ((onset.sample - anchor) / period).round() as i64;
+    let error = onset.sample - (anchor + index as f64 * period);
+    if error.abs() > tolerance {
+        return None;
+    }
+    Some(Matched {
+        index,
+        onset,
+        error,
+    })
+}
+
 fn assign(attacks: &[Attack], period: f64, anchor: f64, tolerance: f64) -> Vec<Matched> {
     let tolerance = tolerance.min(0.17 * period);
     let mut matched: Vec<Matched> = Vec::new();
     let quality = |m: &Matched| m.onset.salience * (1.0 - 0.40 * m.error.abs() / tolerance);
     for &onset in attacks {
-        let index = ((onset.sample - anchor) / period).round() as i64;
-        let error = onset.sample - (anchor + index as f64 * period);
-        if error.abs() > tolerance {
+        let Some(current) = assigned_attack(onset, period, anchor, tolerance) else {
             continue;
-        }
-        let current = Matched {
-            index,
-            onset,
-            error,
         };
         if let Some(previous) = matched
             .last_mut()
-            .filter(|previous| previous.index == index)
+            .filter(|previous| previous.index == current.index)
         {
             if quality(&current) > quality(previous) {
                 *previous = current;
@@ -540,13 +563,100 @@ fn octave_penalty(fast: &Fit, half: &Fit, middle: f64) -> f64 {
     }
 }
 
+fn rounded_grid_sample(fit: &Fit, index: i64) -> f64 {
+    (fit.anchor + index as f64 * fit.period).round()
+}
+
+fn whole_quiet_window(
+    frames: &[[f32; 2]],
+    first: u64,
+    second: u64,
+    margin: u64,
+    cancel: &AtomicBool,
+) -> Result<bool> {
+    if first >= second {
+        return Ok(false);
+    }
+    let window = (|| {
+        let start = usize::try_from(first.checked_sub(margin)?).ok()?;
+        let end = usize::try_from(second.checked_add(margin)?.checked_add(1)?).ok()?;
+        frames.get(start..end)
+    })();
+    let Some(window) = window else {
+        // Never clip or pad a partially observed window to claim silence.
+        return Ok(false);
+    };
+    for chunk in window.chunks(QUIET_SCAN_CHUNK) {
+        check_cancel(cancel)?;
+        if !chunk
+            .iter()
+            .all(|&[left, right]| left.abs() <= QUIET_PCM_LIMIT && right.abs() <= QUIET_PCM_LIMIT)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn earliest_silent_gap(
+    attacks: &[Attack],
+    fit: &Fit,
+    frames: &[[f32; 2]],
+    cancel: &AtomicBool,
+) -> Result<Option<RhythmSilentGap>> {
+    let tolerance = FINAL_TOLERANCE.min(0.17 * fit.period);
+    let margin = (fit.period / 5.0).ceil() as u64;
+    let mut previous = None;
+    for (i, &onset) in attacks.iter().enumerate() {
+        if i % QUIET_SCAN_CHUNK == 0 {
+            check_cancel(cancel)?;
+        }
+        let Some(matched) = assigned_attack(onset, fit.period, fit.anchor, tolerance) else {
+            continue;
+        };
+        let Some(left) = previous.replace(matched.index) else {
+            continue;
+        };
+        // Attacks are chronological, and assign() keeps one per slot.
+        // Which of several attacks wins inside a slot cannot change its
+        // occupancy, so reuse the exact classifier with no extra buffer.
+        if matched.index.checked_sub(left) != Some(3) {
+            continue;
+        }
+        // The +1/+2 are strictly inside this checked three-slot span.
+        // These are the same rounded, unshifted samples emitted by the grid.
+        let first = rounded_grid_sample(fit, left + 1);
+        let second = rounded_grid_sample(fit, left + 2);
+        if first < 0.0 || second >= frames.len() as f64 || first >= second {
+            continue;
+        }
+        let (first_missing_sample, second_missing_sample) = (first as u64, second as u64);
+        // Two distinct gaps are separated by a matched beat; with p/5
+        // margins these windows cannot overlap. At worst scan one PCM pass.
+        if whole_quiet_window(
+            frames,
+            first_missing_sample,
+            second_missing_sample,
+            margin,
+            cancel,
+        )? {
+            return Ok(Some(RhythmSilentGap {
+                first_missing_sample,
+                second_missing_sample,
+            }));
+        }
+    }
+    Ok(None)
+}
+
 fn infer_grid(
     onsets: &[RhythmOnset],
-    length: usize,
+    frames: &[[f32; 2]],
     cancel: &AtomicBool,
-) -> Result<Option<RhythmGrid>> {
+) -> Result<(Option<RhythmGrid>, Option<RhythmSilentGap>)> {
+    let length = frames.len();
     if onsets.len() < 6 || (length as f64) < 3.0 * RATE {
-        return Ok(None);
+        return Ok((None, None));
     }
     let attacks: Vec<_> = onsets
         .iter()
@@ -589,27 +699,36 @@ fn infer_grid(
             .then(ap.anchor.total_cmp(&bp.anchor))
     });
     let Some(&(score, fit)) = ranked.first() else {
-        return Ok(None);
+        return Ok((None, None));
     };
     let margin = ranked.get(1).map_or(0.20, |&(second, _)| score - second);
     if score < 0.68 || margin < 0.042 {
-        return Ok(None);
+        return Ok((None, None));
     }
     let beats: Vec<_> = (fit.first..=fit.last)
-        .map(|k| (fit.anchor + k as f64 * fit.period).round())
+        .map(|k| rounded_grid_sample(fit, k))
         .filter(|&sample| sample >= 0.0 && sample < length as f64)
         .map(|sample| sample as u64)
         .collect();
     let Some(&phase_sample) = beats.first() else {
-        return Ok(None);
+        return Ok((None, None));
     };
-    Ok(Some(RhythmGrid {
-        bpm: 60.0 * RATE / fit.period,
-        phase_sample,
-        period_samples: fit.period,
-        beats,
-        confidence: (score * 0.82 + (margin / 0.20).clamp(0.0, 1.0) * 0.18).clamp(0.0, 1.0) as f32,
-    }))
+    // Only the already accepted legacy winner can produce this reason.
+    // Never refit, choose a runner-up, or emit a partial grid around a break.
+    if let Some(gap) = earliest_silent_gap(&attacks, fit, frames, cancel)? {
+        return Ok((None, Some(gap)));
+    }
+    Ok((
+        Some(RhythmGrid {
+            bpm: 60.0 * RATE / fit.period,
+            phase_sample,
+            period_samples: fit.period,
+            beats,
+            confidence: (score * 0.82 + (margin / 0.20).clamp(0.0, 1.0) * 0.18).clamp(0.0, 1.0)
+                as f32,
+        }),
+        None,
+    ))
 }
 
 #[cfg(test)]
@@ -750,6 +869,144 @@ mod tests {
         let result = analyze_rhythm(&pcm(2.7, &short), &cancel).unwrap();
         assert!(result.onsets.len() >= 6);
         assert!(result.grid.is_none());
+    }
+
+    fn test_fit(period: f64, anchor: f64, first: i64, last: i64) -> Fit {
+        Fit {
+            period,
+            anchor,
+            first,
+            last,
+            score: 0.9,
+            parity: [1.0; 2],
+        }
+    }
+
+    fn test_attack(sample: f64) -> Attack {
+        Attack {
+            sample,
+            salience: 0.8,
+        }
+    }
+
+    #[test]
+    fn silent_gap_uses_rounded_positions_and_both_inclusive_stereo_edges() -> Result<()> {
+        let stop = AtomicBool::new(false);
+        let fit = test_fit(24_001.25, 48_000.35, -1, 2);
+        let attacks = [test_attack(23_999.10), test_attack(96_002.85)];
+        // Independent expected missing ordinals 0/1: 48,000.35→48,000,
+        // 72,001.60→72,002; ceil(24,001.25 / 5)=4,801. Thus 76,803
+        // is the last required pair, 76,804 is already outside.
+        let expected = Some(RhythmSilentGap {
+            first_missing_sample: 48_000,
+            second_missing_sample: 72_002,
+        });
+        let quiet = 1.0_f32 / 32768.0;
+        let above = f32::from_bits(quiet.to_bits() + 1);
+        let mut frames = vec![[0.2, -0.2]; 100_000];
+        frames[43_199..76_804].fill([-quiet, quiet]);
+        assert_eq!(
+            earliest_silent_gap(&attacks, &fit, &frames, &stop)?,
+            expected
+        );
+        assert_eq!(
+            earliest_silent_gap(&attacks, &fit, &frames[..76_804], &stop)?,
+            expected
+        );
+        assert!(earliest_silent_gap(&attacks, &fit, &frames[..76_803], &stop)?.is_none());
+        for (index, channel) in [(43_199, 0), (43_199, 1), (76_803, 0), (76_803, 1)] {
+            frames[index][channel] = if channel == 0 { -above } else { above };
+            assert!(earliest_silent_gap(&attacks, &fit, &frames, &stop)?.is_none());
+            frames[index] = [-quiet, quiet];
+        }
+        assert!(!whole_quiet_window(&frames, 1, 2, 4_801, &stop)?);
+        assert!(!whole_quiet_window(
+            &frames,
+            48_000,
+            u64::MAX,
+            4_801,
+            &stop
+        )?);
+        assert!(!whole_quiet_window(&frames, 72_002, 48_000, 4_801, &stop)?);
+        assert!(
+            whole_quiet_window(&frames, 48_000, 72_002, 4_801, &AtomicBool::new(true)).is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_adjacent_final_assigned_slots_and_only_the_earliest_quiet_break() -> Result<()> {
+        let stop = AtomicBool::new(false);
+        let fit = test_fit(12_000.0, 12_000.0, 0, 6);
+        // Duplicate slot 0 plus two possible two-slot gaps; the duplicate
+        // cannot add or erase occupancy regardless of its fit salience.
+        let attacks = [12_000.0, 12_100.0, 48_000.0, 84_000.0].map(test_attack);
+        let mut frames = vec![[0.0, 0.0]; 90_000];
+        assert_eq!(
+            earliest_silent_gap(&attacks, &fit, &frames, &stop)?,
+            Some(RhythmSilentGap {
+                first_missing_sample: 24_000,
+                second_missing_sample: 36_000,
+            })
+        );
+        // A single above-threshold channel at the first included frame
+        // rules out that window; the second remains eligible.
+        frames[21_600][1] = -0.000_1;
+        assert_eq!(
+            earliest_silent_gap(&attacks, &fit, &frames, &stop)?,
+            Some(RhythmSilentGap {
+                first_missing_sample: 60_000,
+                second_missing_sample: 72_000,
+            })
+        );
+        let one_gap = [12_000.0, 36_000.0, 48_000.0].map(test_attack);
+        let three_gap = [12_000.0, 60_000.0].map(test_attack);
+        assert!(earliest_silent_gap(&one_gap, &fit, &frames, &stop)?.is_none());
+        assert!(earliest_silent_gap(&three_gap, &fit, &frames, &stop)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn accepted_public_fit_yields_only_its_original_onsets_when_a_complete_gap_is_quiet(
+    ) -> Result<()> {
+        let stop = AtomicBool::new(false);
+        let phase = 0.173;
+        let hits: Vec<_> = (0..18)
+            .filter(|&i| i != 7 && i != 8)
+            .map(|i| (phase + i as f64 * 0.5, 0.8, false))
+            .collect();
+        let source = pcm(9.4, &hits);
+        // A subaudible-ish single-channel bed above the specified exact
+        // threshold cannot suppress the legacy winner or create evidence by
+        // cancellation with the opposite (silent) channel.
+        let mut control = source.clone();
+        for pair in &mut control[170_000..207_000] {
+            pair[1] = -2.0 / 32768.0;
+        }
+        let unmuted = analyze_rhythm(&control, &stop)?;
+        assert!(unmuted.silent_gap.is_none());
+        let grid = unmuted
+            .grid
+            .expect("legacy fit with two interior misses and a bed");
+        assert_eq!(grid.beats.len(), 18);
+        let original_onsets = extract_onsets(&source, &stop)?;
+        let refused = analyze_rhythm(&source, &stop)?;
+        assert!(refused.grid.is_none());
+        let gap = refused
+            .silent_gap
+            .expect("no inferred markers across this quiet break");
+        assert!(gap.first_missing_sample.abs_diff(176_304) < 720, "{gap:?}");
+        assert!(gap.second_missing_sample.abs_diff(200_304) < 720, "{gap:?}");
+        let bits = |onsets: &[RhythmOnset]| {
+            onsets
+                .iter()
+                .map(|onset| (onset.sample, onset.strength.to_bits()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(bits(&refused.onsets), bits(&original_onsets));
+        let silence = analyze_rhythm(&vec![[0.0; 2]; 3 * RHYTHM_SAMPLE_RATE as usize], &stop)?;
+        assert!(silence.grid.is_none() && silence.silent_gap.is_none());
+        Ok(())
     }
 
     #[test]

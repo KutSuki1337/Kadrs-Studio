@@ -161,9 +161,15 @@ pub fn analyze_audio_grid(
         pcm.len() as u64 == expected_len,
         "Original audio did not fill the exact AutoCut selection"
     );
-    let scored = analyze_rhythm(&pcm, cancel)?.grid
-        .context("Rhythm found no stable beat grid here; review existing project markers or pick other audio")?;
+    let analysis = analyze_rhythm(&pcm, cancel)?;
     check_cancel(cancel)?;
+    if analysis.grid.is_none() && analysis.silent_gap.is_some() {
+        anyhow::bail!(
+            "Почти цифровая тишина на двух ожидаемых долях подряд. Сетка не создана. Выберите более короткий участок или подтвердите метки проекта."
+        );
+    }
+    let scored = analysis.grid
+        .context("Rhythm found no stable beat grid here; review existing project markers or pick other audio")?;
     ensure!(
         scored.beats.iter().all(|&beat| beat < expected_len),
         "Rhythm returned a beat outside the selected original audio"
