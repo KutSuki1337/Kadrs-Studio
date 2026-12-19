@@ -112,6 +112,7 @@ pub mod speed_curve;
 pub mod srt;
 pub mod temporal_brush;
 mod temporal_brush_render;
+mod temporal_freeze_color;
 pub mod temporal_follow;
 pub mod temporal_follow_fit;
 pub mod temporal_impact;

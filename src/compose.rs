@@ -34,6 +34,7 @@ use crate::temporal_brush::{
     TemporalStroke,
 };
 use crate::temporal_brush_render::{self, BrushEffects, FollowSchedules};
+use crate::temporal_freeze_color;
 use crate::timeline::{Overlay, Timeline, TrackKind, TrackMatte, TrackMatteMode, TransitionKind};
 use crate::transform::TransformFx;
 use crate::transition_hold;
@@ -2185,7 +2186,14 @@ struct TemporalSource<'a> {
     strokes: &'a [TemporalStroke],
     effects: BrushEffects,
     reverse: Option<&'a TemporalReverseWitness>,
+    inspect_freeze_alpha: bool,
     spool_limit: u64,
+}
+
+struct TemporalSpool {
+    name: String,
+    bytes: u64,
+    effective_ordinary_freeze: bool,
 }
 
 fn prepare_temporal_source(
@@ -2195,7 +2203,7 @@ fn prepare_temporal_source(
     source: TemporalSource<'_>,
     cancel: &AtomicBool,
     progress: impl FnMut(u64),
-) -> Result<Option<(String, u64)>> {
+) -> Result<Option<TemporalSpool>> {
     let TemporalSource {
         clip_index,
         clip_id,
@@ -2203,6 +2211,7 @@ fn prepare_temporal_source(
         strokes,
         effects,
         reverse,
+        inspect_freeze_alpha,
         spool_limit,
     } = source;
     if let Some(reverse) = reverse {
@@ -2398,7 +2407,11 @@ fn prepare_temporal_source(
     if let Some(reverse) = reverse {
         reverse.revalidate()?;
     }
-    Ok(Some((name, bytes)))
+    Ok(Some(TemporalSpool {
+        name,
+        bytes,
+        effective_ordinary_freeze: inspect_freeze_alpha && plan.has_effective_ordinary_freeze(),
+    }))
 }
 
 struct ProjectiveSource<'a> {
@@ -2600,7 +2613,7 @@ pub fn render_cancelable(
         on_progress,
         None,
         timeline.base.fps,
-        None,
+        RenderRaster::Authored((timeline.base.width, timeline.base.height)),
     )
     .map(drop)
 }
@@ -2628,7 +2641,7 @@ pub fn render_original_draft_cancelable(
         on_progress,
         None,
         timeline.base.fps,
-        Some(authored_raster),
+        RenderRaster::OriginalDraft(authored_raster),
     )
     .map(drop)
 }
@@ -2657,7 +2670,7 @@ pub fn render_stabilized_preview_cancelable(
         on_progress,
         None,
         timeline.base.fps,
-        None,
+        RenderRaster::Authored((timeline.base.width, timeline.base.height)),
     )?
     .context("Нет проверенного оригинала стабилизации фона V1")
 }
@@ -2883,7 +2896,7 @@ pub fn render_with_settings_cancelable(
         on_progress,
         None,
         timeline.base.fps,
-        None,
+        RenderRaster::Authored((timeline.base.width, timeline.base.height)),
     )
     .map(drop)
 }
@@ -3134,7 +3147,7 @@ pub fn render_draft_proxies(
             on_progress,
             None,
             timeline.base.fps,
-            None,
+            RenderRaster::ProxyContext,
         )?;
         return Ok(Vec::new());
     }
@@ -3151,7 +3164,7 @@ pub fn render_draft_proxies(
         &mut on_progress,
         Some(&mut proxies),
         timeline.base.fps,
-        None,
+        RenderRaster::ProxyContext,
     ) {
         Ok(_) => Ok(proxies.used.into_iter().map(|used| used.id).collect()),
         Err(error)
@@ -3170,7 +3183,7 @@ pub fn render_draft_proxies(
                 on_progress,
                 None,
                 timeline.base.fps,
-                None,
+                RenderRaster::ProxyContext,
             )
             .context("Cannot render the draft from originals after its proxy changed")?;
             Ok(Vec::new())
@@ -3290,6 +3303,29 @@ fn program_frame_count(timeline: &Timeline, base_end: u64) -> u64 {
         .max(1)
 }
 
+enum RenderRaster {
+    Authored((u32, u32)),
+    OriginalDraft((u32, u32)),
+    // Both proxy attempts receive a working canvas, not the authored raster.
+    ProxyContext,
+}
+
+impl RenderRaster {
+    fn authored(&self) -> Option<(u32, u32)> {
+        match *self {
+            Self::Authored(raster) | Self::OriginalDraft(raster) => Some(raster),
+            Self::ProxyContext => None,
+        }
+    }
+
+    fn original_draft(&self) -> Option<(u32, u32)> {
+        match *self {
+            Self::OriginalDraft(raster) => Some(raster),
+            _ => None,
+        }
+    }
+}
+
 fn render_timeline(
     tools: &MediaTools,
     timeline: &Timeline,
@@ -3299,9 +3335,10 @@ fn render_timeline(
     mut on_progress: impl FnMut(f32),
     mut proxies: Option<&mut DraftProxyInputs<'_>>,
     authored_fps: u32,
-    original_draft_raster: Option<(u32, u32)>,
+    raster: RenderRaster,
 ) -> Result<Option<StabilizeSourceWitness>> {
     check_cancel(cancel)?;
+    let original_draft_raster = raster.original_draft();
     if (timeline.source_relink_pin.is_some() || timeline.source_relink_group_pin.is_some())
         && timeline.base.fps != authored_fps
     {
@@ -3541,6 +3578,27 @@ fn render_timeline(
     let fps = timeline.base.fps;
     let base_end = spans.last().map_or(0, |span| span.end);
     let total_frames = program_frame_count(timeline, base_end);
+    let freeze_color = if let Some(authored_raster) = raster
+        .authored()
+        .filter(|_| temporal_frames > 0 && (1..=8).contains(&spans.len()))
+    {
+        let placements: Vec<_> = spans.iter().map(|span| (span.start, span.end)).collect();
+        temporal_freeze_color::certify(
+            tools,
+            timeline,
+            temporal_freeze_color::Request {
+                authored_fps,
+                authored_raster,
+                original_draft_raster,
+                spans: &placements,
+                total_frames,
+                uses_project_proxies: proxies.is_some(),
+            },
+            cancel,
+        )?
+    } else {
+        None
+    };
     let stabilization = timeline
         .motion_stabilize
         .as_ref()
@@ -3919,6 +3977,7 @@ fn render_timeline(
     let mut previous_video: Option<ClipVideo> = None;
     let mut proved_vector709 = None;
     let mut proved_reverse24 = None;
+    let mut freeze_color_spooled = false;
     let mut sent = 0.0_f32;
     on_progress(0.0);
     let mut report = |value: f32| {
@@ -4051,6 +4110,13 @@ fn render_timeline(
             _ => None,
         };
         let original_streams = (video, audio);
+        if let Some(witness) = &freeze_color {
+            ensure!(
+                witness.streams() == original_streams,
+                "Потоки Program и проверенного исходника Temporal Freeze не совпадают"
+            );
+            witness.revalidate_media(&clip.media)?;
+        }
         if let Some((_, witness)) = &stabilization {
             ensure!(
                 i == 0 && seek == 0 && witness.streams() == original_streams,
@@ -4373,7 +4439,27 @@ fn render_timeline(
             .remove(&clip.id)
             .unwrap_or_default();
         temporal_follow.check_clip(clip.id, cancel)?;
-        if let Some((name, bytes)) = prepare_temporal_source(
+        if let Some(witness) = &freeze_color {
+            check_cancel(cancel)?;
+            ensure!(
+                reverse.is_none()
+                    && current_video.path.as_os_str() == clip.media.path.as_os_str()
+                    && video == original_streams.0
+                    && temporal.iter().all(|stroke| {
+                        let (first, end) = temporal_brush_render::active_frames(stroke, fps, length);
+                        stroke.strength == 0.0
+                            || first >= end
+                            || matches!(stroke.mode, TemporalMode::Freeze { .. })
+                    }),
+                "Подготовка кадров Temporal Freeze больше не использует проверенный обычный исходник"
+            );
+            witness.revalidate_media(&clip.media)?;
+        }
+        if let Some(TemporalSpool {
+            name,
+            bytes,
+            effective_ordinary_freeze,
+        }) = prepare_temporal_source(
             tools,
             &timeline.base,
             workspace.path(),
@@ -4383,6 +4469,7 @@ fn render_timeline(
                 normalized: &current_video,
                 strokes: &temporal,
                 reverse,
+                inspect_freeze_alpha: freeze_color.is_some() && !freeze_color_spooled,
                 effects: BrushEffects {
                     program_start: span.start,
                     follows: follow,
@@ -4412,6 +4499,14 @@ fn render_timeline(
             )
         })? {
             temporal_follow.check_clip(clip.id, cancel)?;
+            if let Some(witness) = &freeze_color {
+                check_cancel(cancel)?;
+                witness.revalidate_media(&clip.media)?;
+                // Qualifying the original alone is insufficient. We need an
+                // actual staged Freeze with nonzero raster alpha and an
+                // ordinal other than its own donor.
+                freeze_color_spooled |= effective_ordinary_freeze;
+            }
             temporal_spool_bytes += bytes;
             prepared += length;
             report(prep_share * (prepared as f64 / prepared_frames as f64) as f32);
@@ -5063,8 +5158,14 @@ fn render_timeline(
         plan.append(workspace.path(), fps, &mut background, &mut graph, cancel)?;
     }
 
+    let proved_freeze_color = freeze_color.filter(|_| freeze_color_spooled);
     if stabilized {
         graph.push(format!("[{background}]format=yuv420p[video]"));
+    } else if proved_freeze_color.is_some() {
+        // Metadata only: the final pixel sampling and clock are already set.
+        graph.push(format!(
+            "[{background}]format=yuv420p,{timebase},setparams=colorspace=bt709[video]"
+        ));
     } else {
         graph.push(format!("[{background}]format=yuv420p,{timebase}[video]"));
     }
@@ -5184,6 +5285,10 @@ fn render_timeline(
             witness.revalidate()?;
         }
         if let Some(witness) = &proved_vector709 {
+            check_cancel(cancel)?;
+            witness.revalidate()?;
+        }
+        if let Some(witness) = &proved_freeze_color {
             check_cancel(cancel)?;
             witness.revalidate()?;
         }
@@ -5323,6 +5428,10 @@ fn render_timeline(
         check_cancel(cancel)?;
     }
     if let Some((_, witness)) = &stabilization {
+        witness.revalidate()?;
+        check_cancel(cancel)?;
+    }
+    if let Some(witness) = &proved_freeze_color {
         witness.revalidate()?;
         check_cancel(cancel)?;
     }

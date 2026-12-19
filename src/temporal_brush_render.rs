@@ -70,6 +70,23 @@ impl BrushRenderPlan {
         &self.anchors
     }
 
+    /// Metadata eligibility only: observe the already rasterized ordinary
+    /// Freeze plan, without altering its mask, pixels, or donor schedule.
+    /// A positive authored stroke can still miss every physical pixel, or
+    /// cover only the recipient that is itself the donor.
+    pub(crate) fn has_effective_ordinary_freeze(&self) -> bool {
+        self.strokes.iter().any(|stroke| {
+            let Donor::Freeze(donor) = stroke.donor else {
+                return false;
+            };
+            stroke.follow.is_none()
+                && stroke.impact.is_none()
+                && stroke.first < stroke.end
+                && (stroke.first != donor || stroke.end - stroke.first > 1)
+                && stroke.alpha.iter().any(|&alpha| alpha != 0)
+        })
+    }
+
     fn anchor_kind(&self) -> &'static str {
         for stroke in &self.strokes {
             match stroke.donor {
@@ -1668,6 +1685,33 @@ mod tests {
             data.fill(value + c as u8 * 12);
         }
         frame
+    }
+
+    #[test]
+    fn metadata_observes_only_a_rasterized_freeze_with_a_distinct_recipient() {
+        let stop = AtomicBool::new(false);
+        let valid = stroke(
+            1, 0, 80, TemporalMode::Freeze { anchor_ms: 0 }, point(8, 8, 32, 18),
+        );
+        let mut corner = valid.clone();
+        corner.points[0] = BrushPoint { x: 0.0, y: 0.0 };
+        corner.radius = crate::temporal_brush::MIN_TEMPORAL_RADIUS;
+        let mut only_self = valid.clone();
+        only_self.end_ms = 30;
+        let mut delay = valid.clone();
+        delay.mode = TemporalMode::Delay { delay_ms: 40 };
+        let mut quantized_away = valid.clone();
+        quantized_away.strength = 0.0001;
+        for (reference, expected) in [
+            (valid, true),
+            (corner, false),
+            (only_self, false),
+            (delay, false),
+            (quantized_away, false),
+        ] {
+            let realized = plan(32, 18, 24, 6, &[reference], &stop).unwrap().unwrap();
+            assert_eq!(realized.has_effective_ordinary_freeze(), expected);
+        }
     }
 
     #[test]
