@@ -5,15 +5,19 @@
 
 use crate::{
     media::MediaTools,
+    media_source_witness::MediaSourceWitness,
     rhythm::{
         analyze_rhythm, MAX_BEAT_MARKER_SAMPLE, MAX_RHYTHM_BPM, MIN_RHYTHM_BPM, RHYTHM_SAMPLE_RATE,
     },
-    rhythm_decode::decode_rhythm_audio,
+    rhythm_decode::{decode_rhythm_audio, decode_rhythm_audio_reviewed},
     timeline::{AudioClip, Timeline, TrackKind},
 };
 use anyhow::{ensure, Context, Result};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 const SAMPLES_PER_MS: u64 = RHYTHM_SAMPLE_RATE as u64 / 1_000;
 pub const MAX_AUTOCUT_WINDOW_MS: u64 = 45_000;
@@ -33,6 +37,54 @@ pub struct AutoCutGrid {
     /// Some for measured Rhythm confidence, None for explicitly confirmed
     /// existing project markers. Public input still needs validation.
     pub confidence: Option<f32>,
+}
+
+/// A measured grid and the local identity of the actual audio decoded for it.
+/// No receipt is created by the compatibility analyzer or by manual markers.
+#[derive(Clone, Debug)]
+pub struct ReviewedAutoCutGrid {
+    grid: AutoCutGrid,
+    source: Arc<MediaSourceWitness>,
+}
+
+/// The measured soundtrack no longer names the file behind the analysis.
+/// Match this type (including through context) to retire an analyzed draft;
+/// ordinary render errors need not discard good measurement.
+#[derive(Debug)]
+pub struct AutoCutSourceChanged(anyhow::Error);
+
+impl std::fmt::Display for AutoCutSourceChanged {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("Исходный звук изменился после анализа. Проанализируйте его заново.")
+    }
+}
+
+impl std::error::Error for AutoCutSourceChanged {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
+impl ReviewedAutoCutGrid {
+    pub fn grid(&self) -> &AutoCutGrid {
+        &self.grid
+    }
+
+    pub fn revalidate(&self) -> Result<()> {
+        self.source.revalidate().map_err(AutoCutSourceChanged)?;
+        Ok(())
+    }
+
+    pub(crate) fn canonical_path(&self) -> &Path {
+        self.source.canonical_path()
+    }
+
+    pub(crate) fn revalidate_at(&self, path: &Path) -> Result<()> {
+        self.source
+            .revalidate_at(path)
+            .map_err(AutoCutSourceChanged)?;
+        Ok(())
+    }
 }
 
 impl AutoCutGrid {
@@ -156,12 +208,50 @@ pub fn analyze_audio_grid(
         cancel,
     )
     .context("Cannot decode the selected original AutoCut audio range")?;
+    fit_audio_grid(&range, &pcm, cancel)
+}
+
+/// Measure the selected original without reusing a cached stream probe, and
+/// issue a live receipt only if that exact source remains current after fit.
+pub fn analyze_audio_grid_reviewed(
+    tools: &MediaTools,
+    t: &Timeline,
+    audio_id: u64,
+    start_ms: u64,
+    end_ms: u64,
+    cancel: &AtomicBool,
+) -> Result<ReviewedAutoCutGrid> {
+    check_cancel(cancel)?;
+    let range = AudioRange::new(t, audio_id, start_ms, end_ms)?;
+    let decoded = decode_rhythm_audio_reviewed(
+        tools,
+        &range.audio.path,
+        range.source_in_ms,
+        range.source_out_ms,
+        cancel,
+    )
+    .context("Cannot decode the selected original AutoCut audio range")?;
+    range.ensure_original_end(decoded.source_end_ms)?;
+    let grid = fit_audio_grid(&range, &decoded.frames, cancel);
+    check_cancel(cancel)?;
+    decoded.source.revalidate().map_err(AutoCutSourceChanged)?;
+    Ok(ReviewedAutoCutGrid {
+        grid: grid?,
+        source: decoded.source,
+    })
+}
+
+fn fit_audio_grid(
+    range: &AudioRange<'_>,
+    pcm: &[[f32; 2]],
+    cancel: &AtomicBool,
+) -> Result<AutoCutGrid> {
     let expected_len = range.end_sample - range.start_sample;
     ensure!(
         pcm.len() as u64 == expected_len,
         "Original audio did not fill the exact AutoCut selection"
     );
-    let analysis = analyze_rhythm(&pcm, cancel)?;
+    let analysis = analyze_rhythm(pcm, cancel)?;
     check_cancel(cancel)?;
     if analysis.grid.is_none() && analysis.silent_gap.is_some() {
         anyhow::bail!(
@@ -175,7 +265,7 @@ pub fn analyze_audio_grid(
         "Rhythm returned a beat outside the selected original audio"
     );
     let grid = AutoCutGrid {
-        audio_id,
+        audio_id: range.audio.id,
         samples: scored
             .beats
             .into_iter()
@@ -259,10 +349,15 @@ impl<'a> AudioRange<'a> {
         let (path, _, actual_end_ms) = tools
             .audio_index_cancelable(&self.audio.path, cancel)
             .context("AutoCut requires the available original local audio stream")?;
+        self.ensure_original_end(actual_end_ms)?;
+        Ok(path)
+    }
+
+    fn ensure_original_end(&self, actual_end_ms: u64) -> Result<()> {
         ensure!(
             self.audio.out_ms <= actual_end_ms && self.source_out_ms <= actual_end_ms,
             "The original audio is shorter than its project trim; relink the source before AutoCut"
         );
-        Ok(path)
+        Ok(())
     }
 }

@@ -2,12 +2,16 @@
 //! project mutation, or automatic gain). Output frames are source-trim
 //! relative, with independent left/right 48 kHz samples.
 
-use crate::media::{command, wait_bounded_with_cancel, MediaTools, AUDIO_INPUT_FORMATS};
+use crate::{
+    media::{command, wait_bounded_with_cancel, MediaTools, AUDIO_INPUT_FORMATS},
+    media_source_witness::MediaSourceWitness,
+};
 use anyhow::{bail, ensure, Context, Result};
 use std::io::{self, Read};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -43,19 +47,118 @@ pub fn decode_rhythm_audio(
     out_ms: u64,
     cancel: &AtomicBool,
 ) -> Result<Vec<[f32; 2]>> {
-    check_cancel(cancel)?;
-    ensure!(
-        media.is_absolute(),
-        "Rhythm analysis needs an absolute local audio path"
-    );
-    let duration_ms = out_ms
-        .checked_sub(in_ms)
-        .context("Rhythm out point must be after the in point")?;
-    ensure!(
-        (1..=MAX_RHYTHM_MS).contains(&duration_ms),
-        "Choose a Rhythm source range from 1 to {MAX_RHYTHM_MS} ms"
-    );
+    let range = Selection::new(media, in_ms, out_ms, cancel)?;
     let (canonical, stream, source_end_ms) = tools.audio_index_cancelable(media, cancel)?;
+    decode_selected(
+        tools,
+        &canonical,
+        stream,
+        source_end_ms,
+        range,
+        cancel,
+        || Ok(()),
+    )
+}
+
+/// The physical PCM and selected original's lifetime are bound together.
+/// The caller must revalidate after analysis and at the authoring boundary.
+#[derive(Debug)]
+pub struct ReviewedRhythmAudio {
+    pub frames: Vec<[f32; 2]>,
+    pub source_end_ms: u64,
+    pub source: Arc<MediaSourceWitness>,
+}
+
+/// Same sample clock and actual decoder as ordinary Rhythm, but with a
+/// fresh stream selection and a retained live local-original witness.
+/// A changed file never gets a receipt, even if it decodes successfully.
+pub fn decode_rhythm_audio_reviewed(
+    tools: &MediaTools,
+    media: &Path,
+    in_ms: u64,
+    out_ms: u64,
+    cancel: &AtomicBool,
+) -> Result<ReviewedRhythmAudio> {
+    let range = Selection::new(media, in_ms, out_ms, cancel)?;
+    let source = Arc::new(MediaSourceWitness::capture(media)?);
+    check_cancel(cancel)?;
+    let probe = tools.audio_index_fresh_cancelable(media, cancel);
+    check_cancel(cancel)?;
+    source
+        .revalidate_at(media)
+        .context("Rhythm original changed during fresh audio probe")?;
+    let (canonical, stream, source_end_ms) = probe?;
+    ensure!(
+        canonical.as_os_str() == source.canonical_path().as_os_str(),
+        "Rhythm probe selected a different original"
+    );
+
+    let frames = decode_selected(
+        tools,
+        source.canonical_path(),
+        stream,
+        source_end_ms,
+        range,
+        cancel,
+        || {
+            source
+                .revalidate_at(media)
+                .context("Rhythm original changed before audio decode")
+        },
+    )?;
+    source
+        .revalidate_at(media)
+        .context("Rhythm original changed during audio decode")?;
+    check_cancel(cancel)?;
+    Ok(ReviewedRhythmAudio {
+        frames,
+        source_end_ms,
+        source,
+    })
+}
+
+struct Selection {
+    in_ms: u64,
+    out_ms: u64,
+    duration_ms: u64,
+}
+
+impl Selection {
+    fn new(media: &Path, in_ms: u64, out_ms: u64, cancel: &AtomicBool) -> Result<Self> {
+        check_cancel(cancel)?;
+        ensure!(
+            media.is_absolute(),
+            "Rhythm analysis needs an absolute local audio path"
+        );
+        let duration_ms = out_ms
+            .checked_sub(in_ms)
+            .context("Rhythm out point must be after the in point")?;
+        ensure!(
+            (1..=MAX_RHYTHM_MS).contains(&duration_ms),
+            "Choose a Rhythm source range from 1 to {MAX_RHYTHM_MS} ms"
+        );
+        Ok(Self {
+            in_ms,
+            out_ms,
+            duration_ms,
+        })
+    }
+}
+
+fn decode_selected(
+    tools: &MediaTools,
+    canonical: &Path,
+    stream: u32,
+    source_end_ms: u64,
+    range: Selection,
+    cancel: &AtomicBool,
+    before_decode: impl FnOnce() -> Result<()>,
+) -> Result<Vec<[f32; 2]>> {
+    let Selection {
+        in_ms,
+        out_ms,
+        duration_ms,
+    } = range;
     check_cancel(cancel)?;
     ensure!(
         out_ms <= source_end_ms,
@@ -95,7 +198,7 @@ pub fn decode_rhythm_audio(
     if seek_ms != 0 {
         ffmpeg.args(["-ss", &seconds(seek_ms)]);
     }
-    ffmpeg.arg("-i").arg(&canonical).args([
+    ffmpeg.arg("-i").arg(canonical).args([
         "-map",
         &format!("0:{stream}"),
         "-vn",
@@ -109,6 +212,7 @@ pub fn decode_rhythm_audio(
         "f32le",
         "pipe:1",
     ]);
+    before_decode()?;
     let mut frames = decode_child(ffmpeg, expected, cancel, DECODE_TIMEOUT)
         .with_context(|| format!("Could not decode Rhythm audio {}", canonical.display()))?;
     check_cancel(cancel)?;

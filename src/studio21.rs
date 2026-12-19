@@ -2,8 +2,13 @@
 //! as an immutable Timeline Branch. It never replaces the live timeline.
 use super::*;
 use kadrs::autocut::{plan_autocut, AutoCutOptions, AutoCutPlan, MAX_AUTOCUT_DECISIONS};
-use kadrs::autocut_grid::{analyze_audio_grid, confirm_project_markers, AutoCutGrid};
-use kadrs::autocut_render::{render_autocut_preview, AutoCutPreview};
+use kadrs::autocut_grid::{
+    analyze_audio_grid_reviewed, confirm_project_markers, AutoCutGrid, AutoCutSourceChanged,
+    ReviewedAutoCutGrid,
+};
+use kadrs::autocut_render::{
+    render_autocut_preview, render_reviewed_autocut_preview, AutoCutPreview,
+};
 use kadrs::branches::{BranchStore, Revision, RevisionRow, MAX_NAME_CHARS};
 use std::collections::BTreeSet;
 use std::sync::atomic::AtomicU32;
@@ -11,6 +16,8 @@ use std::sync::atomic::AtomicU32;
 const MODAL: &str = "kadrs.autocut.v21";
 const MAX_SPAN_MS: u64 = 45_000;
 const TIME_LIMIT: u64 = 86_400_000;
+const STALE_ANALYZED_AUDIO: &str =
+    "Исходный звук изменился. Проанализируйте дорожку заново. Ветка не сохранена.";
 
 #[derive(Default)]
 pub(super) struct AutoCutUi {
@@ -56,6 +63,30 @@ enum Origin {
     Manual,
     Analyzed,
 }
+
+// Unlike the request enum, every analyzed result actually owns its bound
+// audio witness. There is no analyzed origin with a legacy unbound grid.
+enum BoundGrid {
+    Manual(AutoCutGrid),
+    Analyzed(ReviewedAutoCutGrid),
+}
+
+impl BoundGrid {
+    fn grid(&self) -> &AutoCutGrid {
+        match self {
+            Self::Manual(grid) => grid,
+            Self::Analyzed(grid) => grid.grid(),
+        }
+    }
+
+    fn analyzed(&self) -> Option<&ReviewedAutoCutGrid> {
+        match self {
+            Self::Manual(_) => None,
+            Self::Analyzed(grid) => Some(grid),
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Grid,
@@ -82,7 +113,7 @@ struct Session {
     videos: BTreeSet<u64>,
     available_videos: BTreeSet<u64>,
     confirmed: bool,
-    grid: Option<(AutoCutGrid, Origin)>,
+    grid: Option<BoundGrid>,
     every: u8,
     minimum: u64,
     excluded: BTreeSet<u64>,
@@ -148,6 +179,19 @@ impl Session {
         self.message = None;
     }
 
+    fn retire_analyzed_grid(&mut self) {
+        self.drop_grid();
+        self.page = Page::Inputs;
+        self.message(STALE_ANALYZED_AUDIO, true);
+    }
+
+    fn retire_preview(&mut self) {
+        self.result = None;
+        self.saved = None;
+        self.last_frame = 0;
+        self.page = Page::Plan;
+    }
+
     fn message(&mut self, text: impl Into<String>, warning: bool) {
         self.message = Some((text.into(), warning));
     }
@@ -173,7 +217,7 @@ impl Session {
     }
 
     fn plan(&self, exclusions: &BTreeSet<u64>) -> Result<AutoCutPlan> {
-        let Some((grid, _)) = &self.grid else {
+        let Some(grid) = &self.grid else {
             bail!("Сначала подтвердите ритмическую сетку.");
         };
         let selected = self.ordered_ids();
@@ -181,7 +225,7 @@ impl Session {
         let skipped = exclusions.iter().copied().collect::<Vec<_>>();
         plan_autocut(
             &self.stamp.cut,
-            grid,
+            grid.grid(),
             &selected,
             &skipped,
             AutoCutOptions {
@@ -247,10 +291,14 @@ struct Work {
     result: mpsc::Receiver<Reply>,
 }
 type SavedRevision = (Revision, Result<Vec<RevisionRow>>);
+struct SaveFailure {
+    error: anyhow::Error,
+    retire_preview: bool,
+}
 enum Reply {
-    Grid(Origin, Result<AutoCutGrid>),
+    Grid(Result<BoundGrid>),
     Render(Result<(AutoCutPreview, Vec<u8>)>),
-    Save(Result<SavedRevision>),
+    Save(std::result::Result<SavedRevision, SaveFailure>),
 }
 struct Playing {
     preview: Arc<AutoCutPreview>,
@@ -419,12 +467,14 @@ impl Studio {
                 }
                 self.autocut_launch(ctx, Kind::Grid, move |cancel, _| {
                     let result = match origin {
-                        Origin::Manual => confirm_project_markers(&cut, audio_id, start, end),
+                        Origin::Manual => confirm_project_markers(&cut, audio_id, start, end)
+                            .map(BoundGrid::Manual),
                         Origin::Analyzed => {
-                            analyze_audio_grid(&tools, &cut, audio_id, start, end, &cancel)
+                            analyze_audio_grid_reviewed(&tools, &cut, audio_id, start, end, &cancel)
+                                .map(BoundGrid::Analyzed)
                         }
                     };
-                    Reply::Grid(origin, result)
+                    Reply::Grid(result)
                 });
             }
             Action::Plan | Action::Exclude(_) | Action::Include(_) => {
@@ -451,7 +501,20 @@ impl Studio {
                 }
             }
             Action::Render => {
-                let Some(plan) = &session.plan else { return };
+                let (Some(plan), Some(grid)) = (&session.plan, &session.grid) else {
+                    return;
+                };
+                let analyzed = grid.analyzed().cloned();
+                // Only an explicit render action may check the live file.
+                if analyzed
+                    .as_ref()
+                    .is_some_and(|grid| grid.revalidate().is_err())
+                {
+                    if let Some(session) = &mut self.autocut21.edit {
+                        session.retire_analyzed_grid();
+                    }
+                    return;
+                }
                 let draft = plan.timeline.clone();
                 let tools = match self.tools() {
                     Ok(tools) => tools,
@@ -471,9 +534,13 @@ impl Studio {
                 self.autocut_launch(ctx, Kind::Render, move |cancel, progress| {
                     let result = (|| {
                         let _gate = candidate_render_gate(&gate, &cancel)?;
-                        let preview = render_autocut_preview(&tools, &draft, &cancel, |p| {
-                            write_progress(&progress, p)
-                        })?;
+                        let on_progress = |p| write_progress(&progress, p);
+                        let preview = match &analyzed {
+                            Some(grid) => render_reviewed_autocut_preview(
+                                &tools, &draft, grid, &cancel, on_progress,
+                            ),
+                            None => render_autocut_preview(&tools, &draft, &cancel, on_progress),
+                        }?;
                         anyhow::ensure!(!cancel.load(Ordering::Acquire), "Предпросмотр отменён");
                         let sample = Clip {
                             id: 0,
@@ -483,14 +550,13 @@ impl Studio {
                             blur_frames: 0,
                             volume: 1.0,
                         };
-                        let poster = tools.preview(
-                            &sample,
-                            0,
-                            preview.width,
-                            preview.height,
-                            preview.fps,
-                        )?;
-                        Ok((preview, poster))
+                        let poster =
+                            tools.preview(&sample, 0, preview.width, preview.height, preview.fps);
+                        if analyzed.is_some() {
+                            // Poster work is still part of the reviewed result.
+                            preview.matches_sources(&draft)?;
+                        }
+                        Ok((preview, poster?))
                     })();
                     Reply::Render(result)
                 });
@@ -510,14 +576,45 @@ impl Studio {
                 let draft = plan.timeline.clone();
                 let file = file.clone();
                 let preview = rendered.preview.clone();
+                let analyzed = session
+                    .grid
+                    .as_ref()
+                    .and_then(BoundGrid::analyzed)
+                    .is_some();
                 self.autocut_launch(ctx, Kind::Save, move |_, _| {
                     let result = BranchStore::for_project(&file).and_then(|store| {
-                        preview.matches_sources(&draft)?;
-                        store
-                            .snapshot(&name, &draft)
+                        preview
+                            .save_branch(&store, &name, &draft)
                             .map(|revision| (revision, store.list()))
                     });
-                    Reply::Save(result)
+                    Reply::Save(result.map_err(|error| {
+                        if analyzed && error.downcast_ref::<AutoCutSourceChanged>().is_none() {
+                            // Preserve a sound grid for unrelated save errors or a changed
+                            // video source. The latter requires a new Preview, not new audio
+                            // analysis. If the soundtrack is stale too, its receipt wins.
+                            match preview.matches_sources(&draft) {
+                                Err(stale)
+                                    if stale.downcast_ref::<AutoCutSourceChanged>().is_some() =>
+                                {
+                                    return SaveFailure {
+                                        error: stale,
+                                        retire_preview: false,
+                                    };
+                                }
+                                Err(_) => {
+                                    return SaveFailure {
+                                        error,
+                                        retire_preview: true,
+                                    };
+                                }
+                                Ok(()) => {}
+                            }
+                        }
+                        SaveFailure {
+                            error,
+                            retire_preview: false,
+                        }
+                    }))
                 });
             }
             _ => {}
@@ -527,6 +624,22 @@ impl Studio {
     fn autocut_notice(&mut self, text: impl Into<String>, warning: bool) {
         if let Some(session) = &mut self.autocut21.edit {
             session.message(text, warning);
+        }
+    }
+
+    fn autocut_failure(&mut self, prefix: &str, error: anyhow::Error, retire_preview: bool) {
+        if let Some(session) = &mut self.autocut21.edit {
+            if error.downcast_ref::<AutoCutSourceChanged>().is_some() {
+                session.retire_analyzed_grid();
+            } else if retire_preview {
+                session.retire_preview();
+                session.message(
+                    "Ветка не сохранена: исходники изменились. Создайте предпросмотр заново.",
+                    true,
+                );
+            } else {
+                session.message(format!("{prefix}: {error:#}"), true);
+            }
         }
     }
 
@@ -655,19 +768,38 @@ impl Studio {
             return;
         }
         match result {
-            Some(Reply::Grid(origin, Ok(grid))) => {
+            Some(Reply::Grid(Ok(grid))) => {
                 if let Some(session) = &mut self.autocut21.edit {
-                    session.grid = Some((grid, origin));
-                    session.message(match origin {
-                        Origin::Manual => "Маркеры подтверждены. Постройте план по этой сетке.",
-                        Origin::Analyzed => "Сетка рассчитана. Проверьте её и явно постройте план по этой сетке.",
-                    }, false);
+                    if grid
+                        .analyzed()
+                        .is_some_and(|receipt| receipt.revalidate().is_err())
+                    {
+                        session.retire_analyzed_grid();
+                        return;
+                    }
+                    let message = match &grid {
+                        BoundGrid::Manual(_) => "Маркеры подтверждены. Постройте план по этой сетке.",
+                        BoundGrid::Analyzed(_) => "Сетка рассчитана. Проверьте её и явно постройте план по этой сетке.",
+                    };
+                    session.grid = Some(grid);
+                    session.message(message, false);
                 }
             }
-            Some(Reply::Grid(_, Err(error))) => {
-                self.autocut_notice(format!("Устойчивую сетку не получили: {error:#}"), true)
+            Some(Reply::Grid(Err(error))) => {
+                self.autocut_failure("Устойчивую сетку не получили", error, false);
             }
             Some(Reply::Render(Ok((preview, poster)))) => {
+                if let Some(session) = &mut self.autocut21.edit {
+                    if session
+                        .grid
+                        .as_ref()
+                        .and_then(BoundGrid::analyzed)
+                        .is_some_and(|receipt| receipt.revalidate().is_err())
+                    {
+                        session.retire_analyzed_grid();
+                        return;
+                    }
+                }
                 if let Some(image) = frame_image(preview.width, preview.height, &poster) {
                     let texture =
                         ctx.load_texture("autocut-candidate", image, egui::TextureOptions::LINEAR);
@@ -684,7 +816,7 @@ impl Studio {
                 }
             }
             Some(Reply::Render(Err(error))) => {
-                self.autocut_notice(format!("Предпросмотр не создан: {error:#}"), true)
+                self.autocut_failure("Предпросмотр не создан", error, false);
             }
             Some(Reply::Save(Ok((revision, rows)))) => {
                 self.branch_refresh_after_merge(rows);
@@ -695,8 +827,8 @@ impl Studio {
                 }
                 self.note(message);
             }
-            Some(Reply::Save(Err(error))) => {
-                self.autocut_notice(format!("Ветка не сохранена: {error:#}"), true)
+            Some(Reply::Save(Err(failure))) => {
+                self.autocut_failure("Ветка не сохранена", failure.error, failure.retire_preview);
             }
             None => self.autocut_notice("Рабочий поток завершился без результата.", true),
         }
@@ -1085,12 +1217,13 @@ fn audio_title(audio: &AudioClip) -> String {
         audio.id
     )
 }
-fn grid_caption(ui: &mut egui::Ui, grid: Option<&(AutoCutGrid, Origin)>) {
-    if let Some((model, origin)) = grid {
-        let label = match origin {
-            Origin::Manual => "Источник сетки: маркеры, явно подтверждённые вами. Это не результат распознавания.",
-            Origin::Analyzed => "Источник сетки: локальный анализ устойчивого ритма. Оценка, а не гарантия каждого удара.",
+fn grid_caption(ui: &mut egui::Ui, grid: Option<&BoundGrid>) {
+    if let Some(grid) = grid {
+        let label = match grid {
+            BoundGrid::Manual(_) => "Источник сетки: маркеры, явно подтверждённые вами. Это не результат распознавания.",
+            BoundGrid::Analyzed(_) => "Источник сетки: локальный анализ устойчивого ритма. Оценка, а не гарантия каждого удара.",
         };
+        let model = grid.grid();
         let detail = model.confidence.map_or_else(
             || format!("{} · Опоры: {}", label, model.samples.len()),
             |confidence| {

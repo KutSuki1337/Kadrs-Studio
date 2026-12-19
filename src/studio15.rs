@@ -1,16 +1,19 @@
 use super::*;
 use kadrs::{
+    media_source_witness::MediaSourceWitness,
     rhythm::{
         analyze_rhythm, BeatMarker, RhythmAnalysis, MAX_BEAT_MARKERS, MAX_RHYTHM_ANALYSIS_MS,
         RHYTHM_SAMPLE_RATE,
     },
-    rhythm_decode::decode_rhythm_audio,
+    rhythm_decode::decode_rhythm_audio_reviewed,
     timeline::{AudioClip, Track},
 };
 use std::collections::BTreeSet;
 
 const MODAL_ID: &str = "kadrs.rhythm.v15";
 const SAMPLES_PER_MS: u64 = RHYTHM_SAMPLE_RATE as u64 / 1000;
+const STALE_RHYTHM_SOURCE: &str =
+    "Исходный звук изменился. Проанализируйте участок заново. Маркеры не изменились.";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SourceStamp {
@@ -117,6 +120,13 @@ impl Request {
 struct Candidate {
     request: Request,
     analysis: RhythmAnalysis,
+    // A description without an accepted grid never retains authority.
+    source: Option<Arc<MediaSourceWitness>>,
+}
+
+struct AnalyzedRhythm {
+    analysis: RhythmAnalysis,
+    source: Option<Arc<MediaSourceWitness>>,
 }
 
 impl Candidate {
@@ -148,7 +158,7 @@ struct Job {
 
 enum Event {
     Analyzing,
-    Done(Result<RhythmAnalysis>),
+    Done(Result<AnalyzedRhythm>),
 }
 
 impl Drop for Job {
@@ -220,6 +230,13 @@ impl RhythmUi {
     fn close(&mut self) {
         self.open = false;
         self.job = None;
+        if self
+            .candidate
+            .as_ref()
+            .is_some_and(|candidate| candidate.source.is_some())
+        {
+            self.candidate = None;
+        }
         self.edit = None;
         self.status = None;
     }
@@ -439,9 +456,21 @@ impl Studio {
                         && self.cut.audio.iter().any(|clip| request.clip.matches(clip))
                     {
                         match result {
-                            Ok(analysis) => {
-                                self.rhythm15.info(analysis_status(&analysis));
-                                self.rhythm15.candidate = Some(Candidate { request, analysis });
+                            Ok(AnalyzedRhythm { analysis, source }) => {
+                                // This only runs on the one completed job event, not on paint.
+                                if source.as_ref().is_some_and(|source| {
+                                    source.revalidate_at(&request.clip.path).is_err()
+                                }) {
+                                    self.rhythm15.candidate = None;
+                                    self.rhythm15.error(STALE_RHYTHM_SOURCE);
+                                } else {
+                                    self.rhythm15.info(analysis_status(&analysis));
+                                    self.rhythm15.candidate = Some(Candidate {
+                                        request,
+                                        analysis,
+                                        source,
+                                    });
+                                }
                             }
                             Err(error) => self
                                 .rhythm15
@@ -477,12 +506,19 @@ impl Studio {
                 .name("kadrs-rhythm".into())
                 .spawn(move || {
                     let result = (|| {
-                        let frames =
-                            decode_rhythm_audio(&tools, &path, start, end, &worker_cancel)?;
+                        let decoded =
+                            decode_rhythm_audio_reviewed(&tools, &path, start, end, &worker_cancel)?;
                         anyhow::ensure!(!worker_cancel.load(Ordering::Relaxed), "Анализ отменён.");
                         let _ = tx.send(Event::Analyzing);
                         worker_ctx.request_repaint();
-                        analyze_rhythm(&frames, &worker_cancel)
+                        let analysis = analyze_rhythm(&decoded.frames, &worker_cancel)?;
+                        anyhow::ensure!(!worker_cancel.load(Ordering::Relaxed), "Анализ отменён.");
+                        decoded
+                            .source
+                            .revalidate_at(&path)
+                            .context(STALE_RHYTHM_SOURCE)?;
+                        let source = analysis.grid.is_some().then_some(decoded.source);
+                        Ok(AnalyzedRhythm { analysis, source })
                     })();
                     let _ = tx.send(Event::Done(result));
                     worker_ctx.request_repaint();
@@ -538,6 +574,19 @@ impl Studio {
             })
             .collect::<Result<Vec<_>>>()?;
         let (next, count) = merge(&self.cut.beat_markers, &samples)?;
+        let current_source = candidate
+            .source
+            .as_ref()
+            .context(STALE_RHYTHM_SOURCE)
+            .and_then(|source| {
+                source
+                    .revalidate_at(&request.clip.path)
+                    .context(STALE_RHYTHM_SOURCE)
+            });
+        if current_source.is_err() {
+            self.rhythm15.candidate = None;
+            bail!("{STALE_RHYTHM_SOURCE}");
+        }
         if count == 0 {
             self.rhythm15.info("Эти маркеры уже есть на таймлайне.");
             return Ok(());
@@ -804,7 +853,7 @@ fn analysis_panel(
                     ui.horizontal_wrapped(|ui| {
                         if ui
                             .add_enabled(
-                                !busy && count > 0,
+                                !busy && count > 0 && candidate.source.is_some(),
                                 mint_button("Добавить сетку на таймлайн"),
                             )
                             .clicked()
@@ -1161,6 +1210,7 @@ mod tests {
                 grid: None,
                 silent_gap: None,
             },
+            source: None,
         };
         assert_eq!(candidate.silent_gap_timeline_samples(), None);
         assert!(analysis_status(&candidate.analysis).starts_with("Устойчивую сетку"));

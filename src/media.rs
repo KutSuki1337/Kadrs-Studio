@@ -642,6 +642,39 @@ impl MediaTools {
         Ok((path, probe.index, probe.duration_ms))
     }
 
+    /// Guarded authoring must actually probe the current local original.
+    /// Never read, replace, or seed the compatibility audio probe cache.
+    /// The caller retains and revalidates the live source witness.
+    pub(crate) fn audio_index_fresh_cancelable(
+        &self,
+        path: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<(PathBuf, u32, u64)> {
+        ensure!(!cancel.load(Ordering::Relaxed), "Audio probe canceled");
+        let (path, _) = local_file(path)?;
+        let probe = self.probe_audio_fresh(&path, Some(cancel))?;
+        Ok((path, probe.index, probe.duration_ms))
+    }
+
+    /// Measured Preview must not inherit a stream index measured for an
+    /// earlier same-size/mtime pathname. Keep other tool state and create
+    /// a fresh, isolated compatibility cache for this one preview job.
+    pub(crate) fn isolated_audio_probe_cache(&self) -> Self {
+        let mut isolated = self.clone();
+        isolated.audio_cache = Arc::new(Mutex::new(HashMap::new()));
+        isolated
+    }
+
+    /// Forget one (already verified canonical) input after a successful
+    /// guarded Preview. A later ordinary export will select it anew. This
+    /// only removes a key; it does not touch the file or other caches.
+    pub(crate) fn evict_audio_probe_for_canonical(&self, canonical: &Path) {
+        self.audio_cache
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(canonical);
+    }
+
     fn probe_audio_local(
         &self,
         path: &Path,
@@ -671,14 +704,7 @@ impl MediaTools {
                 }
             }
         }
-        let probe = self
-            .probe_bytes_cancelable(path, cancel)
-            .and_then(|bytes| parse_audio(&bytes))
-            .with_context(|| format!("Could not read audio {}", path.display()))?;
-        ensure!(
-            !cancel.is_some_and(|stop| stop.load(Ordering::Relaxed)),
-            "Audio probe canceled"
-        );
+        let probe = self.probe_audio_fresh(path, cancel)?;
         if let Some(modified) = modified {
             let mut cache = self.audio_cache.lock().unwrap_or_else(|e| e.into_inner());
             if cache.len() >= 512 {
@@ -693,6 +719,18 @@ impl MediaTools {
                 },
             );
         }
+        Ok(probe)
+    }
+
+    fn probe_audio_fresh(&self, path: &Path, cancel: Option<&AtomicBool>) -> Result<AudioProbe> {
+        let probe = self
+            .probe_bytes_cancelable(path, cancel)
+            .and_then(|bytes| parse_audio(&bytes))
+            .with_context(|| format!("Could not read audio {}", path.display()))?;
+        ensure!(
+            !cancel.is_some_and(|stop| stop.load(Ordering::Relaxed)),
+            "Audio probe canceled"
+        );
         Ok(probe)
     }
 
@@ -1389,7 +1427,7 @@ fn exact_program_rgba_bytes(width: u32, height: u32) -> Result<usize> {
     Ok(usize::try_from(pixels * 4)?)
 }
 
-fn is_local(path: &Path) -> bool {
+pub(crate) fn is_local(path: &Path) -> bool {
     if path.as_os_str().to_string_lossy().contains("://") {
         return false;
     }
@@ -2002,6 +2040,53 @@ mod tests {
 
     fn parse(value: Value) -> Result<Probe> {
         parse_probe(&serde_json::to_vec(&value)?)
+    }
+
+    #[test]
+    fn reviewed_job_isolates_audio_cache_and_targets_only_the_verified_eviction() -> Result<()> {
+        let tools = MediaTools::discover()?;
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("guarded original.wav");
+        let other = dir.path().join("other original.wav");
+        let old = CachedAudioProbe {
+            size: 1234,
+            modified: SystemTime::UNIX_EPOCH,
+            probe: AudioProbe {
+                index: 1,
+                duration_ms: 311,
+            },
+        };
+        {
+            let mut shared = tools.audio_cache.lock().unwrap();
+            shared.insert(target.clone(), old);
+            shared.insert(other.clone(), old);
+        }
+        let branch = tools.isolated_audio_probe_cache();
+        assert_eq!(branch.ffmpeg(), tools.ffmpeg());
+        assert_eq!(branch.ffprobe(), tools.ffprobe());
+        assert!(Arc::ptr_eq(&branch.cache, &tools.cache));
+        assert!(Arc::ptr_eq(&branch.exact_cfr_cache, &tools.exact_cfr_cache));
+        assert!(!Arc::ptr_eq(&branch.audio_cache, &tools.audio_cache));
+        assert!(branch.audio_cache.lock().unwrap().is_empty());
+        let refreshed = CachedAudioProbe {
+            probe: AudioProbe {
+                index: 2,
+                duration_ms: 714,
+            },
+            ..old
+        };
+        branch
+            .audio_cache
+            .lock()
+            .unwrap()
+            .insert(target.clone(), refreshed);
+        assert_eq!(tools.audio_cache.lock().unwrap()[&target].probe.index, 1);
+        tools.evict_audio_probe_for_canonical(&target);
+        let shared = tools.audio_cache.lock().unwrap();
+        assert!(!shared.contains_key(&target));
+        assert!(shared.contains_key(&other));
+        assert_eq!(branch.audio_cache.lock().unwrap()[&target].probe.index, 2);
+        Ok(())
     }
 
     #[test]

@@ -419,6 +419,17 @@ impl BranchStore {
         self.snapshot_checked(name, timeline, true, || Ok(()))
     }
 
+    /// AutoCut's analyzed-preview receipt is checked after temporary bytes
+    /// have been synced and before each no-clobber publication attempt.
+    pub(crate) fn snapshot_reviewed_autocut(
+        &self,
+        name: &str,
+        timeline: &Timeline,
+        before_publish: impl FnMut() -> Result<()>,
+    ) -> Result<Revision> {
+        self.snapshot_checked(name, timeline, true, before_publish)
+    }
+
     /// Write an explicitly anchored immutable child. The selected parent is
     /// not modified, and a plain snapshot never chooses one implicitly.
     pub fn snapshot_child(
@@ -2034,6 +2045,56 @@ mod tests {
         assert_eq!(fs::read_dir(store.directory()).unwrap().count(), 1);
         assert_eq!(fs::read(existing).unwrap(), bytes);
         assert_eq!(fs::read(&project).unwrap(), original);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reviewed_autocut_checks_after_staging_and_keeps_old_revisions_on_late_replacement() {
+        use crate::media_source_witness::MediaSourceWitness;
+        use std::{fs::FileTimes, os::unix::fs::MetadataExt};
+
+        let (home, project, current, _) = fixture();
+        let store = BranchStore::for_project(&project).unwrap();
+        let original = fs::read(&project).unwrap();
+        let initial = store.snapshot("Before AutoCut", &current).unwrap();
+        let existing = store.directory().join(initial.id.basename());
+        let bytes = fs::read(&existing).unwrap();
+        let path = &current.base.clips[0].media.path;
+        let receipt = MediaSourceWitness::capture(path).unwrap();
+        let metadata = fs::metadata(path).unwrap();
+        let replacement = home.path().join("Remade exact bytes");
+        fs::copy(path, &replacement).unwrap();
+        File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(metadata.modified().unwrap()))
+            .unwrap();
+        receipt.revalidate().unwrap();
+        let error = store
+            .snapshot_reviewed_autocut("Late AutoCut", &current, || {
+                assert!(fs::read_dir(store.directory()).unwrap().any(|entry| {
+                    let entry = entry.unwrap();
+                    entry.file_name().to_string_lossy().starts_with(".pending-")
+                        && entry.metadata().unwrap().len() > 0
+                }));
+                fs::rename(&replacement, path)?;
+                let new = fs::metadata(path)?;
+                assert_eq!(new.len(), metadata.len());
+                assert_eq!(new.modified()?, metadata.modified()?);
+                assert_ne!(new.ino(), metadata.ino());
+                receipt.revalidate()
+            })
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("changed"), "{error:#}");
+        assert_eq!(fs::read_dir(store.directory()).unwrap().count(), 1);
+        assert_eq!(fs::read(existing).unwrap(), bytes);
+        assert_eq!(fs::read(&project).unwrap(), original);
+        assert_eq!(store.list().unwrap().len(), 1);
+        let next = store
+            .snapshot("Next deliberate snapshot", &current)
+            .unwrap();
+        assert_eq!(next.id.get(), initial.id.get() + 1);
     }
 
     #[test]

@@ -60,6 +60,7 @@ pub mod media;
 pub mod media_relink_group_source;
 pub mod media_relink_identity;
 pub mod media_relink_source;
+pub mod media_source_witness;
 pub mod model;
 pub mod motion_blur;
 pub mod motion_dna;
