@@ -2591,6 +2591,34 @@ pub fn render_cancelable(
         on_progress,
         None,
         timeline.base.fps,
+        None,
+    )
+}
+
+/// Render the stock Draft working snapshot from original sources only.
+/// The application supplies the authored raster captured before selecting the
+/// effective Draft size. Existing generic, Full, proxy and export paths do
+/// not provide this context.
+#[doc(hidden)]
+pub fn render_original_draft_cancelable(
+    tools: &MediaTools,
+    timeline: &Timeline,
+    out: &Path,
+    authored_raster: (u32, u32),
+    cancel: &AtomicBool,
+    on_progress: impl FnMut(f32),
+) -> Result<()> {
+    let settings = ExportSettings::from_timeline(timeline);
+    render_timeline(
+        tools,
+        timeline,
+        out,
+        &settings,
+        cancel,
+        on_progress,
+        None,
+        timeline.base.fps,
+        Some(authored_raster),
     )
 }
 
@@ -2772,6 +2800,7 @@ pub fn render_with_settings_cancelable(
         on_progress,
         None,
         timeline.base.fps,
+        None,
     )
 }
 
@@ -3015,6 +3044,7 @@ pub fn render_draft_proxies(
             on_progress,
             None,
             timeline.base.fps,
+            None,
         )?;
         return Ok(Vec::new());
     }
@@ -3031,6 +3061,7 @@ pub fn render_draft_proxies(
         &mut on_progress,
         Some(&mut proxies),
         timeline.base.fps,
+        None,
     ) {
         Ok(()) => Ok(proxies.used.into_iter().map(|used| used.id).collect()),
         Err(error)
@@ -3049,6 +3080,7 @@ pub fn render_draft_proxies(
                 on_progress,
                 None,
                 timeline.base.fps,
+                None,
             )
             .context("Cannot render the draft from originals after its proxy changed")?;
             Ok(Vec::new())
@@ -3177,6 +3209,7 @@ fn render_timeline(
     mut on_progress: impl FnMut(f32),
     mut proxies: Option<&mut DraftProxyInputs<'_>>,
     authored_fps: u32,
+    original_draft_raster: Option<(u32, u32)>,
 ) -> Result<()> {
     check_cancel(cancel)?;
     if (timeline.source_relink_pin.is_some() || timeline.source_relink_group_pin.is_some())
@@ -4054,6 +4087,7 @@ fn render_timeline(
                         span.start,
                         length,
                         proxies.is_some(),
+                        original_draft_raster,
                         cancel,
                     )?
                 } else {

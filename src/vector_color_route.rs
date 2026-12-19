@@ -15,8 +15,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// For a matching job only, keep the same selected physical original as
 /// the legacy renderer. The caller checks the authored FPS against the
 /// effective snapshot and revalidates the retained witness around I/O.
-/// No profile (including failed preliminary certification) keeps the
-/// legacy path. Cancellation is not a request for a legacy retry.
+/// Only the dedicated original Program Draft entry can supply the
+/// authored raster for its one proved smaller profile. No matching
+/// profile (including failed preliminary certification) keeps the legacy
+/// path. Cancellation is not a request for a legacy retry.
 pub(crate) fn certify(
     tools: &MediaTools,
     timeline: &Timeline,
@@ -25,6 +27,7 @@ pub(crate) fn certify(
     picture_start: u64,
     picture_frames: u64,
     uses_project_proxies: bool,
+    authored_draft_raster: Option<(u32, u32)>,
     cancel: &AtomicBool,
 ) -> Result<Option<VerifiedCfrSource>> {
     check_cancel(cancel)?;
@@ -48,7 +51,12 @@ pub(crate) fn certify(
         return Ok(None);
     };
     if source.streams().0 != 0
-        || source.decoded_raster() != Some((timeline.base.width, timeline.base.height))
+        || !matches_raster(
+            timeline.base.fps,
+            (timeline.base.width, timeline.base.height),
+            source.decoded_raster(),
+            authored_draft_raster,
+        )
         || source
             .decoded_timing()
             .is_none_or(|(frames, _, _)| source_out > frames)
@@ -60,6 +68,24 @@ pub(crate) fn certify(
         .context("Vector Motion Blur original changed after SDR BT.709 qualification")?;
     check_cancel(cancel)?;
     Ok(Some(source))
+}
+
+fn matches_raster(
+    fps: u32,
+    effective: (u32, u32),
+    decoded: Option<(u32, u32)>,
+    authored_draft: Option<(u32, u32)>,
+) -> bool {
+    // KD-01 remains independent of the additional draft context.
+    if decoded == Some(effective) {
+        return true;
+    }
+    // A mathematically equal DAR does not guarantee that the legacy
+    // floating-point fit fills the canvas. Admit only the measured pair.
+    matches!(
+        (fps, effective, decoded, authored_draft),
+        (24, (512, 288), Some((640, 360)), Some((640, 360)))
+    )
 }
 
 fn check_cancel(cancel: &AtomicBool) -> Result<()> {
@@ -170,6 +196,44 @@ mod tests {
     fn at_authored_bounds(cut: &Timeline) -> Option<u64> {
         let frames = u64::from(cut.base.fps);
         eligible_trim_end(cut, &cut.base.clips[0], frames, 0, frames, false)
+    }
+
+    #[test]
+    fn exact_raster_kd01_is_independent_of_draft_context() {
+        for fps in [24, 60, 120] {
+            for size in [(320, 180), (512, 288), (640, 360), (1920, 1080)] {
+                for authored in [None, Some((640, 360)), Some((1280, 720))] {
+                    assert!(matches_raster(fps, size, Some(size), authored));
+                }
+            }
+        }
+        assert!(!matches_raster(24, (512, 288), None, Some((640, 360))));
+    }
+
+    #[test]
+    fn only_measured_authored_original_draft_matches_smaller_raster() {
+        const SMALL: (u32, u32) = (512, 288);
+        const ORIGINAL: Option<(u32, u32)> = Some((640, 360));
+        assert!(matches_raster(24, SMALL, ORIGINAL, ORIGINAL));
+        for fps in [30, 60, 120] {
+            assert!(!matches_raster(fps, SMALL, ORIGINAL, ORIGINAL));
+        }
+        assert!(!matches_raster(24, SMALL, ORIGINAL, None));
+        assert!(!matches_raster(24, SMALL, ORIGINAL, Some((1280, 720))));
+        assert!(!matches_raster(24, SMALL, Some((1280, 720)), ORIGINAL));
+        assert!(!matches_raster(
+            24,
+            SMALL,
+            Some((1280, 720)),
+            Some((1280, 720))
+        ));
+        assert!(!matches_raster(24, (480, 270), ORIGINAL, ORIGINAL));
+        assert!(!matches_raster(
+            24,
+            (528, 432),
+            Some((990, 810)),
+            Some((990, 810))
+        ));
     }
 
     #[test]

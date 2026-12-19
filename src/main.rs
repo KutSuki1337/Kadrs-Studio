@@ -1838,6 +1838,9 @@ impl Studio {
                 return;
             };
             let mut cut = self.cut.clone();
+            let original_draft_raster = (self.preview_quality == PreviewQuality::Draft
+                && cut.native_v1.is_none())
+                .then_some((cut.base.width, cut.base.height));
             let (w, h) = configure_draft_size(&mut cut, self.preview_quality);
             let proxy_entries =
                 if self.preview_quality == PreviewQuality::Draft && self.cut.native_v1.is_none() {
@@ -1866,7 +1869,18 @@ impl Studio {
                         }
                     };
                     let used = if proxy_entries.is_empty() {
-                        compose::render_cancelable(&tools, &cut, &path, &token, report)?;
+                        if let Some(authored_raster) = original_draft_raster {
+                            compose::render_original_draft_cancelable(
+                                &tools,
+                                &cut,
+                                &path,
+                                authored_raster,
+                                &token,
+                                report,
+                            )?;
+                        } else {
+                            compose::render_cancelable(&tools, &cut, &path, &token, report)?;
+                        }
                         Vec::new()
                     } else {
                         compose::render_draft_proxies(
