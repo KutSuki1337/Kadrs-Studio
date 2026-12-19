@@ -8,13 +8,17 @@ use kadrs::impact_catalog::CATALOG;
 use kadrs::impact_catalog_draft::CatalogDraft;
 use kadrs::impact_duck_offset::{ImpactDuckOffset, MAX_IMPACT_DUCK_OFFSET_SAMPLES};
 use kadrs::impact_flash_offset::{ImpactFlashOffset, MAX_IMPACT_FLASH_OFFSET_SAMPLES};
-use kadrs::impact_preview::{render_impact_ab, render_impact_catalog_ab, ImpactAbFrame};
+use kadrs::impact_preview::{
+    impact_x_has_visible_frames, render_impact_ab, render_impact_catalog_ab, render_impact_x_ab,
+    ImpactAbFrame, ImpactXAb,
+};
 use kadrs::impact_v2::{
     plan_impact_from_beats, plan_impact_from_motion, read_impact_manual_preset,
     write_impact_manual_preset_new, write_impact_preset_fx_new, ImpactBeatDraft, ImpactBeatRequest,
     ImpactChroma, ImpactChromaDirection, ImpactManualPreset, ImpactMotionDraft,
     ImpactMotionRequest, ImpactPresetFx,
 };
+use kadrs::impact_x_displacement::{ImpactXDisplacement, MAX_IMPACT_X_PERMILLE};
 use kadrs::motion_impact::DEFAULT_ACCELERATION_THRESHOLD;
 
 const MODAL_ID: &str = "kadrs.impact.v14";
@@ -36,6 +40,7 @@ pub(super) struct ImpactUi {
     motion_scope: Option<(Stamp, Option<u64>)>,
     review: Option<Review>,
     catalog: Option<CatalogEdit>,
+    x_edit: Option<XEdit>,
     preview_job: Option<PreviewJob>,
     serial: u64,
 }
@@ -53,6 +58,7 @@ enum Mode {
     Beats,
     Motion,
     Catalog,
+    X,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -271,11 +277,16 @@ struct PaintedPair {
 enum PreviewKind {
     Planned,
     Catalog,
+    X,
 }
 
 enum PreviewInput {
     Planned(Timeline),
     Catalog(CatalogValues),
+    X {
+        after: Timeline,
+        binding: ImpactXDisplacement,
+    },
 }
 
 enum PreviewOutput {
@@ -285,6 +296,84 @@ enum PreviewOutput {
         draft: CatalogDraft,
         frame: Option<ImpactAbFrame>,
     },
+    X {
+        binding: ImpactXDisplacement,
+        result: ImpactXAb,
+    },
+}
+
+struct XEdit {
+    stamp: Stamp,
+    marker: Option<u64>,
+    text: String,
+    review: Option<XReview>,
+}
+
+impl XEdit {
+    fn new(stamp: Stamp, marker: Option<u64>, current: Option<ImpactXDisplacement>) -> Self {
+        let text = current
+            .filter(|binding| Some(binding.pulse_id()) == marker)
+            .map_or_else(|| "0".into(), |binding| signed_x(binding.permille()));
+        Self {
+            stamp,
+            marker,
+            text,
+            review: None,
+        }
+    }
+
+    fn accepts(&self, binding: ImpactXDisplacement) -> bool {
+        self.marker == Some(binding.pulse_id())
+            && parse_x(&self.text).ok() == Some(binding.permille())
+    }
+}
+
+struct XReview {
+    binding: ImpactXDisplacement,
+    pair: PaintedPair,
+    source: ImpactXAb,
+    same_pixels: bool,
+}
+
+fn signed_x(permille: i16) -> String {
+    if permille > 0 {
+        format!("+{permille}")
+    } else {
+        permille.to_string()
+    }
+}
+
+fn parse_x(raw: &str) -> Result<i16> {
+    let (negative, digits) =
+        if let Some(digits) = raw.strip_prefix('-').or_else(|| raw.strip_prefix('−')) {
+            (true, digits)
+        } else {
+            (false, raw.strip_prefix('+').unwrap_or(raw))
+        };
+    anyhow::ensure!(
+        (1..=3).contains(&digits.len()) && digits.bytes().all(|byte| byte.is_ascii_digit()),
+        "Введите целое число от −100 до +100 ‰ ширины."
+    );
+    let n: i16 = digits.parse()?;
+    anyhow::ensure!(
+        n <= MAX_IMPACT_X_PERMILLE,
+        "Смещение вне диапазона −100…+100 ‰ ширины."
+    );
+    Ok(if negative { -n } else { n })
+}
+
+/// The lock protects this picture channel's envelope, not independent Flash,
+/// Chroma, or Duck values. The model additionally enforces it at publication.
+fn impact_x_locked(cut: &Timeline) -> bool {
+    cut.track_locks.v1_edit || !cut.track_locks.video_edit.is_empty()
+}
+
+fn changes_x_envelope(before: ImpactPulse, after: ImpactPulse) -> bool {
+    before.peak_sample != after.peak_sample
+        || before.attack_samples != after.attack_samples
+        || before.hold_samples != after.hold_samples
+        || before.decay_samples != after.decay_samples
+        || before.intensity != after.intensity
 }
 
 struct PreviewJob {
@@ -552,6 +641,12 @@ enum Action {
     RejectCatalog,
     ApplyCatalog,
     ExportCatalog,
+    XSelect(u64),
+    XRefresh,
+    XReview,
+    XCancel,
+    XApply,
+    XClear,
 }
 
 impl ImpactUi {
@@ -599,6 +694,24 @@ impl ImpactUi {
         }
     }
 
+    fn discard_x_review(&mut self) {
+        if let Some(edit) = &mut self.x_edit {
+            edit.review = None;
+        }
+        if self
+            .preview_job
+            .as_ref()
+            .is_some_and(|job| job.kind == PreviewKind::X)
+        {
+            self.cancel_preview();
+        }
+    }
+
+    fn discard_x(&mut self) {
+        self.discard_x_review();
+        self.x_edit = None;
+    }
+
     fn select(
         &mut self,
         pulse: ImpactPulse,
@@ -621,6 +734,7 @@ impl ImpactUi {
     fn close(&mut self) {
         self.discard_review();
         self.discard_catalog();
+        self.discard_x();
         self.motion_scope = None;
         self.motion.confirmed = false;
         self.open = false;
@@ -664,6 +778,7 @@ impl Studio {
             })
             .copied();
         self.impact14.discard_catalog();
+        self.impact14.discard_x();
         self.impact14.open = true;
         self.impact14.mode = Mode::Manual;
         self.impact14.beat = BeatControls::new(self.len());
@@ -688,6 +803,7 @@ impl Studio {
             self.impact14.motion.confirmed = false;
             self.impact14.discard_review();
             self.impact14.discard_catalog();
+            self.impact14.discard_x();
             self.impact14.open = true;
             self.impact14.mode = Mode::Manual;
             self.impact14.status = None;
@@ -709,6 +825,16 @@ impl Studio {
             self.impact14.discard_catalog();
             self.impact14
                 .error("Показанный Program или проект изменился. Снова выберите рецепт на паузе.");
+        }
+        if self
+            .impact14
+            .x_edit
+            .as_ref()
+            .is_some_and(|edit| !edit.stamp.matches(self))
+        {
+            self.impact14.discard_x();
+            self.impact14
+                .error("Проект изменился. Обновите маркер для X и проверьте его снова.");
         }
         self.poll_impact_preview(ctx);
         if self
@@ -743,6 +869,9 @@ impl Studio {
         let cursor = cursor_sample(self.at, self.len());
         let pulses = &self.cut.impact_pulses;
         let offset_locks = OffsetLocks::for_timeline(&self.cut);
+        let x_current = self.cut.impact_x_displacement;
+        let x_locked = impact_x_locked(&self.cut);
+        let x_exporting = self.progress.is_some();
         let manual_current = self
             .impact14
             .manual_stamp
@@ -780,10 +909,13 @@ impl Studio {
                     max_body,
                     offset_locks,
                     manual_current,
+                    x_current,
+                    x_locked,
+                    x_exporting,
                 )
             });
         let close = response.should_close();
-        let action = if close && self.impact14.mode == Mode::Catalog {
+        let action = if close && matches!(self.impact14.mode, Mode::Catalog | Mode::X) {
             Some(Action::Close)
         } else {
             response.inner.or_else(|| close.then_some(Action::Close))
@@ -916,6 +1048,7 @@ impl Studio {
         let kind = match &input {
             PreviewInput::Planned(_) => PreviewKind::Planned,
             PreviewInput::Catalog(_) => PreviewKind::Catalog,
+            PreviewInput::X { .. } => PreviewKind::X,
         };
         if kind == PreviewKind::Catalog {
             if let Err(error) = CatalogDraft::preflight_capture(&self.cut) {
@@ -949,6 +1082,10 @@ impl Studio {
                         PreviewInput::Planned(after) => {
                             render_impact_ab(&tools, &before, &after, peak, &token)
                                 .map(PreviewOutput::Planned)
+                        }
+                        PreviewInput::X { after, binding } => {
+                            let result = render_impact_x_ab(&tools, &before, &after, &token)?;
+                            Ok(PreviewOutput::X { binding, result })
                         }
                         PreviewInput::Catalog(values) => {
                             let draft = CatalogDraft::new(&before, values.peak, values.preset)?;
@@ -1013,6 +1150,10 @@ impl Studio {
             self.finish_catalog_review(ctx, job.peak, result);
             return;
         }
+        if job.kind == PreviewKind::X {
+            self.finish_x_review(ctx, job.peak, result);
+            return;
+        }
         let valid = self
             .impact14
             .review
@@ -1023,7 +1164,7 @@ impl Studio {
         }
         match result.and_then(|output| match output {
             PreviewOutput::Planned(frame) => painted_pair(ctx, job.peak, frame),
-            PreviewOutput::Catalog { .. } => bail!("Получен результат другого режима Impact."),
+            _ => bail!("Получен результат другого режима Impact."),
         }) {
             Ok(pair) => {
                 if let Some(review) = &mut self.impact14.review {
@@ -1066,6 +1207,195 @@ impl Studio {
                 self.note(format!("Kadrs Impact: маркеров добавлено {count}."));
             }
             None => self.impact14.error(self.note.0.clone()),
+        }
+    }
+
+    fn refresh_x_edit(&mut self, chosen: Option<u64>) {
+        self.impact14.discard_x();
+        let current = self.cut.impact_x_displacement;
+        let marker = chosen
+            .or_else(|| current.map(ImpactXDisplacement::pulse_id))
+            .or(self.impact14.selected)
+            .filter(|id| self.cut.impact_pulses.iter().any(|pulse| pulse.id == *id))
+            .or_else(|| self.cut.impact_pulses.first().map(|pulse| pulse.id));
+        self.impact14.x_edit = Some(XEdit::new(Stamp::of(self), marker, current));
+        self.impact14.status = None;
+    }
+
+    fn x_candidate(&self) -> Result<ImpactXDisplacement> {
+        let edit = self
+            .impact14
+            .x_edit
+            .as_ref()
+            .context("Обновите маркер для X.")?;
+        anyhow::ensure!(
+            self.impact14.mode == Mode::X && edit.stamp.matches(self),
+            "Проект изменился. Обновите маркер для X."
+        );
+        anyhow::ensure!(
+            !impact_x_locked(&self.cut),
+            "Редактирование видеодорожек заблокировано."
+        );
+        let id = edit
+            .marker
+            .context("Сначала выберите существующий маркер.")?;
+        let binding = ImpactXDisplacement::new(id, parse_x(&edit.text)?)?;
+        if let Some(current) = self.cut.impact_x_displacement {
+            anyhow::ensure!(
+                current.pulse_id() == id,
+                "Сначала снимите X с другого маркера."
+            );
+            anyhow::ensure!(current != binding, "Смещение X уже применено.");
+        }
+        Ok(binding)
+    }
+
+    fn review_impact_x(&mut self, ctx: &egui::Context) {
+        if self.impact14.preview_job.is_some() || self.progress.is_some() {
+            return;
+        }
+        let setup: Result<_> = (|| {
+            let binding = self.x_candidate()?;
+            let peak = self
+                .cut
+                .impact_pulses
+                .iter()
+                .find(|pulse| pulse.id == binding.pulse_id())
+                .context("Этот маркер больше не существует.")?
+                .peak_sample;
+            let mut after = self.cut.clone();
+            after.set_impact_x_displacement(Some(binding))?;
+            anyhow::ensure!(
+                impact_x_has_visible_frames(&after)?,
+                "На холсте нет физического двухпиксельного сдвига для этой огибающей и значения X."
+            );
+            Ok((binding, peak, after))
+        })();
+        match setup {
+            Ok((binding, peak, after)) => {
+                self.impact14.discard_x_review();
+                self.spawn_impact_preview(ctx, peak, PreviewInput::X { after, binding });
+            }
+            Err(error) => self
+                .impact14
+                .error(format!("Не удалось проверить X: {error:#}")),
+        }
+    }
+
+    fn finish_x_review(&mut self, ctx: &egui::Context, peak: u64, output: Result<PreviewOutput>) {
+        let Ok(current_candidate) = self.x_candidate() else {
+            return;
+        };
+        let result: Result<_> = (|| {
+            let PreviewOutput::X {
+                binding,
+                mut result,
+            } = output?
+            else {
+                bail!("Получен результат другого режима Impact.");
+            };
+            anyhow::ensure!(
+                binding == current_candidate,
+                "Черновик X изменился. Проверьте его снова."
+            );
+            result.revalidate()?;
+            let frame = &mut result.frame;
+            let same_pixels = frame.before == frame.after;
+            let image = ImpactAbFrame {
+                width: frame.width,
+                height: frame.height,
+                fps: frame.fps,
+                frame: frame.frame,
+                before: std::mem::take(&mut frame.before),
+                after: std::mem::take(&mut frame.after),
+            };
+            Ok(XReview {
+                binding,
+                pair: painted_pair(ctx, peak, image)?,
+                source: result,
+                same_pixels,
+            })
+        })();
+        match result {
+            Ok(review) => {
+                if let Some(edit) = &mut self.impact14.x_edit {
+                    edit.review = Some(review);
+                }
+            }
+            Err(error) => self
+                .impact14
+                .error(format!("Кадр A/B для X не построен: {error:#}")),
+        }
+    }
+
+    fn apply_impact_x(&mut self) {
+        if self.impact14.preview_job.is_some() || self.progress.is_some() {
+            return;
+        }
+        let check: Result<_> = (|| {
+            let binding = self.x_candidate()?;
+            let review = self
+                .impact14
+                .x_edit
+                .as_ref()
+                .and_then(|edit| edit.review.as_ref())
+                .filter(|review| review.binding == binding)
+                .context("Сначала проверьте текущий X по кадру A/B.")?;
+            review.source.revalidate()?;
+            Ok(binding)
+        })();
+        match check {
+            Ok(binding) => self.publish_impact_x(Some(binding), binding.pulse_id()),
+            Err(error) => {
+                self.impact14.discard_x_review();
+                self.impact14
+                    .error(format!("Смещение X не применено: {error:#}"));
+            }
+        }
+    }
+
+    fn clear_impact_x(&mut self) {
+        if self.impact14.preview_job.is_some() || self.progress.is_some() {
+            return;
+        }
+        let selected = self
+            .impact14
+            .x_edit
+            .as_ref()
+            .filter(|edit| edit.stamp.matches(self))
+            .and_then(|edit| edit.marker);
+        if let Some(binding) = self
+            .cut
+            .impact_x_displacement
+            .filter(|binding| Some(binding.pulse_id()) == selected)
+        {
+            if self.impact14.mode == Mode::X && !impact_x_locked(&self.cut) {
+                self.publish_impact_x(None, binding.pulse_id());
+                return;
+            }
+        }
+        self.impact14
+            .error("Смещение X не снято: проверьте маркер и блокировку V1.");
+    }
+
+    fn publish_impact_x(&mut self, value: Option<ImpactXDisplacement>, marker: u64) {
+        if self
+            .mutate(|cut| cut.set_impact_x_displacement(value))
+            .is_some()
+        {
+            self.refresh_x_edit(Some(marker));
+            let info = if value.is_some() {
+                "Смещение X применено."
+            } else {
+                "Смещение X снято."
+            };
+            self.impact14.info(format!(
+                "{info} Другие каналы не изменены. Отмена вернёт прежнее состояние."
+            ));
+            self.note(info);
+        } else {
+            self.impact14.discard_x_review();
+            self.impact14.error(self.note.0.clone());
         }
     }
 
@@ -1315,11 +1645,25 @@ impl Studio {
             Action::Mode(mode) => {
                 self.impact14.discard_review();
                 self.impact14.discard_catalog();
+                self.impact14.discard_x();
                 self.impact14.mode = mode;
                 self.impact14.motion_scope = None;
                 self.impact14.motion.confirmed = false;
                 self.impact14.status = None;
+                if mode == Mode::X {
+                    self.refresh_x_edit(None);
+                }
             }
+            Action::XSelect(id) => self.refresh_x_edit(Some(id)),
+            Action::XRefresh => self.refresh_x_edit(None),
+            Action::XReview => self.review_impact_x(ctx),
+            Action::XCancel => {
+                self.impact14.discard_x_review();
+                self.impact14
+                    .info("Проверка X остановлена. Таймлайн не изменился.");
+            }
+            Action::XApply => self.apply_impact_x(),
+            Action::XClear => self.clear_impact_x(),
             Action::ReviewBeats => self.review_impact_beats(),
             Action::ReviewMotion => self.review_impact_motion(),
             Action::SelectPeak(index) => {
@@ -1401,6 +1745,23 @@ impl Studio {
                         return;
                     }
                 };
+                if impact_x_locked(&self.cut)
+                    && self
+                        .cut
+                        .impact_x_displacement
+                        .is_some_and(|binding| binding.pulse_id() == pulse.id)
+                    && self
+                        .cut
+                        .impact_pulses
+                        .iter()
+                        .find(|old| old.id == pulse.id)
+                        .is_some_and(|old| changes_x_envelope(*old, pulse))
+                {
+                    self.impact14.error(
+                        "Снимите блокировку V1, чтобы менять огибающую маркера со смещением X.",
+                    );
+                    return;
+                }
                 let mut next = self.cut.impact_pulses.clone();
                 if draft.existing {
                     if let Some(slot) = next.iter_mut().find(|slot| slot.id == pulse.id) {
@@ -1460,10 +1821,16 @@ impl Studio {
                         .error("Монтаж изменился. Снова выберите маркер.");
                     return;
                 }
-                if !OffsetLocks::for_timeline(&self.cut).permits_removal(
-                    self.cut.impact_duck_offsets.get(&id).copied(),
-                    self.cut.impact_flash_offsets.get(&id).copied(),
-                ) {
+                if (impact_x_locked(&self.cut)
+                    && self
+                        .cut
+                        .impact_x_displacement
+                        .is_some_and(|binding| binding.pulse_id() == id))
+                    || !OffsetLocks::for_timeline(&self.cut).permits_removal(
+                        self.cut.impact_duck_offsets.get(&id).copied(),
+                        self.cut.impact_flash_offsets.get(&id).copied(),
+                    )
+                {
                     self.impact14
                         .error("Снимите блокировку дорожек, связанных со смещениями маркера.");
                     return;
@@ -1594,6 +1961,9 @@ fn show_impact(
     max_body: f32,
     offset_locks: OffsetLocks,
     manual_current: bool,
+    x_current: Option<ImpactXDisplacement>,
+    x_locked: bool,
+    x_exporting: bool,
 ) -> Option<Action> {
     let mut action = None;
     ui.horizontal(|ui| {
@@ -1609,12 +1979,13 @@ fn show_impact(
             }
         });
     });
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         for (mode, title) in [
             (Mode::Manual, "Вручную"),
             (Mode::Beats, "По битам"),
             (Mode::Motion, "По движению"),
             (Mode::Catalog, "Каталог"),
+            (Mode::X, "Смещение X"),
         ] {
             if ui.selectable_label(mode == state.mode, title).clicked() && mode != state.mode {
                 action = Some(Action::Mode(mode));
@@ -1630,6 +2001,18 @@ fn show_impact(
         Mode::Motion => return show_motion(ui, state, motion_source, max_body),
         Mode::Catalog => {
             return show_impact_catalog(ui, state, catalog_anchor, pulses.len(), max_body)
+        }
+        Mode::X => {
+            return show_impact_x(
+                ui,
+                state,
+                pulses,
+                duration,
+                max_body,
+                x_current,
+                x_locked,
+                x_exporting,
+            )
         }
         Mode::Manual => {}
     }
@@ -1716,7 +2099,7 @@ fn show_impact(
                         state.editing.is_some() || pulses.len() < MAX_IMPACT_PULSES,
                         egui::Button::new("Открыть .kimpact"),
                     )
-                    .on_hover_text("Загружает параметры эффекта в черновик.")
+                    .on_hover_text("Загружает параметры эффекта в черновик. Смещение X из таймлайна не загружается и не сбрасывается.")
                     .clicked()
                 {
                     action = Some(Action::Import);
@@ -1729,7 +2112,7 @@ fn show_impact(
                             .is_some_and(|draft| draft.manual_preset().is_ok()),
                         egui::Button::new("Сохранить .kimpact"),
                     )
-                    .on_hover_text("Сохраняет параметры черновика, без времени и исходников.")
+                    .on_hover_text("Сохраняет параметры черновика без времени, исходников и смещения X.")
                     .clicked()
                 {
                     action = Some(Action::Export);
@@ -1761,25 +2144,174 @@ fn show_impact(
             } else {
                 "Добавить маркер"
             };
-            let valid = manual_current && draft.checked(offset_locks).is_ok();
+            let x_keeps_envelope = !x_locked
+                || !x_current.is_some_and(|binding| binding.pulse_id() == draft.pulse.id)
+                || (draft.checked(offset_locks).ok().is_some_and(|(next, _)|
+                    pulses.iter().find(|old| old.id == next.id).is_some_and(|old| !changes_x_envelope(*old, next))));
+            let valid = manual_current && x_keeps_envelope && draft.checked(offset_locks).is_ok();
             let button = if valid {
                 egui::Button::new(Rich::new(text).strong().color(design::BACKGROUND))
                     .fill(design::MINT)
             } else {
                 egui::Button::new(text)
             };
-            if ui.add_enabled(valid, button).clicked() {
+            if ui.add_enabled(valid, button)
+                .on_disabled_hover_text(if x_keeps_envelope { "Проверьте параметры маркера." } else { "Снимите блокировку V1, чтобы менять огибающую маркера со смещением X." })
+                .clicked() {
                 action = Some(Action::Apply);
             }
             if draft.existing
                 && ui
-                    .add_enabled(manual_current && offset_locks.permits_removal(draft.original_duck, draft.original_flash), egui::Button::new("Удалить маркер"))
+                    .add_enabled(manual_current && (!x_locked || !x_current.is_some_and(|binding| binding.pulse_id() == draft.pulse.id)) && offset_locks.permits_removal(draft.original_duck, draft.original_flash), egui::Button::new("Удалить маркер"))
                     .on_hover_text("Удаляет маркер, его смещения и связи с Temporal Brush. Можно отменить.")
                     .on_disabled_hover_text("Обновите выбранный маркер или снимите блокировку дорожек, связанных со смещениями.")
                     .clicked()
             {
                 action = Some(Action::Remove(draft.pulse.id));
             }
+        }
+    });
+    action
+}
+
+fn show_impact_x(
+    ui: &mut egui::Ui,
+    state: &mut ImpactUi,
+    pulses: &[ImpactPulse],
+    duration: u64,
+    max_body: f32,
+    current: Option<ImpactXDisplacement>,
+    locked: bool,
+    exporting: bool,
+) -> Option<Action> {
+    let mut action = None;
+    let busy = state.preview_job.is_some() || exporting;
+    let mut edited = false;
+    let mut can_review = false;
+    let mut can_apply = false;
+    let mut can_clear = false;
+    egui::ScrollArea::vertical().id_salt("kadrs.impact.x.body")
+        .max_height(max_body.min(565.0)).auto_shrink([false, true]).show(ui, |ui| {
+        section(ui, "ГОРИЗОНТАЛЬНОЕ СМЕЩЕНИЕ КАДРА", design::MINT);
+        ui.weak("Один существующий маркер Impact: исходные пик, огибающая и сила. Звук и другие каналы не меняются.");
+        ui.weak("Только один обычный V1 целиком, без переходов и других слоёв изображения: H.264, SDR BT.709, 8 бит, 24/60/120 кадр/с, до 8 с. Активный X: черновой просмотр использует оригинал; экспорт — размер и частоту кадров проекта.");
+        ui.weak("Смещение X хранится в проекте, не в шаблонах .kimpact v1–4.");
+        if locked { ui.label("Редактирование видеодорожек заблокировано."); }
+        if exporting { ui.weak("Дождитесь окончания экспорта."); }
+        if let Some(binding) = current {
+            ui.label(format!("В монтаже: маркер #{} · {} ‰ ширины", binding.pulse_id(), signed_x(binding.permille())));
+        } else { ui.weak("В монтаже: X выключен."); }
+        let Some(edit) = &mut state.x_edit else {
+            if ui.button("Обновить X").clicked() { action = Some(Action::XRefresh); }
+            return;
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Маркер");
+            let label = edit.marker.and_then(|id| pulses.iter().find(|p| p.id == id))
+                .map_or_else(|| "Нет маркеров".to_owned(), |p| format!("#{} · {}", p.id, pulse_label(p, duration)));
+            egui::ComboBox::from_id_salt("kadrs.impact.x.marker").width(190.0).selected_text(label)
+                .show_ui(ui, |ui| {
+                    for p in pulses {
+                        if ui.selectable_label(edit.marker == Some(p.id), format!("#{} · {}", p.id, pulse_label(p, duration))).clicked()
+                            && edit.marker != Some(p.id) {
+                            action = Some(Action::XSelect(p.id));
+                            edited = true;
+                        }
+                    }
+                });
+        });
+        let owns = current.is_some_and(|b| Some(b.pulse_id()) == edit.marker);
+        let foreign = current.is_some() && !owns;
+        if foreign { ui.weak("X уже привязан к другому маркеру. Выберите его и снимите X, чтобы привязать новый."); }
+        let enabled = edit.marker.is_some() && !locked && !foreign;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Смещение X");
+            edited |= ui.add_enabled(enabled, egui::TextEdit::singleline(&mut edit.text)
+                .id_salt("kadrs.impact.x.value").desired_width(68.0).char_limit(16).font(egui::TextStyle::Monospace))
+                .on_hover_text("Целое от −100 до +100. Минус влево, плюс вправо.").changed();
+            ui.weak("‰ ширины · − влево, + вправо; 0 выключает");
+        });
+        match parse_x(&edit.text) {
+            Ok(value) => {
+                can_review = !busy && enabled && value != 0 && current.map(ImpactXDisplacement::permille) != Some(value);
+                can_clear = !busy && enabled && owns;
+                if value == 0 && owns { ui.weak("Чтобы сохранить 0, нажмите «Снять X»."); }
+            }
+            Err(error) => {
+                ui.label(Rich::new(error.to_string()).small().color(C::LIGHT_RED));
+                can_clear = !busy && enabled && owns;
+            }
+        }
+        if !edited && !busy {
+            if let Some(ready) = edit.review.as_ref().filter(|r| can_review && edit.accepts(r.binding)) {
+                can_apply = true;
+                ui.separator();
+                ui.label(Rich::new(format!("Кадр A/B #{} · {} кадр/с · пик {} сэмпл.",
+                    ready.pair.ordinal, ready.pair.fps, ready.pair.peak)).small().monospace());
+                compare_pair(ui, &ready.pair);
+                if ready.same_pixels { ui.weak("На этом материале показанный кадр до и после совпал."); }
+                ui.weak("Один кадр без звука, не измерение сдвига по содержимому.");
+            }
+        }
+    });
+    if edited {
+        let discarded = state
+            .x_edit
+            .as_ref()
+            .is_some_and(|edit| edit.review.is_some())
+            || state
+                .preview_job
+                .as_ref()
+                .is_some_and(|job| job.kind == PreviewKind::X);
+        state.discard_x_review();
+        state.status = None;
+        if discarded && action.is_none() {
+            state.info("Смещение X изменилось. Проверьте новый черновик по кадру A/B.");
+        }
+        can_apply = false;
+    }
+    ui.separator();
+    if let Some((text, error)) = &state.status {
+        ui.label(Rich::new(text).color(if *error { C::LIGHT_RED } else { design::MUTED }));
+    }
+    ui.horizontal_wrapped(|ui| {
+        if ui.button("Закрыть").clicked() {
+            action = Some(Action::Close);
+        }
+        if let Some(job) = state
+            .preview_job
+            .as_ref()
+            .filter(|job| job.kind == PreviewKind::X)
+        {
+            ui.spinner();
+            if ui
+                .add_enabled(
+                    !job.cancel.load(Ordering::Acquire),
+                    egui::Button::new("Отменить A/B"),
+                )
+                .clicked()
+            {
+                action = Some(Action::XCancel);
+            }
+        }
+        if ui
+            .add_enabled(can_review, egui::Button::new("Проверить X · A/B"))
+            .clicked()
+        {
+            action = Some(Action::XReview);
+        }
+        if ui
+            .add_enabled(can_apply, egui::Button::new("Применить X"))
+            .clicked()
+        {
+            action = Some(Action::XApply);
+        }
+        if ui
+            .add_enabled(can_clear, egui::Button::new("Снять X"))
+            .on_hover_text("Выключает X без проверки исходника. Другие каналы остаются на месте.")
+            .clicked()
+        {
+            action = Some(Action::XClear);
         }
     });
     action
@@ -2978,6 +3510,66 @@ fn draw_envelope(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn x_input_is_exact_signed_width_not_time() -> Result<()> {
+        for (text, value) in [
+            ("+100", 100),
+            ("−73", -73),
+            ("-100", -100),
+            ("−0", 0),
+            ("001", 1),
+        ] {
+            assert_eq!(parse_x(text)?, value);
+        }
+        for bad in ["+101", "-101", "1.0", " 50", "50‰", "", "++3", "0001", "−"] {
+            assert!(parse_x(bad).is_err(), "accepted {bad:?}");
+        }
+        let binding = ImpactXDisplacement::new(19, -73)?;
+        let mut edit = XEdit::new(Stamp { rev: 5, file: None }, Some(19), Some(binding));
+        assert_eq!(edit.text, "-73");
+        assert!(edit.accepts(binding));
+        edit.marker = Some(20);
+        assert!(!edit.accepts(binding));
+        edit.marker = Some(19);
+        edit.text = "+73".into();
+        assert!(!edit.accepts(binding));
+        Ok(())
+    }
+
+    #[test]
+    fn x_lock_classifies_envelope_only_and_keeps_legacy_channel_edits() -> Result<()> {
+        let original = ImpactPulse::from_preset(19, 36000, ImpactPreset::default())?;
+        let mut edited = original;
+        edited.flash *= 0.5;
+        edited.duck *= 0.5;
+        assert!(!changes_x_envelope(original, edited));
+        for edit in [
+            ImpactPulse {
+                peak_sample: 36001,
+                ..original
+            },
+            ImpactPulse {
+                attack_samples: original.attack_samples + 1,
+                ..original
+            },
+            ImpactPulse {
+                hold_samples: original.hold_samples + 1,
+                ..original
+            },
+            ImpactPulse {
+                decay_samples: original.decay_samples + 1,
+                ..original
+            },
+            ImpactPulse {
+                intensity: 0.2,
+                ..original
+            },
+        ] {
+            assert!(changes_x_envelope(original, edit));
+        }
+        Ok(())
+    }
 
     #[test]
     fn catalogue_frame_authority_uses_exact_48k_not_the_ruler_milliseconds() -> Result<()> {

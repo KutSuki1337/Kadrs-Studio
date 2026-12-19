@@ -1841,13 +1841,23 @@ impl Studio {
             let original_draft_raster = (self.preview_quality == PreviewQuality::Draft
                 && cut.native_v1.is_none())
                 .then_some((cut.base.width, cut.base.height));
-            let (w, h) = configure_draft_size(&mut cut, self.preview_quality);
-            let proxy_entries =
-                if self.preview_quality == PreviewQuality::Draft && self.cut.native_v1.is_none() {
-                    self.proxy_entries()
-                } else {
-                    Default::default()
-                };
+            let (mut w, mut h) = configure_draft_size(&mut cut, self.preview_quality);
+            if cut.impact_x_pulse().is_some() && (w < 64 || h < 64) {
+                // Very wide or tall canvases may round below the minimum
+                // geometry. Keep the effect, using the authored raster.
+                (w, h) = (self.cut.base.width, self.cut.base.height);
+                (cut.base.width, cut.base.height) = (w, h);
+            }
+            let original_for_impact_x = cut.impact_x_pulse().is_some()
+                && kadrs::impact_preview::impact_x_has_visible_frames(&cut).unwrap_or(true);
+            let proxy_entries = if self.preview_quality == PreviewQuality::Draft
+                && self.cut.native_v1.is_none()
+                && !original_for_impact_x
+            {
+                self.proxy_entries()
+            } else {
+                Default::default()
+            };
             let (tx, ctx, rev) = (self.tx.clone(), ctx.clone(), self.rev);
             let token = Arc::new(AtomicBool::new(false));
             self.draft_cancel = Some(token.clone());

@@ -20,6 +20,7 @@ use crate::impact::{validate_pulses, ImpactPulse, IMPACT_SAMPLE_RATE, MAX_IMPACT
 use crate::impact_duck_offset::ImpactDuckOffset;
 use crate::impact_flash_offset::ImpactFlashOffset;
 use crate::impact_v2::ImpactChroma;
+use crate::impact_x_displacement::{self, ImpactXDisplacement};
 use crate::linked_audio::{
     deserialize_detached_audio, DetachedAudioLink, MAX_DETACHED_AUDIO_LINKS, MAX_DETACHED_AUDIO_MS,
 };
@@ -68,7 +69,13 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 
-pub(crate) const PROJECT_VERSION: u32 = OUTGOING_HOLD_PROJECT_VERSION;
+pub(crate) const PROJECT_VERSION: u32 = IMPACT_X_PROJECT_VERSION;
+const IMPACT_X_PROJECT_VERSION: u32 = 57;
+const IMPACT_X_LOCATION_ERROR: &str =
+    "Смещение X должно находиться в timeline.impact_x_displacement версии 57";
+const IMPACT_X_EDIT_LOCK: &str =
+    "Смещение X действует на кадр программы: снимите блокировки редактирования видеодорожек";
+const IMPACT_X_CLEAR_FIRST: &str = "Сначала сбросьте смещение X в Impact";
 const OUTGOING_HOLD_PROJECT_VERSION: u32 = 56;
 const IMPACT_FLASH_OFFSET_VERSION: u32 = 55;
 const IMPACT_FLASH_OFFSET_LOCATION_ERROR: &str =
@@ -519,6 +526,13 @@ pub struct Timeline {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub impact_flash_offsets: BTreeMap<u64, ImpactFlashOffset>,
+    /// Optional timeline-only, signed horizontal motion on one Impact marker.
+    #[serde(
+        default,
+        deserialize_with = "present_impact_x_displacement",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub impact_x_displacement: Option<ImpactXDisplacement>,
     /// Confirmed or manually placed edit guides. Never modify playback or rendering.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub beat_markers: Vec<BeatMarker>,
@@ -653,6 +667,7 @@ impl Default for Timeline {
             impact_chroma: BTreeMap::new(),
             impact_duck_offsets: BTreeMap::new(),
             impact_flash_offsets: BTreeMap::new(),
+            impact_x_displacement: None,
             beat_markers: Vec::new(),
             temporal_strokes: BTreeMap::new(),
             temporal_follows: BTreeMap::new(),
@@ -749,6 +764,18 @@ fn reject_misplaced_a1_gain_envelope<'de, D: serde::Deserializer<'de>>(
     Err(D::Error::custom(A1_GAIN_LOCATION_ERROR))
 }
 
+fn present_impact_x_displacement<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<ImpactXDisplacement>, D::Error> {
+    ImpactXDisplacement::deserialize(d).map(Some)
+}
+
+fn reject_misplaced_impact_x_displacement<'de, D: serde::Deserializer<'de>>(
+    _d: D,
+) -> Result<(), D::Error> {
+    Err(D::Error::custom(IMPACT_X_LOCATION_ERROR))
+}
+
 const MARKERS_LOCATION_ERROR: &str =
     "Метки наблюдений должны находиться в timeline.event_markers версии 34";
 
@@ -799,6 +826,9 @@ impl<'de, A: MapAccess<'de>> MapAccess<'de> for WithoutVersionedFields<A> {
                     }
                     "impact_flash_offsets" => {
                         return Err(A::Error::custom(IMPACT_FLASH_OFFSET_LOCATION_ERROR))
+                    }
+                    "impact_x_displacement" => {
+                        return Err(A::Error::custom(IMPACT_X_LOCATION_ERROR))
                     }
                     "v1_sdr_lut" => return Err(A::Error::custom(LUT_LOCATION_ERROR)),
                     _ => {}
@@ -1213,6 +1243,12 @@ struct ProjectEnvelope {
     _unexpected_impact_flash_offsets: (),
     #[serde(
         default,
+        rename = "impact_x_displacement",
+        deserialize_with = "reject_misplaced_impact_x_displacement"
+    )]
+    _unexpected_impact_x_displacement: (),
+    #[serde(
+        default,
         rename = "temporal_strokes",
         deserialize_with = "reject_misplaced_temporal_strokes"
     )]
@@ -1304,6 +1340,12 @@ struct TypedProjectEnvelope {
         deserialize_with = "reject_misplaced_impact_flash_offsets"
     )]
     _unexpected_impact_flash_offsets: (),
+    #[serde(
+        default,
+        rename = "impact_x_displacement",
+        deserialize_with = "reject_misplaced_impact_x_displacement"
+    )]
+    _unexpected_impact_x_displacement: (),
     #[serde(
         default,
         rename = "temporal_strokes",
@@ -1495,6 +1537,7 @@ impl Timeline {
             && self.source_relink_group_pin.is_none()
             && !self.has_temporal_exact_frame_mode()
             && !crate::transition_hold::has_hold(self)
+            && self.impact_x_displacement.is_none()
         {
             return edit(self);
         }
@@ -2106,6 +2149,10 @@ impl Timeline {
 
     pub fn add_caption(&mut self, data: CaptionText) -> Result<u64> {
         ensure!(
+            self.impact_x_displacement.is_none(),
+            "{IMPACT_X_CLEAR_FIRST}"
+        );
+        ensure!(
             self.captions.len() < MAX_CAPTION_CUES,
             "At most {MAX_CAPTION_CUES} caption cues are supported"
         );
@@ -2137,6 +2184,10 @@ impl Timeline {
     /// SRT/import replaces the caption track only after every cue and all new
     /// IDs can be validated. Equal start times retain their original order.
     pub fn replace_captions(&mut self, data: Vec<CaptionText>) -> Result<()> {
+        ensure!(
+            data.is_empty() || self.impact_x_displacement.is_none(),
+            "{IMPACT_X_CLEAR_FIRST}"
+        );
         self.with_a1_dsp_program_guard(|next| next.replace_captions_model(data))
     }
 
@@ -2514,6 +2565,10 @@ impl Timeline {
             "Color grading is available only for video clips and overlays; item {id} is not one"
         );
         grade.validate()?;
+        ensure!(
+            grade.is_identity() || self.impact_x_displacement.is_none(),
+            "{IMPACT_X_CLEAR_FIRST}"
+        );
         ensure!(
             grade.is_identity() || self.pip_chroma.is_none_or(|key| key.clip_id != id),
             "Сначала сбросьте цветовой ключ SDR, чтобы применить цветокоррекцию к этому слою"
@@ -2920,6 +2975,10 @@ impl Timeline {
     }
 
     pub fn set_source_relink_pin(&mut self, pin: Option<RelinkPin>) -> Result<()> {
+        ensure!(
+            pin.is_none() || self.impact_x_displacement.is_none(),
+            "{IMPACT_X_CLEAR_FIRST}"
+        );
         if self.source_relink_pin == pin {
             return Ok(());
         }
@@ -3112,6 +3171,10 @@ impl Timeline {
     }
 
     pub fn set_source_relink_group_pin(&mut self, pin: Option<RelinkGroupPin>) -> Result<()> {
+        ensure!(
+            pin.is_none() || self.impact_x_displacement.is_none(),
+            "{IMPACT_X_CLEAR_FIRST}"
+        );
         if self.source_relink_group_pin == pin {
             return Ok(());
         }
@@ -3427,6 +3490,10 @@ impl Timeline {
     }
 
     pub fn set_a1_bell_eq(&mut self, settings: A1BellEq) -> Result<()> {
+        ensure!(
+            self.impact_x_displacement.is_none(),
+            "{IMPACT_X_CLEAR_FIRST}"
+        );
         settings.validate()?;
         ensure!(
             settings.visible_samples == self.a1_bell_target_samples(settings.clip_id)?,
@@ -3550,6 +3617,10 @@ impl Timeline {
     }
 
     pub fn set_a1_compressor(&mut self, settings: A1Compressor) -> Result<()> {
+        ensure!(
+            self.impact_x_displacement.is_none(),
+            "{IMPACT_X_CLEAR_FIRST}"
+        );
         settings.validate()?;
         ensure!(
             settings.visible_samples == self.a1_compressor_target_samples(settings.clip_id)?,
@@ -3716,6 +3787,10 @@ impl Timeline {
     }
 
     pub fn set_a1_gain_envelope(&mut self, envelope: A1GainEnvelope) -> Result<()> {
+        ensure!(
+            self.impact_x_displacement.is_none(),
+            "{IMPACT_X_CLEAR_FIRST}"
+        );
         self.require_editable_lane(Lane::Audio(A1_GAIN_TRACK))?;
         ensure!(
             self.a1_bell_eq
@@ -3789,8 +3864,8 @@ impl Timeline {
         Ok(())
     }
 
-    /// Legacy V1 edit. Keep Chroma, Duck and Flash timing for surviving marker IDs,
-    /// but never retain an orphan when an owning marker is removed.
+    /// Replace the marker set, preserving channels for surviving IDs and
+    /// clearing any removed marker's X binding in the same transaction.
     pub fn set_impact_pulses(&mut self, pulses: Vec<ImpactPulse>) -> Result<()> {
         let chroma = pulses
             .iter()
@@ -3839,8 +3914,8 @@ impl Timeline {
         self.set_impact_state_with_offsets(pulses, chroma, offsets, flash_offsets)
     }
 
-    /// Replace all authored Impact layers atomically. The signed Flash
-    /// envelope is independent of the marker, chroma and master audio.
+    /// Replace pulse shapes and the older Impact channels atomically.
+    /// The timeline-only X binding survives only with its original owner.
     pub fn set_impact_state_with_offsets(
         &mut self,
         mut pulses: Vec<ImpactPulse>,
@@ -3850,6 +3925,10 @@ impl Timeline {
     ) -> Result<()> {
         validate_impact_state(&pulses, &chroma, &offsets, &flash_offsets)?;
         self.authorize_impact_flash_change(&pulses, &flash_offsets)?;
+        let x = self
+            .impact_x_displacement
+            .filter(|binding| pulses.iter().any(|pulse| pulse.id == binding.pulse_id()));
+        self.authorize_impact_x_change(&pulses, x)?;
         if self.impact_duck_offsets != offsets {
             ensure!(
                 self.track_locks.audio_edit.is_empty(),
@@ -3873,7 +3952,98 @@ impl Timeline {
         self.impact_chroma = chroma;
         self.impact_duck_offsets = offsets;
         self.impact_flash_offsets = flash_offsets;
+        self.impact_x_displacement = x;
         Ok(())
+    }
+
+    /// Set only the timeline-owned channel. Clearing is allowed without
+    /// reopening the media; activation source proof is a separate boundary.
+    pub fn set_impact_x_displacement(&mut self, next: Option<ImpactXDisplacement>) -> Result<()> {
+        self.authorize_impact_x_change(&self.impact_pulses, next)?;
+        if let Some(binding) = next {
+            self.validate_impact_x(binding)?;
+            self.validate()?;
+        }
+        self.impact_x_displacement = next;
+        Ok(())
+    }
+
+    fn validate_impact_x(&self, binding: ImpactXDisplacement) -> Result<()> {
+        impact_x_displacement::validate_scope(self)
+            .context("Недопустимый проект для смещения X")?;
+        ensure!(
+            self.impact_pulses.len() <= MAX_IMPACT_PULSES,
+            "Слишком много меток Impact"
+        );
+        let mut owners = self
+            .impact_pulses
+            .iter()
+            .filter(|pulse| pulse.id == binding.pulse_id());
+        let owner = owners
+            .next()
+            .context("У смещения X отсутствует метка Impact")?;
+        ensure!(
+            owners.next().is_none(),
+            "ID метки смещения X должен быть уникальным"
+        );
+        owner.validate()?;
+        Ok(())
+    }
+
+    fn authorize_impact_x_change(
+        &self,
+        after_pulses: &[ImpactPulse],
+        next: Option<ImpactXDisplacement>,
+    ) -> Result<()> {
+        if !self.track_locks.v1_edit && self.track_locks.video_edit.is_empty() {
+            return Ok(());
+        }
+        ensure!(self.impact_x_displacement == next, "{IMPACT_X_EDIT_LOCK}");
+        if let Some(binding) = self.impact_x_displacement {
+            ensure!(
+                self.impact_pulses.len() <= MAX_IMPACT_PULSES
+                    && after_pulses.len() <= MAX_IMPACT_PULSES,
+                "Слишком много меток Impact"
+            );
+            let pulse = |pulses: &[ImpactPulse]| {
+                pulses.iter().find(|p| p.id == binding.pulse_id()).map(|p| {
+                    (
+                        p.peak_sample,
+                        p.attack_samples,
+                        p.hold_samples,
+                        p.decay_samples,
+                        p.intensity.to_bits(),
+                    )
+                })
+            };
+            let old = pulse(&self.impact_pulses);
+            ensure!(
+                old.is_some() && pulse(after_pulses) == old,
+                "{IMPACT_X_EDIT_LOCK}"
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn authorize_impact_x_edit(&self, after: &Timeline) -> Result<()> {
+        self.authorize_impact_x_change(&after.impact_pulses, after.impact_x_displacement)?;
+        if let Some(binding) = after.impact_x_displacement {
+            after.validate_impact_x(binding)?;
+        }
+        Ok(())
+    }
+
+    /// Only the unshifted master Impact envelope drives X. In particular
+    /// this lookup does not depend on Flash, Duck or Chroma being enabled.
+    pub fn impact_x_pulse(&self) -> Option<(ImpactXDisplacement, ImpactPulse)> {
+        let binding = self.impact_x_displacement?;
+        let end = self.impact_canvas_end_sample();
+        self.impact_pulses
+            .iter()
+            .find(|pulse| {
+                pulse.id == binding.pulse_id() && pulse.peak_sample < end && pulse.intensity > 0.0
+            })
+            .map(|&pulse| (binding, pulse))
     }
 
     fn authorize_impact_flash_change(
@@ -4878,7 +5048,9 @@ impl Timeline {
     /// Keep vanilla saves readable by Kadrs 0.12/0.13; older applications
     /// refuse variant data they cannot correctly render rather than drop it.
     pub(crate) fn project_schema_version(&self) -> u32 {
-        if crate::transition_hold::has_hold(self) {
+        if self.impact_x_displacement.is_some() {
+            IMPACT_X_PROJECT_VERSION
+        } else if crate::transition_hold::has_hold(self) {
             OUTGOING_HOLD_PROJECT_VERSION
         } else if !self.impact_flash_offsets.is_empty() {
             IMPACT_FLASH_OFFSET_VERSION
@@ -6098,6 +6270,9 @@ impl Timeline {
             &self.impact_flash_offsets,
         )
         .context("Invalid Impact markers")?;
+        if let Some(binding) = self.impact_x_displacement {
+            self.validate_impact_x(binding)?;
+        }
         validate_beat_markers(&self.beat_markers).context("Invalid edit beat markers")?;
         validate_event_markers(&self.event_markers).context("Неверные метки наблюдений проекта")?;
         if let Some(application) = &self.v1_sdr_lut {
@@ -6580,6 +6755,18 @@ impl Timeline {
             ensure!(
                 data.project
                     .as_ref()
+                    .is_none_or(|v| v.get("impact_x_displacement").is_none())
+                    && data.timeline.as_ref().is_none_or(|v| {
+                        v.get("impact_x_displacement").is_none()
+                            && v.get("base")
+                                .and_then(|b| b.get("impact_x_displacement"))
+                                .is_none()
+                    }),
+                "{IMPACT_X_LOCATION_ERROR}"
+            );
+            ensure!(
+                data.project
+                    .as_ref()
                     .is_none_or(|v| v.get("v1_sdr_lut").is_none())
                     && data.timeline.as_ref().is_none_or(|v| {
                         v.get("v1_sdr_lut").is_none()
@@ -6825,7 +7012,13 @@ impl Timeline {
 
     pub(crate) fn check_timeline_schema(&self, version: u32) -> Result<()> {
         ensure!(
-            (version == OUTGOING_HOLD_PROJECT_VERSION) == crate::transition_hold::has_hold(self),
+            (version == IMPACT_X_PROJECT_VERSION) == self.impact_x_displacement.is_some(),
+            "{IMPACT_X_LOCATION_ERROR}; версия {IMPACT_X_PROJECT_VERSION} требует привязку"
+        );
+        let has_hold = crate::transition_hold::has_hold(self);
+        ensure!(
+            (version >= OUTGOING_HOLD_PROJECT_VERSION || !has_hold)
+                && (version != OUTGOING_HOLD_PROJECT_VERSION || has_hold),
             "Стоп-кадр A требует версии проекта {OUTGOING_HOLD_PROJECT_VERSION}, которая допустима только с сохранённым стоп-кадром"
         );
         let has_flash = !self.impact_flash_offsets.is_empty();
@@ -12078,6 +12271,355 @@ mod impact_flash_offset_project_tests {
         set_flash(&mut t, Default::default())?;
         t.save(&path)?;
         assert_eq!(fs::read(&path)?, old);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod impact_x_project_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    fn base(dir: &Path, fps: u32) -> Result<(Timeline, ImpactPulse, ImpactPulse)> {
+        let mut cut = Timeline::default();
+        cut.base.width = 640;
+        cut.base.height = 360;
+        cut.base.fps = fps;
+        // Model fixtures have no physical-media/proof claims.
+        cut.append_video(Media {
+            path: dir.join("source.mov"),
+            duration_ms: 2_000,
+            has_audio: false,
+        })?;
+        let a = ImpactPulse {
+            id: 41,
+            peak_sample: 24_000,
+            attack_samples: 1_000,
+            hold_samples: 800,
+            decay_samples: 4_800,
+            intensity: 1.0,
+            flash: 0.0,
+            duck: 0.0,
+        };
+        let b = ImpactPulse {
+            id: 42,
+            peak_sample: 72_000,
+            ..a
+        };
+        cut.set_impact_pulses(vec![a, b])?;
+        Ok((cut, a, b))
+    }
+
+    #[test]
+    fn x_only_uses_unshifted_program_envelope_and_deleted_owner_never_rebinds() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for fps in [24, 60, 120] {
+            let (mut cut, a, b) = base(dir.path(), fps)?;
+            let previous_version = cut.project_schema_version();
+            let x = ImpactXDisplacement::new(a.id, -100)?;
+            assert_eq!(
+                impact_x_displacement::validate_scope(&cut)?,
+                u64::from(fps) * 2
+            );
+            assert!(cut.active_impact_pulses().is_empty());
+            assert!(cut.active_impact_chroma().is_empty());
+            cut.set_impact_x_displacement(Some(x))?;
+            assert_eq!(cut.project_schema_version(), 57);
+            assert_eq!(cut.impact_x_pulse(), Some((x, a)));
+            let end = cut.impact_canvas_end_sample();
+            for dormant in [
+                ImpactPulse {
+                    intensity: 0.0,
+                    ..a
+                },
+                ImpactPulse {
+                    peak_sample: end,
+                    ..a
+                },
+                ImpactPulse {
+                    peak_sample: end + 1,
+                    ..a
+                },
+            ] {
+                cut.set_impact_pulses(vec![dormant, b])?;
+                assert_eq!(cut.impact_x_displacement, Some(x));
+                assert_eq!(cut.impact_x_pulse(), None);
+            }
+            cut.set_impact_pulses(vec![
+                ImpactPulse {
+                    peak_sample: end - 1,
+                    ..a
+                },
+                b,
+            ])?;
+            assert_eq!(cut.impact_x_pulse().unwrap().1.peak_sample, end - 1);
+            cut.set_impact_pulses(vec![b])?;
+            assert_eq!(cut.impact_x_displacement, None);
+            assert_eq!(cut.project_schema_version(), previous_version);
+            cut.set_impact_pulses(vec![a, b])?;
+            assert_eq!(cut.impact_x_displacement, None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn save_load_v57_branch_and_clear_restore_v55_exactly() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut cut, a, b) = base(dir.path(), 60)?;
+        let a = ImpactPulse {
+            flash: 0.5,
+            duck: 0.2,
+            ..a
+        };
+        cut.set_impact_state_with_offsets(
+            vec![a, b],
+            BTreeMap::new(),
+            [(a.id, ImpactDuckOffset::new(-63)?)].into(),
+            [(a.id, ImpactFlashOffset::new(19)?)].into(),
+        )?;
+        let path = dir.path().join("x.kadrs");
+        cut.save(&path)?;
+        assert_eq!(cut.project_schema_version(), 55);
+        let before = fs::read(&path)?;
+        let x = ImpactXDisplacement::new(a.id, 95)?;
+        cut.set_impact_x_displacement(Some(x))?;
+        cut.save(&path)?;
+        let wire: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        assert_eq!(wire["version"], 57);
+        assert_eq!(
+            wire["timeline"]["impact_x_displacement"],
+            json!({"pulse_id":41,"permille":95})
+        );
+        let restored = Timeline::load(&path)?;
+        assert_eq!(restored, cut);
+        assert_eq!(restored.impact_x_pulse(), Some((x, a)));
+        let store = crate::branches::BranchStore::for_project(&path)?;
+        let rev = store.snapshot("X and other Impact channels", &restored)?;
+        assert_eq!(store.load(rev.id)?.1, restored);
+        cut.set_impact_x_displacement(None)?;
+        cut.save(&path)?;
+        assert_eq!(fs::read(&path)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn strict_v57_location_legacy_retag_duplicate_and_no_clobber() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut cut, a, _) = base(dir.path(), 60)?;
+        let path = dir.path().join("valid.kadrs");
+        let probe = dir.path().join("bad.kadrs");
+        cut.set_impact_x_displacement(Some(ImpactXDisplacement::new(a.id, 19)?))?;
+        cut.save(&path)?;
+        let raw = fs::read_to_string(&path)?;
+        let wire: Value = serde_json::from_str(&raw)?;
+        let reject = |bad: Value| -> Result<()> {
+            fs::write(&probe, serde_json::to_vec(&bad)?)?;
+            assert!(Timeline::load(&probe).is_err(), "{bad}");
+            Ok(())
+        };
+        for version in [1, 13, 31, 54, 55, 56, 58] {
+            let mut bad = wire.clone();
+            bad["version"] = json!(version);
+            reject(bad)?;
+        }
+        for shape in [
+            json!(null),
+            json!([]),
+            json!({"pulse_id":900,"permille":19}),
+            json!({"pulse_id":41,"permille":0}),
+        ] {
+            let mut bad = wire.clone();
+            bad["timeline"]["impact_x_displacement"] = shape;
+            reject(bad)?;
+        }
+        let mut no_binding = wire.clone();
+        no_binding["timeline"]
+            .as_object_mut()
+            .unwrap()
+            .remove("impact_x_displacement");
+        reject(no_binding)?;
+        // Keep the valid field too, so no v57 "missing" check can mask a
+        // failure to detect the wrong storage location.
+        let binding = wire["timeline"]["impact_x_displacement"].clone();
+        for wrong in [
+            vec!["impact_x_displacement"],
+            vec!["timeline", "base", "impact_x_displacement"],
+            vec!["project", "impact_x_displacement"],
+        ] {
+            let mut bad = wire.clone();
+            let mut node = &mut bad;
+            for key in wrong {
+                node = &mut node[key];
+            }
+            *node = binding.clone();
+            reject(bad)?;
+        }
+        reject(json!({"version":1,"project":{"impact_x_displacement":binding}}))?;
+        reject(json!({"version":1,"timeline":{"impact_x_displacement":binding}}))?;
+
+        let repeated = raw.replacen(
+            r#""impact_x_displacement": {"#,
+            r#""impact_x_displacement":{"pulse_id":41,"permille":1},"impact_x_displacement": {"#,
+            1,
+        );
+        assert_ne!(repeated, raw);
+        fs::write(&probe, repeated)?;
+        assert!(Timeline::load(&probe).is_err());
+
+        let mut orphan = cut.clone();
+        orphan.impact_pulses.clear();
+        assert!(orphan.save(&path).is_err());
+        assert_eq!(fs::read_to_string(&path)?, raw);
+        Ok(())
+    }
+
+    #[test]
+    fn lock_blocks_only_x_ownership_and_timing_in_all_edit_paths() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut cut, a, b) = base(dir.path(), 60)?;
+        let x = ImpactXDisplacement::new(a.id, 19)?;
+        cut.set_edit_lock(Lane::Audio(0), true)?;
+        cut.set_impact_x_displacement(Some(x))?;
+        for lane in [Lane::V1, Lane::Video(0)] {
+            cut.set_edit_lock(lane, true)?;
+            let old = cut.clone();
+            assert!(cut.set_impact_x_displacement(None).is_err());
+            assert!(cut
+                .set_impact_x_displacement(Some(ImpactXDisplacement::new(b.id, 19)?))
+                .is_err());
+            assert!(cut.set_impact_pulses(vec![b]).is_err());
+            for changed in [
+                ImpactPulse {
+                    peak_sample: a.peak_sample + 1,
+                    ..a
+                },
+                ImpactPulse {
+                    attack_samples: a.attack_samples + 1,
+                    ..a
+                },
+                ImpactPulse {
+                    hold_samples: a.hold_samples + 1,
+                    ..a
+                },
+                ImpactPulse {
+                    decay_samples: a.decay_samples + 1,
+                    ..a
+                },
+                ImpactPulse {
+                    intensity: 0.9,
+                    ..a
+                },
+            ] {
+                assert!(cut.set_impact_pulses(vec![changed, b]).is_err());
+                let mut raw = old.clone();
+                raw.impact_pulses[0] = changed;
+                raw.set_edit_lock(lane, false)?;
+                assert!(authorize_edit(&old, &raw).is_err());
+            }
+            assert_eq!(cut, old);
+            let independent = ImpactPulse { flash: 0.7, ..a };
+            cut.set_impact_pulses(vec![independent, b])?;
+            assert_eq!(cut.impact_x_pulse(), Some((x, independent)));
+            cut.set_impact_pulses(vec![a, b])?;
+            cut.set_edit_lock(lane, false)?;
+        }
+        cut.set_impact_x_displacement(None)?;
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_shape_and_ordinary_edits_fail_transactionally_with_x() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (plain, a, _) = base(dir.path(), 24)?;
+        let x = ImpactXDisplacement::new(a.id, 19)?;
+        for incompatible in [
+            (|t: &mut Timeline| t.base.fps = 30) as fn(&mut Timeline),
+            |t| t.base.width = 639,
+            |t| t.base.width = 62,
+            |t| {
+                t.base.width = 1280;
+                t.base.height = 722;
+            },
+            |t| t.base.clips[0].in_ms = 125,
+            |t| {
+                t.base.clips[0].out_ms = 1999;
+                t.base.clips[0].media.duration_ms = 1999;
+            },
+            |t| t.base.clips[0].blur_frames = 2,
+        ] {
+            let mut cut = plain.clone();
+            incompatible(&mut cut);
+            let before = cut.clone();
+            assert!(cut.set_impact_x_displacement(Some(x)).is_err());
+            assert_eq!(cut, before);
+        }
+        let mut cut = plain;
+        cut.audio.push(AudioClip {
+            id: 10,
+            path: dir.path().join("a1.wav"),
+            source_duration_ms: 1300,
+            in_ms: 50,
+            out_ms: 1010,
+            start_ms: 200,
+            gain: 0.5,
+            track: 0,
+        });
+        cut.set_impact_x_displacement(Some(x))?;
+        let before = cut.clone();
+        assert!(cut.trim_video(0, 125, 2000).is_err());
+        assert!(cut.set_gap_before(cut.base.clips[0].id, 125).is_err());
+        assert!(cut
+            .set_primary_retime(cut.base.clips[0].id, Retime::Forward { speed: 2.0 })
+            .is_err());
+        assert!(cut
+            .append_video(Media {
+                path: dir.path().join("other.mp4"),
+                duration_ms: 2_000,
+                has_audio: false
+            })
+            .is_err());
+        assert_eq!(cut, before);
+        let mut bad = cut.clone();
+        bad.audio[0].start_ms = 1500;
+        assert!(bad.validate().is_err());
+        assert!(authorize_edit(&before, &bad).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn old_hold_v56_remains_valid_but_cannot_stack_with_x() -> Result<()> {
+        use crate::foundation::graph::{HoldRect, OutgoingHold};
+        let dir = tempfile::tempdir()?;
+        let (mut cut, a, _) = base(dir.path(), 60)?;
+        cut.append_video(Media {
+            path: dir.path().join("second.mp4"),
+            duration_ms: 2_000,
+            has_audio: false,
+        })?;
+        let left = cut.base.clips[0].id;
+        let mut graph = TransitionPreset::keyframed_mix();
+        cut.set_transition_graph(left, 500, graph.clone())?;
+        graph.set_outgoing_hold(Some(OutgoingHold::FirstOverlapA {
+            rect: HoldRect {
+                x0: 1000,
+                y0: 1000,
+                x1: 9000,
+                y1: 9000,
+            },
+        }))?;
+        cut.set_transition_graph(left, 500, graph)?;
+        assert_eq!(cut.project_schema_version(), 56);
+        let path = dir.path().join("old-hold.kadrs");
+        cut.save(&path)?;
+        let bytes = fs::read(&path)?;
+        let mut restored = Timeline::load(&path)?;
+        assert_eq!(restored, cut);
+        assert!(restored
+            .set_impact_x_displacement(Some(ImpactXDisplacement::new(a.id, 42)?))
+            .is_err());
+        assert_eq!(restored, cut);
+        restored.save(&path)?;
+        assert_eq!(fs::read(&path)?, bytes);
         Ok(())
     }
 }

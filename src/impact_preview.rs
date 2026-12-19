@@ -43,6 +43,19 @@ pub struct ImpactAbFrame {
     pub after: Vec<u8>,
 }
 
+/// An exact authored-raster Impact X comparison and a short-lived source
+/// proof. The editor must also recheck its live draft/project before Apply.
+pub struct ImpactXAb {
+    pub frame: ImpactAbFrame,
+    witness: crate::impact_x_source::Witness,
+}
+
+impl ImpactXAb {
+    pub fn revalidate(&self) -> Result<()> {
+        self.witness.revalidate()
+    }
+}
+
 /// A real stopped Program A/B pair and the physical original identities
 /// that proved its outgoing hold. UI must still compare its exact live
 /// project, revision, seam and draft before the separate Apply.
@@ -182,6 +195,64 @@ pub fn render_impact_ab(
         "Сравнение A/B допускает только изменения Impact"
     );
     render_ab_stills(tools, before, after, settings, frame, cancel)
+}
+
+/// Pure geometry and clock check; no original is read for a dormant
+/// channel. Use the actual chosen raster to account for even-pixel rounding.
+pub fn impact_x_has_visible_frames(timeline: &Timeline) -> Result<bool> {
+    if timeline.impact_x_pulse().is_none() {
+        return Ok(false);
+    }
+    let frames = compose::canonical_program_frames(timeline)?;
+    Ok(compose::impact_x_plan(timeline, frames)?.is_some())
+}
+
+/// Review only the isolated X binding on the same physical Program frame
+/// and the authored output raster. The proof stays with the comparison.
+pub fn render_impact_x_ab(
+    tools: &MediaTools,
+    before: &Timeline,
+    after: &Timeline,
+    cancel: &AtomicBool,
+) -> Result<ImpactXAb> {
+    check_cancel(cancel)?;
+    before.validate()?;
+    after.validate()?;
+    let mut candidate = before.clone();
+    candidate.set_impact_x_displacement(after.impact_x_displacement)?;
+    ensure!(
+        before.impact_x_displacement != after.impact_x_displacement
+            && impact_catalog_same_timeline(&candidate, after)?,
+        "Сравнение допускает только изменение смещения X Impact"
+    );
+    let frames = compose::canonical_program_frames(before)?;
+    ensure!(
+        frames == compose::canonical_program_frames(after)?,
+        "Границы Program изменились во время сравнения смещения X"
+    );
+    let (plan, scope) = if let Some(plan) = compose::impact_x_plan(after, frames)? {
+        (plan, after)
+    } else {
+        ensure!(
+            after.impact_x_displacement.is_none(),
+            "Для этого значения нет физического двухпиксельного сдвига X на холсте"
+        );
+        (
+            compose::impact_x_plan(before, frames)?
+                .context("Нет физического сдвига X для сравнения")?,
+            before,
+        )
+    };
+    let witness = crate::impact_x_source::prove(tools, scope, frames, cancel)?;
+    let mut settings = ExportSettings::from_timeline(before);
+    settings.video_rate = VideoRate::TargetKbps(REVIEW_BITRATE_KBPS);
+    settings.audio_kbps = 96;
+    settings.validate()?;
+    witness.revalidate()?;
+    let frame = render_ab_stills(tools, before, after, settings, plan.strongest_frame(), cancel)?;
+    witness.revalidate()?;
+    check_cancel(cancel)?;
+    Ok(ImpactXAb { frame, witness })
 }
 
 /// Compare the real Program for a detached, one-marker catalogue draft.

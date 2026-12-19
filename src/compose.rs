@@ -14,6 +14,7 @@ use crate::high_rate_source::{verify_high_rate_source, HighRateSource};
 use crate::impact_render::{
     apply_impact_audio_shifted, apply_impact_chroma, apply_impact_video_shifted,
 };
+use crate::{impact_x_render, impact_x_source};
 use crate::media::{
     canvas_filter, command, local_file, sdr_lut_canvas_filter, trail_filter, MediaTools,
     TrackMatteInput, TrackMatteSource, AUDIO_INPUT_FORMATS, INPUT_FORMATS,
@@ -2627,6 +2628,24 @@ pub fn render_original_draft_cancelable(
     )
 }
 
+/// Resolve the same authored pulse on the specific even output raster.
+pub(crate) fn impact_x_plan(
+    timeline: &Timeline,
+    total_frames: u64,
+) -> Result<Option<impact_x_render::Plan>> {
+    let Some((binding, pulse)) = timeline.impact_x_pulse() else {
+        return Ok(None);
+    };
+    impact_x_render::Plan::new(
+        binding,
+        pulse,
+        timeline.base.width,
+        timeline.base.height,
+        timeline.base.fps,
+        total_frames,
+    )
+}
+
 /// Render the timeline using an export-only resolution, frame rate and
 /// encoder configuration. The editable timeline is never mutated.
 pub fn render_with_settings(
@@ -2689,6 +2708,20 @@ pub fn render_with_settings_cancelable(
         timeline.validate()?;
     }
     let mut snapshot = timeline.clone();
+    if timeline.impact_x_displacement.is_some() {
+        timeline.validate()?;
+        if impact_x_plan(timeline, canonical_program_frames(timeline)?)?.is_some() {
+            ensure!(
+                (settings.width, settings.height, settings.fps)
+                    == (timeline.base.width, timeline.base.height, timeline.base.fps),
+                "Активное смещение X Impact требует исходные размер и FPS проекта"
+            );
+        } else {
+            // A dormant authored channel contributes no graph or output
+            // restriction. Do not remove it from the editable project.
+            snapshot.impact_x_displacement = None;
+        }
+    }
     if let Some((clip_id, echo)) = timeline.temporal_frame_echo_binding() {
         timeline.validate()?;
         if echo.strength > 0.0 && timeline.temporal_enabled(clip_id) {
@@ -3042,9 +3075,11 @@ pub fn render_draft_proxies(
     mut on_progress: impl FnMut(f32),
 ) -> Result<Vec<u64>> {
     let settings = ExportSettings::from_timeline(timeline);
-    if timeline.native_v1.is_some() || timeline.track_matte.is_some() {
-        // Exact ordinal and matte signal proofs refer to original inputs,
-        // not an independently encoded draft source proxy.
+    let needs_original_x = timeline.impact_x_pulse().is_some()
+        && impact_x_plan(timeline, canonical_program_frames(timeline)?)?.is_some();
+    if timeline.native_v1.is_some() || timeline.track_matte.is_some() || needs_original_x {
+        // A physical source proof refers to original inputs, not an
+        // independently encoded draft source proxy.
         render_timeline(
             tools,
             timeline,
@@ -3461,6 +3496,21 @@ fn render_timeline(
     let fps = timeline.base.fps;
     let base_end = spans.last().map_or(0, |span| span.end);
     let total_frames = program_frame_count(timeline, base_end);
+    let impact_x = impact_x_plan(timeline, total_frames)?;
+    let impact_x_witness = impact_x
+        .as_ref()
+        .map(|_| -> Result<_> {
+            let [span] = spans.as_slice() else {
+                bail!("Смещение X Impact требует единственный физический интервал V1");
+            };
+            ensure!(
+                span.start == 0 && span.end == total_frames && total_frames == crate::impact_x_displacement::validate_scope(timeline)?
+                    && fps == authored_fps && proxies.is_none(),
+                "Смещение X Impact требует исходные кадры V1 без прокси и смены FPS"
+            );
+            impact_x_source::prove(tools, timeline, total_frames, cancel)
+        })
+        .transpose()?;
     let hold_witness = hold_plan
         .as_ref()
         .map(|plan| -> Result<_> {
@@ -3922,6 +3972,13 @@ fn render_timeline(
             _ => None,
         };
         let original_streams = (video, audio);
+        if let Some(witness) = &impact_x_witness {
+            ensure!(
+                i == 0 && witness.streams() == original_streams,
+                "Композитор выбрал другой исходник или поток для смещения X Impact"
+            );
+            witness.revalidate_media(&clip.media)?;
+        }
         let audio = audio.filter(|_| {
             detached.is_none()
                 && clip.media.has_audio
@@ -4848,6 +4905,9 @@ fn render_timeline(
     if let Some(label) = apply_impact_chroma(&mut graph, &background, &chroma, fps, total_frames) {
         background = label;
     }
+    if let Some(plan) = &impact_x {
+        background = plan.append(&mut graph, &background);
+    }
     for (i, title) in timeline.titles.iter().enumerate() {
         check_cancel(cancel)?;
         // User text is only data in a UTF-8 file. It cannot alter the graph,
@@ -5031,6 +5091,10 @@ fn render_timeline(
             check_cancel(cancel)?;
             witness.revalidate()?;
         }
+        if let Some(witness) = &impact_x_witness {
+            check_cancel(cancel)?;
+            witness.revalidate()?;
+        }
         matte_sources.revalidate(cancel)?;
         graph_seams.check_motion_sources(timeline, cancel)?;
         temporal_follow.check_sources(cancel)?;
@@ -5097,6 +5161,9 @@ fn render_timeline(
         witness.revalidate()?;
     }
     if let Some(witness) = &hold_witness {
+        witness.revalidate()?;
+    }
+    if let Some(witness) = &impact_x_witness {
         witness.revalidate()?;
     }
     if let Some(proxies) = proxies.as_deref() {

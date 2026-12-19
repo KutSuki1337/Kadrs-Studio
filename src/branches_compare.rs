@@ -1196,6 +1196,7 @@ fn other_changes(a: &View<'_>, b: &View<'_>) -> Vec<&'static str> {
         impact_chroma,
         impact_duck_offsets,
         impact_flash_offsets,
+        impact_x_displacement,
         beat_markers,
         event_markers,
         v1_sdr_lut,
@@ -1279,6 +1280,9 @@ fn other_changes(a: &View<'_>, b: &View<'_>) -> Vec<&'static str> {
     }
     if impact_flash_offsets != &b.t.impact_flash_offsets {
         list.push("Impact: смещение вспышки");
+    }
+    if impact_x_displacement != &b.t.impact_x_displacement {
+        list.push("Impact: горизонтальное смещение X");
     }
     if beat_markers != &b.t.beat_markers {
         list.push("Rhythm");
