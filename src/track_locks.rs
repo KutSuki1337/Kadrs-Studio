@@ -102,6 +102,7 @@ pub fn authorize_edit(before: &Timeline, after: &Timeline) -> Result<()> {
     before.authorize_impact_duck_offset_edit(after)?;
     before.authorize_impact_flash_offset_edit(after)?;
     before.authorize_impact_x_edit(after)?;
+    before.authorize_motion_stabilize_edit(after)?;
     crate::transition_hold::authorize_edit(before, after)?;
     before.authorize_temporal_frame_echo_edit(after)?;
     if before.track_locks != after.track_locks {
@@ -192,6 +193,7 @@ fn same_v1(before: &Timeline, after: &Timeline) -> bool {
         && before.base.clips == after.base.clips
         && before.native_v1 == after.native_v1
         && before.v1_sdr_lut == after.v1_sdr_lut
+        && before.motion_stabilize == after.motion_stabilize
         && before.v1_gaps == after.v1_gaps
         && before.primary_retimes == after.primary_retimes
         && before.speed_curves == after.speed_curves

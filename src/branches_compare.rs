@@ -1197,6 +1197,7 @@ fn other_changes(a: &View<'_>, b: &View<'_>) -> Vec<&'static str> {
         impact_duck_offsets,
         impact_flash_offsets,
         impact_x_displacement,
+        motion_stabilize,
         beat_markers,
         event_markers,
         v1_sdr_lut,
@@ -1283,6 +1284,9 @@ fn other_changes(a: &View<'_>, b: &View<'_>) -> Vec<&'static str> {
     }
     if impact_x_displacement != &b.t.impact_x_displacement {
         list.push("Impact: горизонтальное смещение X");
+    }
+    if motion_stabilize != &b.t.motion_stabilize {
+        list.push("стабилизация фона XY на V1");
     }
     if beat_markers != &b.t.beat_markers {
         list.push("Rhythm");

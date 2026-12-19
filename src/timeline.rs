@@ -30,6 +30,7 @@ use crate::media_relink_identity::{
 use crate::model::{Clip, Media, Project};
 use crate::motion_blur::MotionBlur;
 use crate::motion_dna::MotionBinding;
+use crate::motion_stabilize::{self, StabilizeBinding};
 use crate::motion_transition::{review_pair, MotionTransition};
 use crate::native_v1::{NativeSpan, NativeV1};
 use crate::pip_chroma::PipChromaKey;
@@ -69,7 +70,11 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 
-pub(crate) const PROJECT_VERSION: u32 = IMPACT_X_PROJECT_VERSION;
+pub(crate) const PROJECT_VERSION: u32 = MOTION_STABILIZE_VERSION;
+const MOTION_STABILIZE_VERSION: u32 = 58;
+const MOTION_STABILIZE_LOCATION_ERROR: &str =
+    "Стабилизация должна находиться в timeline.motion_stabilize версии 58";
+const MOTION_STABILIZE_CLEAR_FIRST: &str = "Сначала сбросьте стабилизацию фона XY";
 const IMPACT_X_PROJECT_VERSION: u32 = 57;
 const IMPACT_X_LOCATION_ERROR: &str =
     "Смещение X должно находиться в timeline.impact_x_displacement версии 57";
@@ -533,6 +538,13 @@ pub struct Timeline {
         skip_serializing_if = "Option::is_none"
     )]
     pub impact_x_displacement: Option<ImpactXDisplacement>,
+    /// One path-free measured original-V1 background stabilization result.
+    #[serde(
+        default,
+        deserialize_with = "present_motion_stabilize",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub motion_stabilize: Option<StabilizeBinding>,
     /// Confirmed or manually placed edit guides. Never modify playback or rendering.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub beat_markers: Vec<BeatMarker>,
@@ -668,6 +680,7 @@ impl Default for Timeline {
             impact_duck_offsets: BTreeMap::new(),
             impact_flash_offsets: BTreeMap::new(),
             impact_x_displacement: None,
+            motion_stabilize: None,
             beat_markers: Vec::new(),
             temporal_strokes: BTreeMap::new(),
             temporal_follows: BTreeMap::new(),
@@ -764,6 +777,18 @@ fn reject_misplaced_a1_gain_envelope<'de, D: serde::Deserializer<'de>>(
     Err(D::Error::custom(A1_GAIN_LOCATION_ERROR))
 }
 
+fn present_motion_stabilize<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<StabilizeBinding>, D::Error> {
+    StabilizeBinding::deserialize(d).map(Some)
+}
+
+fn reject_misplaced_motion_stabilize<'de, D: serde::Deserializer<'de>>(
+    _d: D,
+) -> Result<(), D::Error> {
+    Err(D::Error::custom(MOTION_STABILIZE_LOCATION_ERROR))
+}
+
 fn present_impact_x_displacement<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Option<ImpactXDisplacement>, D::Error> {
@@ -829,6 +854,9 @@ impl<'de, A: MapAccess<'de>> MapAccess<'de> for WithoutVersionedFields<A> {
                     }
                     "impact_x_displacement" => {
                         return Err(A::Error::custom(IMPACT_X_LOCATION_ERROR))
+                    }
+                    "motion_stabilize" => {
+                        return Err(A::Error::custom(MOTION_STABILIZE_LOCATION_ERROR))
                     }
                     "v1_sdr_lut" => return Err(A::Error::custom(LUT_LOCATION_ERROR)),
                     _ => {}
@@ -1249,6 +1277,12 @@ struct ProjectEnvelope {
     _unexpected_impact_x_displacement: (),
     #[serde(
         default,
+        rename = "motion_stabilize",
+        deserialize_with = "reject_misplaced_motion_stabilize"
+    )]
+    _unexpected_motion_stabilize: (),
+    #[serde(
+        default,
         rename = "temporal_strokes",
         deserialize_with = "reject_misplaced_temporal_strokes"
     )]
@@ -1346,6 +1380,12 @@ struct TypedProjectEnvelope {
         deserialize_with = "reject_misplaced_impact_x_displacement"
     )]
     _unexpected_impact_x_displacement: (),
+    #[serde(
+        default,
+        rename = "motion_stabilize",
+        deserialize_with = "reject_misplaced_motion_stabilize"
+    )]
+    _unexpected_motion_stabilize: (),
     #[serde(
         default,
         rename = "temporal_strokes",
@@ -1538,6 +1578,7 @@ impl Timeline {
             && !self.has_temporal_exact_frame_mode()
             && !crate::transition_hold::has_hold(self)
             && self.impact_x_displacement.is_none()
+            && self.motion_stabilize.is_none()
         {
             return edit(self);
         }
@@ -2149,6 +2190,10 @@ impl Timeline {
 
     pub fn add_caption(&mut self, data: CaptionText) -> Result<u64> {
         ensure!(
+            self.motion_stabilize.is_none(),
+            "{MOTION_STABILIZE_CLEAR_FIRST}"
+        );
+        ensure!(
             self.impact_x_displacement.is_none(),
             "{IMPACT_X_CLEAR_FIRST}"
         );
@@ -2184,6 +2229,10 @@ impl Timeline {
     /// SRT/import replaces the caption track only after every cue and all new
     /// IDs can be validated. Equal start times retain their original order.
     pub fn replace_captions(&mut self, data: Vec<CaptionText>) -> Result<()> {
+        ensure!(
+            data.is_empty() || self.motion_stabilize.is_none(),
+            "{MOTION_STABILIZE_CLEAR_FIRST}"
+        );
         ensure!(
             data.is_empty() || self.impact_x_displacement.is_none(),
             "{IMPACT_X_CLEAR_FIRST}"
@@ -2565,6 +2614,10 @@ impl Timeline {
             "Color grading is available only for video clips and overlays; item {id} is not one"
         );
         grade.validate()?;
+        ensure!(
+            grade.is_identity() || self.motion_stabilize.is_none(),
+            "{MOTION_STABILIZE_CLEAR_FIRST}"
+        );
         ensure!(
             grade.is_identity() || self.impact_x_displacement.is_none(),
             "{IMPACT_X_CLEAR_FIRST}"
@@ -2976,6 +3029,10 @@ impl Timeline {
 
     pub fn set_source_relink_pin(&mut self, pin: Option<RelinkPin>) -> Result<()> {
         ensure!(
+            pin.is_none() || self.motion_stabilize.is_none(),
+            "{MOTION_STABILIZE_CLEAR_FIRST}"
+        );
+        ensure!(
             pin.is_none() || self.impact_x_displacement.is_none(),
             "{IMPACT_X_CLEAR_FIRST}"
         );
@@ -3171,6 +3228,10 @@ impl Timeline {
     }
 
     pub fn set_source_relink_group_pin(&mut self, pin: Option<RelinkGroupPin>) -> Result<()> {
+        ensure!(
+            pin.is_none() || self.motion_stabilize.is_none(),
+            "{MOTION_STABILIZE_CLEAR_FIRST}"
+        );
         ensure!(
             pin.is_none() || self.impact_x_displacement.is_none(),
             "{IMPACT_X_CLEAR_FIRST}"
@@ -3491,6 +3552,10 @@ impl Timeline {
 
     pub fn set_a1_bell_eq(&mut self, settings: A1BellEq) -> Result<()> {
         ensure!(
+            self.motion_stabilize.is_none(),
+            "{MOTION_STABILIZE_CLEAR_FIRST}"
+        );
+        ensure!(
             self.impact_x_displacement.is_none(),
             "{IMPACT_X_CLEAR_FIRST}"
         );
@@ -3617,6 +3682,10 @@ impl Timeline {
     }
 
     pub fn set_a1_compressor(&mut self, settings: A1Compressor) -> Result<()> {
+        ensure!(
+            self.motion_stabilize.is_none(),
+            "{MOTION_STABILIZE_CLEAR_FIRST}"
+        );
         ensure!(
             self.impact_x_displacement.is_none(),
             "{IMPACT_X_CLEAR_FIRST}"
@@ -3788,6 +3857,10 @@ impl Timeline {
 
     pub fn set_a1_gain_envelope(&mut self, envelope: A1GainEnvelope) -> Result<()> {
         ensure!(
+            self.motion_stabilize.is_none(),
+            "{MOTION_STABILIZE_CLEAR_FIRST}"
+        );
+        ensure!(
             self.impact_x_displacement.is_none(),
             "{IMPACT_X_CLEAR_FIRST}"
         );
@@ -3923,6 +3996,10 @@ impl Timeline {
         offsets: BTreeMap<u64, ImpactDuckOffset>,
         flash_offsets: BTreeMap<u64, ImpactFlashOffset>,
     ) -> Result<()> {
+        ensure!(
+            pulses.is_empty() || self.motion_stabilize.is_none(),
+            "{MOTION_STABILIZE_CLEAR_FIRST}"
+        );
         validate_impact_state(&pulses, &chroma, &offsets, &flash_offsets)?;
         self.authorize_impact_flash_change(&pulses, &flash_offsets)?;
         let x = self
@@ -3959,6 +4036,10 @@ impl Timeline {
     /// Set only the timeline-owned channel. Clearing is allowed without
     /// reopening the media; activation source proof is a separate boundary.
     pub fn set_impact_x_displacement(&mut self, next: Option<ImpactXDisplacement>) -> Result<()> {
+        ensure!(
+            next.is_none() || self.motion_stabilize.is_none(),
+            "{MOTION_STABILIZE_CLEAR_FIRST}"
+        );
         self.authorize_impact_x_change(&self.impact_pulses, next)?;
         if let Some(binding) = next {
             self.validate_impact_x(binding)?;
@@ -4029,6 +4110,81 @@ impl Timeline {
         self.authorize_impact_x_change(&after.impact_pulses, after.impact_x_displacement)?;
         if let Some(binding) = after.impact_x_displacement {
             after.validate_impact_x(binding)?;
+        }
+        Ok(())
+    }
+
+    /// Install or clear only the stabilization binding; source proof is
+    /// separate. Clear never opens the source and honors the same V1 lock.
+    pub fn set_motion_stabilize(&mut self, next: Option<StabilizeBinding>) -> Result<()> {
+        if self.motion_stabilize == next {
+            return Ok(());
+        }
+        self.require_editable_lane(Lane::V1)?;
+        if let Some(binding) = &next {
+            self.check_motion_stabilize(binding)?;
+            ensure!(
+                self.motion_stabilize
+                    .as_ref()
+                    .is_none_or(|old| old.source == binding.source),
+                "Сначала сбросьте стабилизацию прежнего оригинала"
+            );
+            self.validate()?;
+        }
+        self.motion_stabilize = next;
+        Ok(())
+    }
+
+    fn check_motion_stabilize(&self, binding: &StabilizeBinding) -> Result<()> {
+        let frames = motion_stabilize::validate_scope(self)
+            .context("Недопустимый проект для стабилизации фона XY")?;
+        ensure!(
+            binding.clip_id == self.base.clips[0].id
+                && (binding.width, binding.height, binding.fps)
+                    == (self.base.width, self.base.height, self.base.fps)
+                && binding.vectors_q4.len() as u64 == frames,
+            "Стабилизация должна совпадать с ID, растром и полным кадровым диапазоном V1"
+        );
+        binding.validate()
+    }
+
+    /// The exact-source binding cannot migrate as a consequence of an
+    /// ordinary edit. Explicit Apply/Clear is one isolated field change.
+    pub(crate) fn authorize_motion_stabilize_edit(&self, after: &Timeline) -> Result<()> {
+        let old = self.motion_stabilize.as_ref();
+        let new = after.motion_stabilize.as_ref();
+        if old.is_none() && new.is_none() {
+            return Ok(());
+        }
+        if old != new {
+            self.require_editable_lane(Lane::V1)?;
+            let scope = "Не удалось сверить точное состояние проекта при правке стабилизации";
+            let prior = timeline_edit_digest(self, scope)?;
+            timeline_edit_digest(after, scope)?;
+            let mut normalized = after.clone();
+            normalized.motion_stabilize = old.cloned();
+            ensure!(
+                &normalized == self && timeline_edit_digest(&normalized, scope)? == prior,
+                "Настраивайте или сбрасывайте стабилизацию отдельно от других правок проекта"
+            );
+        }
+        if let Some(new) = new {
+            after.check_motion_stabilize(new)?;
+            let a = self
+                .base
+                .clips
+                .first()
+                .context("Исходный клип стабилизации отсутствует")?;
+            let b = &after.base.clips[0];
+            ensure!(
+                (a.id, a.in_ms, a.out_ms) == (b.id, b.in_ms, b.out_ms)
+                    && a.media == b.media
+                    && a.media.path.as_os_str() == b.media.path.as_os_str()
+                    && (self.base.width, self.base.height, self.base.fps)
+                        == (after.base.width, after.base.height, after.base.fps)
+                    && old.is_none_or(|old| old.source == new.source),
+                "{MOTION_STABILIZE_CLEAR_FIRST}"
+            );
         }
         Ok(())
     }
@@ -5048,7 +5204,9 @@ impl Timeline {
     /// Keep vanilla saves readable by Kadrs 0.12/0.13; older applications
     /// refuse variant data they cannot correctly render rather than drop it.
     pub(crate) fn project_schema_version(&self) -> u32 {
-        if self.impact_x_displacement.is_some() {
+        if self.motion_stabilize.is_some() {
+            MOTION_STABILIZE_VERSION
+        } else if self.impact_x_displacement.is_some() {
             IMPACT_X_PROJECT_VERSION
         } else if crate::transition_hold::has_hold(self) {
             OUTGOING_HOLD_PROJECT_VERSION
@@ -6273,6 +6431,9 @@ impl Timeline {
         if let Some(binding) = self.impact_x_displacement {
             self.validate_impact_x(binding)?;
         }
+        if let Some(binding) = &self.motion_stabilize {
+            self.check_motion_stabilize(binding)?;
+        }
         validate_beat_markers(&self.beat_markers).context("Invalid edit beat markers")?;
         validate_event_markers(&self.event_markers).context("Неверные метки наблюдений проекта")?;
         if let Some(application) = &self.v1_sdr_lut {
@@ -6767,6 +6928,18 @@ impl Timeline {
             ensure!(
                 data.project
                     .as_ref()
+                    .is_none_or(|v| v.get("motion_stabilize").is_none())
+                    && data.timeline.as_ref().is_none_or(|v| {
+                        v.get("motion_stabilize").is_none()
+                            && v.get("base")
+                                .and_then(|b| b.get("motion_stabilize"))
+                                .is_none()
+                    }),
+                "{MOTION_STABILIZE_LOCATION_ERROR}"
+            );
+            ensure!(
+                data.project
+                    .as_ref()
                     .is_none_or(|v| v.get("v1_sdr_lut").is_none())
                     && data.timeline.as_ref().is_none_or(|v| {
                         v.get("v1_sdr_lut").is_none()
@@ -7011,6 +7184,10 @@ impl Timeline {
     }
 
     pub(crate) fn check_timeline_schema(&self, version: u32) -> Result<()> {
+        ensure!(
+            (version == MOTION_STABILIZE_VERSION) == self.motion_stabilize.is_some(),
+            "{MOTION_STABILIZE_LOCATION_ERROR}; версия {MOTION_STABILIZE_VERSION} требует привязку"
+        );
         ensure!(
             (version == IMPACT_X_PROJECT_VERSION) == self.impact_x_displacement.is_some(),
             "{IMPACT_X_LOCATION_ERROR}; версия {IMPACT_X_PROJECT_VERSION} требует привязку"
@@ -12619,6 +12796,290 @@ mod impact_x_project_tests {
             .is_err());
         assert_eq!(restored, cut);
         restored.save(&path)?;
+        assert_eq!(fs::read(&path)?, bytes);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod motion_stabilize_project_tests {
+    use super::*;
+    use crate::branches_compare::{MergeKey, MergePlan, MergeStatus};
+    use serde_json::{json, Value};
+
+    fn fixture(root: &Path, fps: u32) -> Result<(Timeline, StabilizeBinding)> {
+        let mut cut = Timeline::default();
+        cut.base.width = 128;
+        cut.base.height = 96;
+        cut.base.fps = fps;
+        let clip_id = cut.append_video(Media {
+            path: root.join("original.mp4"),
+            duration_ms: 2_000,
+            has_audio: true,
+        })?;
+        cut.audio.push(AudioClip {
+            id: 11,
+            path: root.join("A1.wav"),
+            source_duration_ms: 1_000,
+            in_ms: 125,
+            out_ms: 725,
+            start_ms: 125,
+            gain: 0.75,
+            track: 0,
+        });
+        let mut vectors = vec![[0, 0]; (2 * fps) as usize];
+        vectors[2] = [12, -8];
+        let binding = StabilizeBinding::new(
+            clip_id,
+            fps,
+            128,
+            96,
+            RelinkFingerprint {
+                bytes: 42,
+                sha256: "a1".repeat(32),
+            },
+            vectors,
+            600,
+            1000,
+            120,
+        )?;
+        Ok((cut, binding))
+    }
+
+    #[test]
+    fn exact_v58_roundtrip_branch_opaque_and_clear_old_bytes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for fps in [24, 60, 120] {
+            let (before, binding) = fixture(dir.path(), fps)?;
+            let path = dir.path().join(format!("stabilize-{fps}.kadrs"));
+            before.save(&path)?;
+            let original = fs::read(&path)?;
+            let mut cut = before.clone();
+            cut.set_motion_stabilize(Some(binding.clone()))?;
+            authorize_edit(&before, &cut)?;
+            assert_eq!(motion_stabilize::validate_scope(&cut)?, u64::from(fps) * 2);
+            assert_eq!(cut.project_schema_version(), 58);
+            cut.save(&path)?;
+            let wire: Value = serde_json::from_slice(&fs::read(&path)?)?;
+            assert_eq!(wire["version"], 58);
+            assert_eq!(
+                wire["timeline"]["motion_stabilize"]["source"],
+                json!({"bytes":42,"sha256":"a1".repeat(32)})
+            );
+            assert_eq!(
+                wire["timeline"]["motion_stabilize"]
+                    .as_object()
+                    .unwrap()
+                    .len(),
+                9
+            );
+            assert_eq!(Timeline::load(&path)?, cut);
+            let store = crate::branches::BranchStore::for_project(&path)?;
+            let rev = store.snapshot("Stabilize snapshot", &cut)?;
+            assert_eq!(store.load(rev.id)?.1, cut);
+            let merge = MergePlan::compare(Some(&before), &before, &cut)?;
+            assert!(merge
+                .rows()
+                .iter()
+                .any(|r| r.key == MergeKey::Other && r.status == MergeStatus::Unsupported));
+            assert!(merge.check_supported_branch_child().is_err());
+            // The model never probes these paths. Clear remains possible
+            // even when an actual original is absent or has been moved.
+            let previous = cut.clone();
+            cut.set_motion_stabilize(None)?;
+            authorize_edit(&previous, &cut)?;
+            cut.save(&path)?;
+            assert_eq!(fs::read(&path)?, original);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn relocated_portable_resolves_only_existing_locators_and_preserves_binding() -> Result<()> {
+        use crate::catalog_assets::sha256_hex;
+        use crate::catalog_portable::{verify_portable_copy, write_portable_copy};
+        use std::sync::atomic::AtomicBool;
+
+        let dir = tempfile::tempdir()?;
+        let (mut cut, mut binding) = fixture(dir.path(), 60)?;
+        // Real packer I/O, not certified H.264/WAV media. Exact physical
+        // render and source reopen checks use the separate native fixtures.
+        let source = b"bounded source bytes in a storage-only fixture";
+        let a1 = b"separate A1 bytes in a storage-only fixture";
+        binding.source = RelinkFingerprint {
+            bytes: source.len() as u64,
+            sha256: sha256_hex(source),
+        };
+        let v1_path = &cut.base.clips[0].media.path;
+        let a1_path = &cut.audio[0].path;
+        fs::write(v1_path, source)?;
+        fs::write(a1_path, a1)?;
+        cut.set_motion_stabilize(Some(binding.clone()))?;
+        let v1_path = cut.base.clips[0].media.path.clone();
+        let a1_path = cut.audio[0].path.clone();
+        let packed = dir.path().join("pack");
+        let moved = dir.path().join("moved");
+        let stop = AtomicBool::new(false);
+        let receipt = write_portable_copy(&cut, &packed, &stop)?;
+        assert_eq!(receipt.assets, 2);
+        let wire: Value = serde_json::from_slice(&fs::read(&receipt.project_file)?)?;
+        assert_eq!(wire["version"], 58);
+        assert!(Path::new(
+            wire["timeline"]["base"]["clips"][0]["media"]["path"]
+                .as_str()
+                .unwrap()
+        )
+        .is_relative());
+        assert!(Path::new(wire["timeline"]["audio"][0]["path"].as_str().unwrap()).is_relative());
+        fs::rename(&packed, &moved)?;
+        fs::remove_file(&v1_path)?;
+        fs::remove_file(&a1_path)?;
+        let verified = verify_portable_copy(&moved, &stop)?;
+        let reopened = Timeline::load(&verified.project_file)?;
+        assert_eq!(reopened.motion_stabilize, Some(binding));
+        assert_eq!(motion_stabilize::validate_scope(&reopened)?, 120);
+        assert_ne!(reopened.base.clips[0].media.path, v1_path);
+        assert_ne!(reopened.audio[0].path, a1_path);
+        assert_eq!(fs::read(&reopened.base.clips[0].media.path)?, source);
+        assert_eq!(fs::read(&reopened.audio[0].path)?, a1);
+        Ok(())
+    }
+
+    #[test]
+    fn v58_misplaced_duplicate_and_retaged_wire_refused() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut cut, binding) = fixture(dir.path(), 60)?;
+        cut.set_motion_stabilize(Some(binding))?;
+        let path = dir.path().join("good.kadrs");
+        let bad = dir.path().join("bad.kadrs");
+        cut.save(&path)?;
+        let raw = fs::read_to_string(&path)?;
+        let wire: Value = serde_json::from_str(&raw)?;
+        let reject = |v: Value| -> Result<()> {
+            fs::write(&bad, serde_json::to_vec(&v)?)?;
+            assert!(Timeline::load(&bad).is_err(), "{v}");
+            Ok(())
+        };
+        for version in [1, 24, 55, 56, 57, 59] {
+            let mut wrong = wire.clone();
+            wrong["version"] = json!(version);
+            reject(wrong)?;
+        }
+        for (field, val) in [
+            (
+                "source",
+                json!({"bytes":42,"sha256":"a1".repeat(32),"path":"copy.mov"}),
+            ),
+            ("clip_id", json!(999)),
+            ("fps", json!(24)),
+        ] {
+            let mut wrong = wire.clone();
+            wrong["timeline"]["motion_stabilize"][field] = val;
+            reject(wrong)?;
+        }
+        let binding = wire["timeline"]["motion_stabilize"].clone();
+        for wrong in [
+            vec!["motion_stabilize"],
+            vec!["timeline", "base", "motion_stabilize"],
+            vec!["project", "motion_stabilize"],
+        ] {
+            let mut invalid = wire.clone();
+            let mut node = &mut invalid;
+            for key in wrong {
+                node = &mut node[key];
+            }
+            *node = binding.clone();
+            reject(invalid)?;
+        }
+        let mut invalid = wire.clone();
+        invalid["timeline"]["motion_stabilize"] = Value::Null;
+        reject(invalid)?;
+        let mut invalid = wire.clone();
+        invalid["timeline"]
+            .as_object_mut()
+            .unwrap()
+            .remove("motion_stabilize");
+        reject(invalid)?;
+        let duplicated = raw.replacen(
+            r#""motion_stabilize": {"#,
+            r#""motion_stabilize":null,"motion_stabilize": {"#,
+            1,
+        );
+        assert_ne!(raw, duplicated);
+        fs::write(&bad, duplicated)?;
+        assert!(Timeline::load(&bad).is_err());
+        let mut raw_cut = cut.clone();
+        raw_cut.motion_stabilize.as_mut().unwrap().clip_id = 999;
+        assert!(raw_cut.save(&path).is_err());
+        assert_eq!(fs::read_to_string(&path)?, raw);
+        Ok(())
+    }
+
+    #[test]
+    fn source_clock_legacy_x_lock_and_compound_changes_never_slip_through() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (plain, binding) = fixture(dir.path(), 60)?;
+        let mut cut = plain.clone();
+        cut.set_edit_lock(Lane::V1, true)?;
+        assert!(cut.set_motion_stabilize(Some(binding.clone())).is_err());
+        cut.set_edit_lock(Lane::V1, false)?;
+        cut.set_edit_lock(Lane::Audio(0), true)?;
+        cut.set_motion_stabilize(Some(binding.clone()))?;
+        assert!(cut.validate().is_ok());
+        let old = cut.clone();
+        cut.set_edit_lock(Lane::V1, true)?;
+        assert!(cut.set_motion_stabilize(None).is_err());
+        let mut compound = cut.clone();
+        compound.set_edit_lock(Lane::V1, false)?;
+        compound.motion_stabilize = None;
+        assert!(authorize_edit(&cut, &compound).is_err());
+        cut.set_edit_lock(Lane::V1, false)?;
+        assert!(cut.trim_video(0, 50, 2000).is_err());
+        assert!(cut.set_gap_before(binding.clip_id, 50).is_err());
+        assert_eq!(cut, old);
+        let mut unrelated = plain.clone();
+        unrelated.motion_stabilize = Some(binding.clone());
+        unrelated.audio[0].gain = 0.25;
+        assert!(authorize_edit(&plain, &unrelated).is_err());
+        let mut unrelated = old.clone();
+        unrelated.motion_stabilize = None;
+        unrelated.audio[0].gain = 0.25;
+        assert!(authorize_edit(&old, &unrelated).is_err());
+        let mut other = old.clone();
+        other.base.clips[0].media.path = dir.path().join("other.mp4");
+        assert!(authorize_edit(&old, &other).is_err());
+        #[cfg(unix)]
+        {
+            let mut other = old.clone();
+            other.base.clips[0].media.path =
+                PathBuf::from(format!("{}/./original.mp4", dir.path().display()));
+            assert_eq!(old, other);
+            assert!(authorize_edit(&old, &other).is_err());
+        }
+        let mut foreign = binding.clone();
+        foreign.source.sha256 = "cd".repeat(32);
+        assert!(cut.set_motion_stabilize(Some(foreign)).is_err());
+
+        let mut impact = plain.clone();
+        impact.set_impact_pulses(vec![ImpactPulse {
+            id: 41,
+            peak_sample: 24000,
+            attack_samples: 500,
+            hold_samples: 1000,
+            decay_samples: 3000,
+            intensity: 1.0,
+            flash: 0.0,
+            duck: 0.0,
+        }])?;
+        impact.set_impact_x_displacement(Some(ImpactXDisplacement::new(41, -19)?))?;
+        let path = dir.path().join("old-X.kadrs");
+        impact.save(&path)?;
+        assert_eq!(impact.project_schema_version(), 57);
+        let bytes = fs::read(&path)?;
+        let mut reopened = Timeline::load(&path)?;
+        assert_eq!(reopened, impact);
+        assert!(reopened.set_motion_stabilize(Some(binding)).is_err());
+        reopened.save(&path)?;
         assert_eq!(fs::read(&path)?, bytes);
         Ok(())
     }

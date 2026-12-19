@@ -63,10 +63,11 @@ enum CfrProfile {
     Precision,
     HighRate,
     SdrLut,
+    Stabilize,
 }
 impl CfrProfile {
     fn verifies_signal(self) -> bool {
-        matches!(self, Self::HighRate | Self::SdrLut)
+        matches!(self, Self::HighRate | Self::SdrLut | Self::Stabilize)
     }
 }
 
@@ -103,6 +104,12 @@ fn verify_media_streams(
         meta.len() <= MAX_SOURCE_BYTES,
         "Precision source exceeds the 2 GiB proof limit"
     );
+    if profile == CfrProfile::Stabilize {
+        ensure!(
+            meta.len() <= crate::motion_stabilize::MAX_STABILIZE_SOURCE_BYTES,
+            "Стабилизация требует оригинал не более 64 МиБ"
+        );
+    }
     let identity = Handle::from_path(&path).context("Could not identify precision source file")?;
     let mut tag = [0; 8];
     File::open(&path)?
@@ -228,7 +235,9 @@ fn validate_header(
     match profile {
         CfrProfile::Precision => {}
         CfrProfile::HighRate => crate::high_rate_source::verify_video_header(video)?,
-        CfrProfile::SdrLut => crate::media::verify_sdr_lut_signal(video, true)?,
+        CfrProfile::SdrLut | CfrProfile::Stabilize => {
+            crate::media::verify_sdr_lut_signal(video, true)?;
+        }
     }
     let width = unsigned(&video["width"]).context("Missing precision source width")?;
     let height = unsigned(&video["height"]).context("Missing precision source height")?;
@@ -247,6 +256,15 @@ fn validate_header(
                 && width % 2 == 0
                 && height % 2 == 0,
             "SDR LUT требует чётный исходный растр не более 1920×1080"
+        );
+    } else if profile == CfrProfile::Stabilize {
+        ensure!(
+            (80..=1280).contains(&width)
+                && (80..=1280).contains(&height)
+                && width % 2 == 0
+                && height % 2 == 0
+                && width * height <= 921_600,
+            "Стабилизация требует чётный исходный растр 80–1280 px по каждой оси, до 921600 пикселей"
         );
     }
     ensure!(
@@ -291,6 +309,14 @@ fn validate_header(
             && duration_num <= u128::from(MAX_SOURCE_SECONDS) * duration_den,
         "Precision source exceeds the {MAX_SOURCE_SECONDS}-second or {MAX_SOURCE_FRAMES}-frame proof limit"
     );
+    if profile == CfrProfile::Stabilize {
+        ensure!(
+            duration_num * 2 >= duration_den
+                && duration_num <= 3 * duration_den
+                && count <= crate::motion_stabilize::MAX_STABILIZE_FRAMES as u64,
+            "Стабилизация требует 0,5–3 секунды и до 360 физических кадров до декодирования"
+        );
+    }
     if let Some(declared) = unsigned(&video["nb_frames"]) {
         ensure!(
             declared == count,
@@ -359,7 +385,9 @@ fn verify_frames(
             );
             let signal = match profile {
                 CfrProfile::HighRate => crate::high_rate_source::verify_video_signal(frame),
-                CfrProfile::SdrLut => crate::media::verify_sdr_lut_signal(frame, false),
+                CfrProfile::SdrLut | CfrProfile::Stabilize => {
+                    crate::media::verify_sdr_lut_signal(frame, false)
+                }
                 CfrProfile::Precision => unreachable!("no per-frame signal check"),
             };
             signal.with_context(|| format!("Неподдерживаемый сигнал в исходном кадре {i}"))?;
@@ -651,6 +679,25 @@ pub(crate) fn authenticate_sdr_lut(
         "SDR LUT требует локальный MP4 или MOV"
     );
     authenticate_profile(tools, media, fps, CfrProfile::SdrLut, cancel)
+}
+
+/// The same SDR signal and every-frame clock proof, with a separate
+/// portrait-safe cache key and bounds specific to Stabilize V1.
+pub(crate) fn authenticate_stabilize(
+    tools: &MediaTools,
+    media: &Media,
+    fps: FrameRate,
+    cancel: &AtomicBool,
+) -> Result<VerifiedCfrSource> {
+    ensure!(
+        fps.denominator() == 1
+            && matches!(fps.numerator(), 24 | 60 | 120)
+            && media.path.extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("mov") || ext.eq_ignore_ascii_case("mp4")
+            }),
+        "Стабилизация требует исходный MP4/MOV с частотой 24, 60 или 120 кадров/с"
+    );
+    authenticate_profile(tools, media, fps, CfrProfile::Stabilize, cancel)
 }
 
 pub(crate) fn authenticate_high_rate(

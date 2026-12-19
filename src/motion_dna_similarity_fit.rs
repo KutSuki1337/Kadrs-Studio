@@ -1114,6 +1114,53 @@ fn widespread_change(a: Image<'_>, b: Image<'_>) -> bool {
     all >= 160 * 27 && regions.iter().filter(|&&n| n >= 14).count() >= 3
 }
 
+/// Stabilization-specific anchored measurement: no legacy cadence, path
+/// accumulation, or hold on failure. The underlying four-edge matcher is
+/// exactly the same one used by the existing Background analysis.
+pub(crate) fn fit_stabilize_perimeter_pair(
+    width: u32,
+    height: u32,
+    anchor: &[u8],
+    current: &[u8],
+    cancel: &AtomicBool,
+) -> Result<([f64; 2], f32)> {
+    check(cancel)?;
+    let (w, h) = (width as usize, height as usize);
+    ensure!(
+        (64..=MAX_WIDTH).contains(&w)
+            && (64..=MAX_HEIGHT).contains(&h)
+            && w % 2 == 0
+            && h % 2 == 0
+            && anchor.len() == w * h
+            && current.len() == w * h,
+        "Неверный квадратнопиксельный растр анализа стабилизации"
+    );
+    let model = estimate(
+        Image { w, h, data: anchor },
+        Image {
+            w,
+            h,
+            data: current,
+        },
+        FitRegion::Perimeter,
+        cancel,
+    )?;
+    check(cancel)?;
+    let Some((pose, confidence)) = model else {
+        anyhow::bail!("Не совпали независимые участки четырёх краёв с первым кадром; возможна смена сцены или неоднозначное движение");
+    };
+    ensure!(
+        confidence >= 0.55,
+        "Слабое согласие краёв с первым кадром: {confidence:.3} < 0.550"
+    );
+    let (log_zoom, roll) = (pose.log_zoom(), pose.roll());
+    ensure!(
+        pose.tx.is_finite() && pose.ty.is_finite() && log_zoom.abs() <= 0.035 && roll.abs() <= 1.5,
+        "Движение не сводится к XY: log₂ масштаба {log_zoom:.4}, поворот {roll:.2}°"
+    );
+    Ok(([pose.tx, pose.ty], confidence))
+}
+
 /// Fit adjacent decoded frames and compose accepted steps in forward order.
 /// Translation is normalized to the full analyzed axes, only after composing
 /// in square pixels. A refused pair contributes no transform; the next pair

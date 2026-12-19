@@ -876,7 +876,45 @@ pub(crate) fn render_impact_x_sibling_stills(
         after,
         settings,
         frame,
-        Some((frames, &sources_still_current)),
+        Some((
+            frames,
+            &sources_still_current,
+            "Запечённое сравнение смещения X изменило физическое число кадров",
+        )),
+        cancel,
+    )
+}
+
+/// Original versus stabilized stock Program, both physically addressed in
+/// the exact authored bake. Scope and file ownership belong to the caller.
+pub(crate) fn render_stabilize_stills(
+    tools: &MediaTools,
+    original: &Timeline,
+    stabilized: &Timeline,
+    frame: u64,
+    frames: u64,
+    cancel: &AtomicBool,
+    sources_still_current: impl Fn() -> Result<()>,
+) -> Result<ImpactAbFrame> {
+    ensure!(
+        frame < frames,
+        "Кадр сравнения стабилизации выходит за границы Program"
+    );
+    let mut settings = ExportSettings::from_timeline(original);
+    settings.video_rate = VideoRate::TargetKbps(REVIEW_BITRATE_KBPS);
+    settings.audio_kbps = 96;
+    settings.validate()?;
+    render_ab_stills_with_clock(
+        tools,
+        original,
+        stabilized,
+        settings,
+        frame,
+        Some((
+            frames,
+            &sources_still_current,
+            "Сравнение стабилизации изменило физическое число кадров",
+        )),
         cancel,
     )
 }
@@ -887,11 +925,11 @@ fn render_ab_stills_with_clock(
     after: &Timeline,
     settings: ExportSettings,
     frame: u64,
-    exact: Option<(u64, &dyn Fn() -> Result<()>)>,
+    exact: Option<(u64, &dyn Fn() -> Result<()>, &str)>,
     cancel: &AtomicBool,
 ) -> Result<ImpactAbFrame> {
     let revalidate = || match exact {
-        Some((_, check)) => check(),
+        Some((_, check, _)) => check(),
         None => Ok(()),
     };
     revalidate()?;
@@ -919,11 +957,11 @@ fn render_ab_stills_with_clock(
             size.is_file() && (1..=MAX_REVIEW_FILE_BYTES).contains(&size.len()),
             "Временный файл сравнения Impact превышает 8 МиБ"
         );
-        let rgba = if let Some((frames, _)) = exact {
+        let rgba = if let Some((frames, _, frame_count_error)) = exact {
             let (media, clock) = tools.probe_baked_program(&file, settings.fps)?;
             ensure!(
                 clock.frames() == frames,
-                "Запечённое сравнение смещения X изменило физическое число кадров"
+                "{frame_count_error}"
             );
             tools.preview_baked_program_frame(
                 &media,

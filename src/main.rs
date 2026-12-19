@@ -34,6 +34,7 @@ mod studio_high_rate;
 mod studio_killfeed;
 mod studio_matte;
 mod studio_media_relink;
+mod studio_motion_stabilize;
 mod studio_pip_chroma;
 mod studio_program_scope;
 mod studio_recovery;
@@ -190,6 +191,7 @@ struct Draft {
     rev: u64,
     proxy_clips: usize,
     proxy_sources: Vec<ProxyEntry>,
+    stabilize_source: Option<Arc<kadrs::motion_stabilize_source::StabilizeSourceWitness>>,
 }
 struct Guard {
     token: Arc<AtomicBool>,
@@ -256,6 +258,7 @@ struct Studio {
     proxy_close_requested: bool,
     proxy_checked_at: Instant,
     motion12: studio12::MotionDnaUi,
+    motion_stabilize: studio_motion_stabilize::MotionStabilizeUi,
     export13: studio13::ExportUi,
     impact14: studio14::ImpactUi,
     rhythm15: studio15::RhythmUi,
@@ -352,6 +355,7 @@ impl Studio {
             proxy_close_requested: false,
             proxy_checked_at: Instant::now(),
             motion12: studio12::MotionDnaUi::default(),
+            motion_stabilize: studio_motion_stabilize::MotionStabilizeUi::default(),
             export13: studio13::ExportUi::default(),
             impact14: studio14::ImpactUi::default(),
             rhythm15: studio15::RhythmUi::default(),
@@ -798,6 +802,7 @@ impl Studio {
         self.auto_caption_close();
         self.auto_caption_switch = None;
         self.motion_dna_reset();
+        self.motion_stabilize_close();
         self.export13 = studio13::ExportUi::default();
         self.impact14 = studio14::ImpactUi::default();
         self.rhythm15 = studio15::RhythmUi::default();
@@ -937,9 +942,13 @@ impl Studio {
         self.program_scope_close();
         self.sdr_lut_close();
         self.pip_chroma_close();
+        self.motion_stabilize_close();
         self.temporal_reverse_abort();
         self.transition_catalog_abort();
-        if self.temporal_reverse_busy() || self.transition_catalog_busy() || self.pip_chroma_busy()
+        if self.temporal_reverse_busy()
+            || self.transition_catalog_busy()
+            || self.pip_chroma_busy()
+            || self.motion_stabilize_busy()
         {
             self.media_proof_switch = Some(s);
             ctx.request_repaint();
@@ -1011,6 +1020,7 @@ impl Studio {
             || self.three_point_busy()
             || self.sdr_lut_busy()
             || self.pip_chroma_busy()
+            || self.motion_stabilize_busy()
             || self.temporal_reverse_busy()
             || self.transition_catalog_busy()
             || self.autocut_busy()
@@ -1785,6 +1795,7 @@ impl Studio {
             || self.precision25.is_open()
             || self.precision_busy()
             || self.pip_chroma_busy()
+            || self.motion_stabilize_busy()
         {
             return;
         }
@@ -1838,8 +1849,10 @@ impl Studio {
                 return;
             };
             let mut cut = self.cut.clone();
+            let stabilized = cut.motion_stabilize.is_some();
             let original_draft_raster = (self.preview_quality == PreviewQuality::Draft
-                && cut.native_v1.is_none())
+                && cut.native_v1.is_none()
+                && !stabilized)
                 .then_some((cut.base.width, cut.base.height));
             let (mut w, mut h) = configure_draft_size(&mut cut, self.preview_quality);
             if cut.impact_x_pulse().is_some() && (w < 64 || h < 64) {
@@ -1853,6 +1866,7 @@ impl Studio {
             let proxy_entries = if self.preview_quality == PreviewQuality::Draft
                 && self.cut.native_v1.is_none()
                 && !original_for_impact_x
+                && !stabilized
             {
                 self.proxy_entries()
             } else {
@@ -1878,7 +1892,13 @@ impl Studio {
                             ctx.request_repaint();
                         }
                     };
-                    let used = if proxy_entries.is_empty() {
+                    let mut stabilize_source = None;
+                    let used = if stabilized {
+                        stabilize_source = Some(Arc::new(compose::render_stabilized_preview_cancelable(
+                            &tools, &cut, &path, &token, report,
+                        )?));
+                        Vec::new()
+                    } else if proxy_entries.is_empty() {
                         if let Some(authored_raster) = original_draft_raster {
                             compose::render_original_draft_cancelable(
                                 &tools,
@@ -1927,6 +1947,7 @@ impl Studio {
                         rev,
                         proxy_clips,
                         proxy_sources,
+                        stabilize_source,
                     })
                 })();
                 let _ = tx.send(Job::Draft(rev, result));
@@ -2550,6 +2571,7 @@ impl Studio {
                     }
                     self.branch_button(ui);
                     self.motion_dna_button(ui);
+                    self.motion_stabilize_menu(ui);
                     if ui
                         .add_enabled(
                             legacy_v1
@@ -3379,6 +3401,7 @@ impl Studio {
             self.auto_caption_open(ui.ctx());
         }
         let mut open_motion = false;
+        let mut open_stabilize = None;
         let mut open_matte = false;
         let mut open_precision = false;
         let mut native_volume = None;
@@ -3454,6 +3477,11 @@ impl Studio {
                                 .clicked()
                         {
                             open_media_relink = Some(c.id);
+                        }
+                        if tab == studio12::InspectorTab::Video
+                            && studio_motion_stabilize::inspector_entry(ui, &self.cut, c.id)
+                        {
+                            open_stabilize = Some(c.id);
                         }
                         if self.cut.hfr_pitch_audio.is_some_and(|binding| binding.clip_id == c.id) {
                             ui.label(Rich::new("Покадровое HFR · тон звука понижен").small().color(design::MINT));
@@ -3898,6 +3926,9 @@ impl Studio {
         if open_motion {
             self.motion_dna_open();
         }
+        if let Some(clip) = open_stabilize {
+            self.motion_stabilize_open(clip);
+        }
         if open_matte {
             self.matte_open(ui.ctx());
         }
@@ -4311,6 +4342,7 @@ impl eframe::App for Studio {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.program_scope_sync();
         self.events(ctx);
+        self.motion_stabilize_cache_tick(ctx);
         self.motion_dna_tick(ctx);
         // Poll while closing too so a completed journal write cannot
         // leave this process waiting forever for its final worker.
@@ -4327,6 +4359,7 @@ impl eframe::App for Studio {
         if ctx.input(|i| i.viewport().close_requested()) {
             self.temporal_reverse_abort();
             self.transition_catalog_abort();
+            self.motion_stabilize_close();
             self.a1_bell_eq_close();
             self.a1_compressor_close();
             self.a1_gain_close();
@@ -4338,6 +4371,7 @@ impl eframe::App for Studio {
         self.a1_gain_tick(ctx);
         self.temporal_reverse_tick(ctx);
         self.transition_catalog_tick(ctx);
+        self.motion_stabilize_tick(ctx);
         self.branch_poll();
         self.branch_native_tick(ctx);
         self.proxy_poll(ctx);
@@ -4350,6 +4384,7 @@ impl eframe::App for Studio {
         if !self.temporal_reverse_busy()
             && !self.transition_catalog_busy()
             && !self.pip_chroma_busy()
+            && !self.motion_stabilize_busy()
         {
             if let Some(action) = self.media_proof_switch.take() {
                 self.request_switch(action, ctx);
@@ -4385,7 +4420,8 @@ impl eframe::App for Studio {
             && !self.a1_bell_eq.is_open()
             && !self.a1_compressor.is_open()
             && !self.a1_gain.is_open()
-            && !self.media_relink.is_open();
+            && !self.media_relink.is_open()
+            && !self.motion_stabilize.is_open();
         if active
             && !self.export13.is_open()
             && !self.impact14.is_open()
@@ -4559,7 +4595,7 @@ impl eframe::App for Studio {
         {
             self.branch_window(ctx);
             self.branch_merge_window(ctx);
-            if !self.branch_busy() && !self.merge18.is_open() {
+            if !self.branch_busy() && !self.merge18.is_open() && !self.motion_stabilize.is_open() {
                 self.motion_dna_window(ctx);
                 self.export_dialog(ctx);
                 self.impact_window(ctx);
@@ -4574,6 +4610,7 @@ impl eframe::App for Studio {
             self.catalog_window(ctx);
             self.precision_window(ctx);
             self.auto_caption_window(ctx);
+            self.motion_stabilize_window(ctx);
         }
         if self.pending.is_none() && !self.closing && !self.exiting {
             self.recovery_review_ui(ctx);
@@ -4716,6 +4753,10 @@ fn configure_draft_size(cut: &mut Timeline, quality: PreviewQuality) -> (u32, u3
     // The draft receives a working copy. Only its render grid may change;
     // FPS, clip/transition clocks, and the editable Timeline stay untouched.
     let aspect = (cut.base.width, cut.base.height);
+    if cut.motion_stabilize.is_some() {
+        // Its correction lattice is defined on physical authored pixels.
+        return aspect;
+    }
     match quality {
         PreviewQuality::Draft => {
             let (w, h) = fit_preview(aspect.0, aspect.1, 540);
@@ -4911,6 +4952,37 @@ mod tests {
         assert_eq!(draft, cut);
     }
     #[test]
+    fn active_stabilize_retains_original_preview_lattice() -> Result<()> {
+        use kadrs::{media_relink_identity::RelinkFingerprint, motion_stabilize::StabilizeBinding};
+        let mut cut = Timeline::default();
+        (cut.base.width, cut.base.height, cut.base.fps) = (1280, 720, 24);
+        let mut ordinary_draft = cut.clone();
+        assert_eq!(
+            configure_draft_size(&mut ordinary_draft, PreviewQuality::Draft),
+            (512, 288)
+        );
+        let mut vectors = vec![[8, -8]; 24];
+        vectors[0] = [0, 0];
+        cut.motion_stabilize = Some(StabilizeBinding::new(
+            11,
+            24,
+            1280,
+            720,
+            RelinkFingerprint { bytes: 42, sha256: "a".repeat(64) },
+            vectors,
+            800,
+            1000,
+            120,
+        )?);
+        for quality in [PreviewQuality::Draft, PreviewQuality::Full] {
+            let mut work = cut.clone();
+            assert_eq!(configure_draft_size(&mut work, quality), (1280, 720));
+            assert_eq!(work, cut);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn proxy_geometry_and_last_frame() {
         assert_eq!(fit_preview(1920, 1080, 720), (704, 396));
         assert_eq!(fit_preview(1080, 1920, 720), (396, 704));
@@ -4929,6 +5001,7 @@ mod tests {
             rev: 1,
             proxy_clips: 0,
             proxy_sources: Vec::new(),
+            stabilize_source: None,
         };
         assert_eq!(still_at(&d, 7650), 229);
         assert_eq!(playback_start_ms(&d, 7650), 7633);
@@ -5009,6 +5082,7 @@ mod tests {
                 rev: 1,
                 proxy_clips: 0,
                 proxy_sources: Vec::new(),
+                stabilize_source: None,
             };
             assert_eq!(still_at(&draft, video_ms), total - 1);
             let last = draft.clock.ms_for_frame(total - 1);
@@ -5055,6 +5129,7 @@ mod tests {
             rev,
             proxy_clips: 0,
             proxy_sources: Vec::new(),
+            stabilize_source: None,
         });
         let send = |app: &Studio, key, value| {
             app.tx

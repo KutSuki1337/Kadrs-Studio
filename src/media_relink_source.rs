@@ -137,13 +137,32 @@ fn absent_endpoint(path: &Path) -> Result<()> {
 /// observed extent including the original physical EOF. It performs
 /// no writes, probing, copying, or network resolution.
 pub fn measure_relink_source(path: &Path, cancel: &AtomicBool) -> Result<RelinkWitness> {
+    measure_relink_source_limited(path, cancel, MAX_RELINK_BYTES)
+}
+
+/// An internal narrower profile must cap the same named-file stamp that
+/// subsequent canonical, opened-handle and EOF checks actually witness.
+/// An external metadata precheck alone would allow a swapped larger file.
+pub(crate) fn measure_relink_source_limited(
+    path: &Path,
+    cancel: &AtomicBool,
+    max_bytes: u64,
+) -> Result<RelinkWitness> {
     let deadline = Instant::now() + LIMIT;
     let check = || check_budget(deadline, cancel);
 
     check()?;
+    ensure!(
+        (1..=MAX_RELINK_BYTES).contains(&max_bytes),
+        "Недопустимый предел проверки исходника"
+    );
     safe_locator(path)?;
     require_parents(path, false)?;
     let before = named_file(path)?;
+    ensure!(
+        before.bytes <= max_bytes,
+        "Размер исходника превышает предел проверки {max_bytes} байт"
+    );
     let verified = path
         .canonicalize()
         .context("Не удалось определить точное расположение исходника")?;
@@ -418,6 +437,25 @@ mod tests {
         }
         assert!(require_missing_original(&broken.join("nested.mov")).is_err());
         assert!(require_missing_original(&aliased_parent.join("nested.mov")).is_err());
+    }
+
+    #[test]
+    fn narrower_profile_bounds_the_named_stamp_before_hashing() {
+        let root = tempfile::tempdir().unwrap();
+        let beyond = root.path().join("oversize sparse.mov");
+        let cap = 64 * 1024 * 1024;
+        fs::File::create(&beyond).unwrap().set_len(cap + 1).unwrap();
+        let run = AtomicBool::new(false);
+        let err = measure_relink_source_limited(&beyond, &run, cap).unwrap_err();
+        assert!(err.to_string().contains("67108864 байт"), "{err:#}");
+
+        let path = root.path().join("exact at cap.mov");
+        let bytes = b"small original bytes";
+        fs::write(&path, bytes).unwrap();
+        let exact = measure_relink_source_limited(&path, &run, bytes.len() as u64).unwrap();
+        let legacy = measure_relink_source(&path, &run).unwrap();
+        assert_eq!(exact.fingerprint(), legacy.fingerprint());
+        assert!(measure_relink_source_limited(&path, &run, bytes.len() as u64 - 1).is_err());
     }
 
     #[test]

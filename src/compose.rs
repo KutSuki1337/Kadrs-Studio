@@ -14,7 +14,6 @@ use crate::high_rate_source::{verify_high_rate_source, HighRateSource};
 use crate::impact_render::{
     apply_impact_audio_shifted, apply_impact_chroma, apply_impact_video_shifted,
 };
-use crate::{impact_x_render, impact_x_source};
 use crate::media::{
     canvas_filter, command, local_file, sdr_lut_canvas_filter, trail_filter, MediaTools,
     TrackMatteInput, TrackMatteSource, AUDIO_INPUT_FORMATS, INPUT_FORMATS,
@@ -22,6 +21,7 @@ use crate::media::{
 use crate::media_relink_source::measure_relink_source;
 use crate::motion_blur::MotionBlur;
 use crate::motion_dna_transfer::{self, SimilarityGeometry};
+use crate::motion_stabilize_source::{verify_stabilize_source, StabilizeSourceWitness};
 use crate::motion_transition::{review_pair, SourceStamp};
 use crate::precision_probe::{authenticate_sdr_lut, VerifiedCfrSource};
 use crate::projection_settings::TransitionProjection;
@@ -37,6 +37,7 @@ use crate::temporal_brush_render::{self, BrushEffects, FollowSchedules};
 use crate::timeline::{Overlay, Timeline, TrackKind, TrackMatte, TrackMatteMode, TransitionKind};
 use crate::transform::TransformFx;
 use crate::transition_hold;
+use crate::{impact_x_render, impact_x_source};
 use anyhow::{bail, ensure, Context, Result};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
@@ -54,12 +55,14 @@ mod blur_render;
 mod caption_render;
 #[path = "linked_audio_render.rs"]
 mod linked_audio_render;
+#[path = "motion_stabilize_render.rs"]
+mod motion_stabilize_render;
 #[path = "native_v1_render.rs"]
 mod native_v1_render;
-#[path = "reverse24.rs"]
-mod reverse24;
 #[path = "pip_chroma_render.rs"]
 mod pip_chroma_render;
+#[path = "reverse24.rs"]
+mod reverse24;
 pub use pip_chroma_render::PipChromaSourceWitness;
 #[path = "scene3d_composite.rs"]
 mod scene3d_composite;
@@ -2599,6 +2602,7 @@ pub fn render_cancelable(
         timeline.base.fps,
         None,
     )
+    .map(drop)
 }
 
 /// Render the stock Draft working snapshot from original sources only.
@@ -2626,6 +2630,36 @@ pub fn render_original_draft_cancelable(
         timeline.base.fps,
         Some(authored_raster),
     )
+    .map(drop)
+}
+
+/// Native Draft and Full use the same authored raster, exact original and
+/// compositor as ordinary export. Return the actual retained proof so a
+/// ready in-app bake can be retired when its original changes on disk.
+pub fn render_stabilized_preview_cancelable(
+    tools: &MediaTools,
+    timeline: &Timeline,
+    out: &Path,
+    cancel: &AtomicBool,
+    on_progress: impl FnMut(f32),
+) -> Result<StabilizeSourceWitness> {
+    ensure!(
+        timeline.motion_stabilize.is_some(),
+        "Нет установленной стабилизации фона V1"
+    );
+    let settings = ExportSettings::from_timeline(timeline);
+    render_timeline(
+        tools,
+        timeline,
+        out,
+        &settings,
+        cancel,
+        on_progress,
+        None,
+        timeline.base.fps,
+        None,
+    )?
+    .context("Нет проверенного оригинала стабилизации фона V1")
 }
 
 /// Resolve the same authored pulse on the specific even output raster.
@@ -2698,6 +2732,12 @@ pub fn render_with_settings_cancelable(
         !transition_hold::has_hold(timeline) || settings.fps == timeline.base.fps,
         "Стоп-кадр A требует исходную частоту проекта: {} кадр/с",
         timeline.base.fps
+    );
+    ensure!(
+        timeline.motion_stabilize.is_none()
+            || (settings.width, settings.height, settings.fps)
+                == (timeline.base.width, timeline.base.height, timeline.base.fps),
+        "Стабилизация фона XY требует исходные размер и FPS проекта"
     );
     settings.validate()?;
     // Validate the effective snapshot in render_timeline before creating any
@@ -2845,6 +2885,7 @@ pub fn render_with_settings_cancelable(
         timeline.base.fps,
         None,
     )
+    .map(drop)
 }
 
 /// Refuse unverified video signal combinations before attaching a matte.
@@ -3077,7 +3118,11 @@ pub fn render_draft_proxies(
     let settings = ExportSettings::from_timeline(timeline);
     let needs_original_x = timeline.impact_x_pulse().is_some()
         && impact_x_plan(timeline, canonical_program_frames(timeline)?)?.is_some();
-    if timeline.native_v1.is_some() || timeline.track_matte.is_some() || needs_original_x {
+    if timeline.native_v1.is_some()
+        || timeline.track_matte.is_some()
+        || needs_original_x
+        || timeline.motion_stabilize.is_some()
+    {
         // A physical source proof refers to original inputs, not an
         // independently encoded draft source proxy.
         render_timeline(
@@ -3108,7 +3153,7 @@ pub fn render_draft_proxies(
         timeline.base.fps,
         None,
     ) {
-        Ok(()) => Ok(proxies.used.into_iter().map(|used| used.id).collect()),
+        Ok(_) => Ok(proxies.used.into_iter().map(|used| used.id).collect()),
         Err(error)
             if !proxies.used.is_empty()
                 && !cancel.load(Ordering::Relaxed)
@@ -3255,7 +3300,7 @@ fn render_timeline(
     mut proxies: Option<&mut DraftProxyInputs<'_>>,
     authored_fps: u32,
     original_draft_raster: Option<(u32, u32)>,
-) -> Result<()> {
+) -> Result<Option<StabilizeSourceWitness>> {
     check_cancel(cancel)?;
     if (timeline.source_relink_pin.is_some() || timeline.source_relink_group_pin.is_some())
         && timeline.base.fps != authored_fps
@@ -3496,6 +3541,37 @@ fn render_timeline(
     let fps = timeline.base.fps;
     let base_end = spans.last().map_or(0, |span| span.end);
     let total_frames = program_frame_count(timeline, base_end);
+    let stabilization = timeline
+        .motion_stabilize
+        .as_ref()
+        .map(|binding| -> Result<_> {
+            let [span] = spans.as_slice() else {
+                bail!("Стабилизация фона XY требует единственный физический интервал V1");
+            };
+            ensure!(
+                span.start == 0
+                    && span.end == total_frames
+                    && span.incoming == 0
+                    && span.transition.is_none()
+                    && fps == authored_fps
+                    && (width, height, fps) == (binding.width, binding.height, binding.fps)
+                    && (settings.width, settings.height, settings.fps) == (width, height, fps)
+                    && original_draft_raster.is_none_or(|raster| raster == (width, height))
+                    && proxies.is_none(),
+                "Стабилизация фона XY требует исходные кадры V1 без прокси и смены размера или FPS"
+            );
+            let plan = motion_stabilize_render::RenderPlan::new(
+                width,
+                height,
+                total_frames,
+                &binding.plan()?,
+            )?;
+            let witness = verify_stabilize_source(tools, timeline, binding, cancel)
+                .context("Не удалось подтвердить физический оригинал стабилизации фона XY")?;
+            Ok((plan, witness))
+        })
+        .transpose()?;
+    let stabilized = stabilization.is_some();
     let impact_x = impact_x_plan(timeline, total_frames)?;
     let impact_x_witness = impact_x
         .as_ref()
@@ -3504,8 +3580,11 @@ fn render_timeline(
                 bail!("Смещение X Impact требует единственный физический интервал V1");
             };
             ensure!(
-                span.start == 0 && span.end == total_frames && total_frames == crate::impact_x_displacement::validate_scope(timeline)?
-                    && fps == authored_fps && proxies.is_none(),
+                span.start == 0
+                    && span.end == total_frames
+                    && total_frames == crate::impact_x_displacement::validate_scope(timeline)?
+                    && fps == authored_fps
+                    && proxies.is_none(),
                 "Смещение X Impact требует исходные кадры V1 без прокси и смены FPS"
             );
             impact_x_source::prove(tools, timeline, total_frames, cancel)
@@ -3972,6 +4051,13 @@ fn render_timeline(
             _ => None,
         };
         let original_streams = (video, audio);
+        if let Some((_, witness)) = &stabilization {
+            ensure!(
+                i == 0 && seek == 0 && witness.streams() == original_streams,
+                "Композитор выбрал другой исходник, позицию или поток стабилизации фона XY"
+            );
+            witness.revalidate_media(&clip.media)?;
+        }
         if let Some(witness) = &impact_x_witness {
             ensure!(
                 i == 0 && witness.streams() == original_streams,
@@ -4097,7 +4183,12 @@ fn render_timeline(
             .and_then(|grade| grade.filter())
             .map_or_else(String::new, |filter| format!(",{filter}"));
         let mut using_exact_reverse24 = false;
-        let picture = if let Some(window) = native_window {
+        let picture = if stabilized {
+            // The one proved original is already square-pixel, zero-origin
+            // CFR with the authored raster. Avoid time relabeling, legacy
+            // millisecond trim/fps/clone, and the 4:4:4 transition path.
+            format!("[0:{video}]format=yuv420p,setsar=1")
+        } else if let Some(window) = native_window {
             format!("{}{grade},{canvas}", window.video_filter(video))
         } else if let Some(source) = conformed {
             format!(
@@ -4260,7 +4351,9 @@ fn render_timeline(
             seek: video_seek,
             formats,
             frames: length,
-            filter: if native_window.is_some()
+            filter: if stabilized {
+                picture
+            } else if native_window.is_some()
                 || conformed.is_some()
                 || lut.is_some()
                 || using_exact_reverse24
@@ -4544,18 +4637,21 @@ fn render_timeline(
         previous_video = Some(current_video);
     }
 
-    if background.is_empty() {
+    if let Some((plan, _)) = &stabilization {
+        background = plan.append(&mut graph, &background).to_owned();
+    } else if background.is_empty() {
         graph.push(format!(
             "color=c=black:s={width}x{height}:r={fps},trim=end_frame={total_frames},{timebase}[canvas]"
         ));
+        background = "canvas".to_owned();
     } else {
         let tail = total_frames - base_end;
         graph.push(format!(
             "[{background}]format=yuv420p,tpad=stop_mode=add:stop={tail}:color=black,\
              trim=end_frame={total_frames},{timebase}[canvas]"
         ));
+        background = "canvas".to_owned();
     }
-    background = "canvas".to_owned();
     if let Some((plan, witness)) = hold_plan.as_ref().zip(hold_witness.as_ref()) {
         let held = transition_hold_render::prepare(
             tools,
@@ -4967,7 +5063,11 @@ fn render_timeline(
         plan.append(workspace.path(), fps, &mut background, &mut graph, cancel)?;
     }
 
-    graph.push(format!("[{background}]format=yuv420p,{timebase}[video]"));
+    if stabilized {
+        graph.push(format!("[{background}]format=yuv420p[video]"));
+    } else {
+        graph.push(format!("[{background}]format=yuv420p,{timebase}[video]"));
+    }
     let bed = silence(total_samples);
     if mixes.is_empty() {
         graph.push(format!("{bed}[audio]"));
@@ -5075,6 +5175,10 @@ fn render_timeline(
         proxies.check_current()?;
     }
     let mut launch = |render: &mut Command| {
+        if let Some((_, witness)) = &stabilization {
+            check_cancel(cancel)?;
+            witness.revalidate()?;
+        }
         if let Some(witness) = &proved_reverse24 {
             check_cancel(cancel)?;
             witness.revalidate()?;
@@ -5218,11 +5322,15 @@ fn render_timeline(
         witness.revalidate()?;
         check_cancel(cancel)?;
     }
+    if let Some((_, witness)) = &stabilization {
+        witness.revalidate()?;
+        check_cancel(cancel)?;
+    }
     pending
         .persist_noclobber(&out)
         .with_context(|| format!("Cannot publish MP4 without replacing {}", out.display()))?;
     on_progress(1.0);
-    Ok(())
+    Ok(stabilization.map(|(_, witness)| witness))
 }
 
 fn check_cancel(cancel: &AtomicBool) -> Result<()> {
