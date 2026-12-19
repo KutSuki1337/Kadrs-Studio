@@ -101,6 +101,7 @@ pub fn authorize_edit(before: &Timeline, after: &Timeline) -> Result<()> {
     before.authorize_pip_chroma_edit(after)?;
     before.authorize_impact_duck_offset_edit(after)?;
     before.authorize_impact_flash_offset_edit(after)?;
+    crate::transition_hold::authorize_edit(before, after)?;
     before.authorize_temporal_frame_echo_edit(after)?;
     if before.track_locks != after.track_locks {
         let mut content = after.clone();

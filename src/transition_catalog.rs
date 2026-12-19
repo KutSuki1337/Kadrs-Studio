@@ -74,6 +74,7 @@ impl TransitionCatalogEntry {
                 label: "Feather".to_owned(),
             }],
             animation: None,
+            outgoing_hold: None,
         };
         result.validate()?;
         Ok(result)

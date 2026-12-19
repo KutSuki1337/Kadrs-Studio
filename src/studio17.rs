@@ -1,14 +1,14 @@
 //! Native authoring of a bounded, typed transition graph for a single V1 seam.
 use super::*;
 use kadrs::foundation::graph::{
-    GraphEase, GraphNode, GraphNodeKind, NodeId, OutputPort, PortRef, PublishedCurveKey,
-    PublishedField, PublishedParameter, RevealShape, TransitionGraph, TransitionPreset,
-    WeightCombineOp, MAX_GRAPH_NODES, MAX_PUBLISHED_CURVE_KEYS, MAX_PUBLISHED_LABEL_CHARS,
-    MAX_PUBLISHED_PARAMETERS,
+    GraphEase, GraphNode, GraphNodeKind, HoldRect, NodeId, OutgoingHold, OutputPort, PortRef,
+    PublishedCurveKey, PublishedField, PublishedParameter, RevealShape, TransitionGraph,
+    TransitionPreset, WeightCombineOp, MAX_GRAPH_NODES, MAX_PUBLISHED_CURVE_KEYS,
+    MAX_PUBLISHED_LABEL_CHARS, MAX_PUBLISHED_PARAMETERS,
 };
 use kadrs::impact_preview::{
     render_motion_transition_ab, render_transition_catalog_ab, render_transition_curve_ab,
-    render_transition_parameter_ab, ImpactAbFrame,
+    render_transition_hold_ab, render_transition_parameter_ab, ImpactAbFrame, TransitionHoldAb,
 };
 use kadrs::motion_transition::{review_pair, MotionTransition, MotionTransitionSide, SourceStamp};
 use kadrs::motion_transition_fit::analyze_motion_transition;
@@ -50,6 +50,7 @@ pub(super) struct TransitionLabUi {
     twin: TwinUi,
     quick: QuickUi,
     catalog: TransitionCatalogUi,
+    hold: HoldUi,
 }
 impl TransitionLabUi {
     pub(super) fn is_open(&self) -> bool {
@@ -57,12 +58,16 @@ impl TransitionLabUi {
     }
 
     pub(super) fn motion_preview_busy(&self) -> bool {
-        self.twin.job.is_some() || self.quick.job.is_some() || self.catalog.job.is_some()
+        self.twin.job.is_some()
+            || self.quick.job.is_some()
+            || self.catalog.job.is_some()
+            || self.hold.job.is_some()
     }
 
     fn set_draft(&mut self, draft: Draft) {
         self.quick.discard();
         self.catalog.discard();
+        self.hold.load(draft.preset.outgoing_hold);
         self.selected = preferred_node(&draft.preset.graph);
         self.draft = Some(draft);
         self.status = None;
@@ -87,6 +92,7 @@ enum LabView {
     Quick,
     Twin,
     Catalog,
+    Hold,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -112,6 +118,121 @@ impl TwinStamp {
                 .as_ref()
                 .is_some_and(|draft| draft.seam == self.seam)
     }
+}
+
+#[derive(Clone, PartialEq)]
+struct HoldScope {
+    stamp: TwinStamp,
+    duration_ms: u64,
+    candidate: TransitionPreset,
+}
+
+struct HoldUi {
+    fields: [String; 4],
+    generation: u64,
+    job: Option<HoldJob>,
+    review: Option<HoldReview>,
+    status: Option<(String, bool)>,
+}
+
+impl Default for HoldUi {
+    fn default() -> Self {
+        Self {
+            fields: hold_fields(None),
+            generation: 0,
+            job: None,
+            review: None,
+            status: None,
+        }
+    }
+}
+
+impl Drop for HoldUi {
+    fn drop(&mut self) {
+        self.invalidate();
+    }
+}
+
+impl HoldUi {
+    fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        if let Some(job) = &self.job {
+            job.cancel.store(true, Ordering::Release);
+        }
+        self.review = None;
+    }
+
+    fn load(&mut self, value: Option<OutgoingHold>) {
+        self.invalidate();
+        self.fields = hold_fields(value);
+        self.status = None;
+    }
+
+    fn status(&mut self, text: impl Into<String>, error: bool) {
+        self.status = Some((text.into(), error));
+    }
+}
+
+fn hold_fields(value: Option<OutgoingHold>) -> [String; 4] {
+    let rect = value.map_or(
+        HoldRect {
+            x0: 2500,
+            y0: 2500,
+            x1: 7500,
+            y1: 7500,
+        },
+        |OutgoingHold::FirstOverlapA { rect }| rect,
+    );
+    [rect.x0, rect.y0, rect.x1, rect.y1].map(|n| n.to_string())
+}
+
+fn hold_rect(fields: &[String; 4]) -> Option<HoldRect> {
+    fn number(raw: &str) -> Option<u16> {
+        if !(1..=5).contains(&raw.len()) || !raw.bytes().all(|n| n.is_ascii_digit()) {
+            return None;
+        }
+        raw.parse().ok().filter(|n| *n <= 10_000)
+    }
+    let [x0, y0, x1, y1] = fields.each_ref().map(|value| number(value));
+    let rect = HoldRect {
+        x0: x0?,
+        y0: y0?,
+        x1: x1?,
+        y1: y1?,
+    };
+    (rect.x0 < rect.x1 && rect.y0 < rect.y1).then_some(rect)
+}
+
+fn same_hold_baseline(a: &TransitionPreset, b: &TransitionPreset) -> bool {
+    // v6 is selected by the presence of the mask itself; compare all
+    // unchanged graph/preset fields instead of requiring the same envelope version.
+    a.name == b.name
+        && a.graph == b.graph
+        && a.published == b.published
+        && a.animation == b.animation
+}
+
+struct HoldJob {
+    scope: HoldScope,
+    generation: u64,
+    cancel: Arc<AtomicBool>,
+    rx: mpsc::Receiver<Result<TransitionHoldAb>>,
+}
+
+struct HoldReview {
+    scope: HoldScope,
+    generation: u64,
+    proof: TransitionHoldAb,
+    picture: CatalogFrame,
+}
+
+struct HoldGate {
+    issue: Option<&'static str>,
+    installed: Option<OutgoingHold>,
+    ids: Option<[u64; 2]>,
+    canvas: [u32; 2],
+    other_worker: bool,
+    can_clear: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -537,6 +658,14 @@ impl Draft {
             .is_some_and(|t| t.kind == TransitionKind::Graph && t.duration_ms == self.duration_ms)
             && self.original_preset.as_ref() == Some(&self.preset)
     }
+
+    fn has_hold(&self) -> bool {
+        self.preset.outgoing_hold.is_some()
+            || self
+                .original_preset
+                .as_ref()
+                .is_some_and(|p| p.outgoing_hold.is_some())
+    }
 }
 
 #[derive(Clone)]
@@ -648,6 +777,11 @@ enum Action {
     ApplyCatalog,
     CancelCatalog,
     RejectCatalog,
+    ReviewHold,
+    ApplyHold,
+    CancelHold,
+    RejectHold,
+    ClearHold,
 }
 
 impl Studio {
@@ -795,6 +929,7 @@ impl Studio {
         }
         let quick = self.quick_view(current);
         let catalog = self.transition_catalog_gate(current);
+        let hold = self.transition_hold_gate(current);
         let texture = self.texture.as_ref().filter(|_| {
             !self.still_busy
                 && self.stream.is_none()
@@ -830,18 +965,20 @@ impl Studio {
                     twin_available.as_ref(),
                     &quick,
                     &catalog,
+                    &hold,
                     #[cfg(debug_assertions)]
                     self.qa.is_some(),
                 )
             });
         let should_close = response.should_close();
-        let action = if should_close && self.transition17.view == LabView::Catalog {
-            Some(Action::Close)
-        } else {
-            response
-                .inner
-                .or_else(|| should_close.then_some(Action::Close))
-        };
+        let action =
+            if should_close && matches!(self.transition17.view, LabView::Catalog | LabView::Hold) {
+                Some(Action::Close)
+            } else {
+                response
+                    .inner
+                    .or_else(|| should_close.then_some(Action::Close))
+            };
         if let Some(action) = action {
             self.transition_lab_action(ctx, action);
             ctx.request_repaint();
@@ -900,6 +1037,7 @@ impl Studio {
                 self.transition17.twin.discard();
                 self.transition17.quick.discard();
                 self.transition17.catalog.discard();
+                self.transition17.hold.invalidate();
                 self.transition17.open = false;
                 self.transition17.draft = None;
                 self.transition17.status = None;
@@ -910,6 +1048,35 @@ impl Studio {
                 }
             }
             Action::Review(t) => self.seek(t),
+            Action::ReviewHold => self.start_transition_hold_review(ctx),
+            Action::ApplyHold => self.publish_transition_hold(ctx),
+            Action::CancelHold => {
+                self.transition17.hold.invalidate();
+                self.transition17.hold.status(
+                    lang.t(
+                        "Проверка отменена. Монтаж не изменён.",
+                        "Review cancelled. The edit is unchanged.",
+                    ),
+                    false,
+                );
+            }
+            Action::RejectHold => {
+                if let Some(seam) = self.transition17.draft.as_ref().map(|draft| draft.seam) {
+                    if let Some(target) =
+                        seam_list(&self.cut).iter().find(|item| item.after == seam)
+                    {
+                        self.transition_lab_pick(target);
+                    }
+                }
+                self.transition17.hold.status(
+                    lang.t(
+                        "Черновик маски отклонён. Монтаж не изменён.",
+                        "The mask draft was discarded. The edit is unchanged.",
+                    ),
+                    false,
+                );
+            }
+            Action::ClearHold => self.clear_transition_hold(ctx),
             Action::OpenPreset => {
                 let Some(path) = rfd::FileDialog::new()
                     .set_title(lang.t("Открыть граф перехода", "Open transition graph"))
@@ -947,6 +1114,18 @@ impl Studio {
                 }
             }
             Action::Apply => {
+                if self
+                    .transition17
+                    .draft
+                    .as_ref()
+                    .is_some_and(Draft::has_hold)
+                {
+                    self.transition17.status(lang.t(
+                        "Используйте «Стоп-кадр A»: маску нужно проверить, а перед правкой графа снять.",
+                        "Use Hold A to review the mask, or clear it before editing this graph.",
+                    ), true);
+                    return;
+                }
                 if self.transition17.view == LabView::Catalog {
                     self.transition17.catalog.status(
                         lang.t(
@@ -1037,6 +1216,335 @@ impl Studio {
         }
     }
 
+    fn transition_hold_gate(&self, seam: Option<&Seam>) -> HoldGate {
+        let lang = self.transition17.lang;
+        let draft = self.transition17.draft.as_ref();
+        let live = seam.and_then(|s| self.cut.transitions.iter().find(|t| t.after_id == s.after));
+        let saved = seam.and_then(|s| self.cut.transition_graph(s.after));
+        let installed = saved.and_then(|p| p.outgoing_hold);
+        let other_worker = self.transition17.quick.job.is_some()
+            || self.transition17.twin.job.is_some()
+            || self.transition17.catalog.job.is_some()
+            || self.progress.is_some()
+            || self.pending.is_some()
+            || self.closing
+            || self.exiting
+            || self.stream.is_some()
+            || self.autoplay
+            || self.recovery_blocks_editor()
+            || self.branch_busy();
+        let locked = self.cut.track_locks.is_edit_locked(EditLane::V1);
+        let current = draft.is_some_and(|d| {
+            live == d.original_transition.as_ref() && saved == d.original_preset.as_ref()
+        });
+        let can_clear = installed.is_some() && current && !locked && !other_worker;
+        let issue = match (seam, draft, live, saved) {
+            (Some(s), Some(d), Some(t), Some(p)) if t.kind == TransitionKind::Graph => {
+                if locked {
+                    Some(lang.t("Снимите EDIT LOCK с V1.", "Unlock V1 to edit the mask."))
+                } else if !current {
+                    Some(lang.t(
+                        "Стык изменился. Откройте его заново.",
+                        "The seam changed. Reopen it.",
+                    ))
+                } else if self.cut.native_v1.is_some()
+                    || !matches!(self.cut.base.fps, 24 | 60 | 120)
+                    || self.cut.base.clips.len() != 2
+                    || self.cut.transitions.len() != 1
+                {
+                    Some(lang.t(
+                        "Нужны два обычных клипа V1 и один стык при 24, 60 или 120 кадр/с.",
+                        "Use two ordinary V1 clips and one seam at 24, 60 or 120 fps.",
+                    ))
+                } else if p.graph.version != 1
+                    || p.animation.is_some()
+                    || p.graph.has_weight_combine()
+                    || self.cut.motion_transition(s.after).is_some()
+                {
+                    Some(lang.t("Нужен сохранённый статический граф v1 без двух масок, кривой и Twin Drift.", "A saved static graph v1 without Two masks, a curve or Twin Drift is required."))
+                } else if t.duration_ms != d.duration_ms || !same_hold_baseline(&d.preset, p) {
+                    Some(lang.t("Черновик должен совпадать с сохранённым базовым графом и длиной стыка. Сначала примените обычный граф или отклоните черновик.", "The draft must use the saved graph and overlap duration. Apply the ordinary graph first or discard the draft."))
+                } else {
+                    None
+                }
+            }
+            _ => Some(lang.t(
+                "Выберите стык с уже применённым статическим графом Transition Lab.",
+                "Select a seam with an already applied static Transition Lab graph.",
+            )),
+        };
+        HoldGate {
+            issue,
+            installed,
+            ids: seam.map(|s| [s.after, s.right_id]),
+            canvas: [self.cut.base.width, self.cut.base.height],
+            other_worker,
+            can_clear,
+        }
+    }
+
+    fn transition_hold_scope(&self) -> Result<HoldScope> {
+        let lang = self.transition17.lang;
+        anyhow::ensure!(
+            self.transition17.open && self.transition17.view == LabView::Hold,
+            "{}",
+            lang.t("Вкладка стоп-кадра закрыта.", "The Hold A tab is closed.")
+        );
+        let draft = self
+            .transition17
+            .draft
+            .as_ref()
+            .context("No selected Hold A seam")?;
+        let seam = seam_list(&self.cut)
+            .into_iter()
+            .find(|s| s.after == draft.seam);
+        let gate = self.transition_hold_gate(seam.as_ref());
+        if let Some(issue) = gate.issue {
+            bail!("{issue}");
+        }
+        anyhow::ensure!(
+            !gate.other_worker,
+            "{}",
+            lang.t(
+                "Дождитесь завершения текущей работы.",
+                "Wait for the current operation to finish."
+            )
+        );
+        let rect = hold_rect(&self.transition17.hold.fields)
+            .context("Invalid normalized Hold A rectangle")?;
+        let mut candidate = self
+            .cut
+            .transition_graph(draft.seam)
+            .context("The saved Hold A graph is missing")?
+            .clone();
+        let proposed = Some(OutgoingHold::FirstOverlapA { rect });
+        anyhow::ensure!(
+            candidate.outgoing_hold != proposed,
+            "{}",
+            lang.t(
+                "Координаты совпадают с сохранённой маской.",
+                "These coordinates match the saved mask."
+            )
+        );
+        candidate.set_outgoing_hold(proposed)?;
+        Ok(HoldScope {
+            stamp: TwinStamp::of(self, draft.seam),
+            duration_ms: draft.duration_ms,
+            candidate,
+        })
+    }
+
+    fn start_transition_hold_review(&mut self, ctx: &egui::Context) {
+        if self.transition17.motion_preview_busy() {
+            return;
+        }
+        let result = self
+            .transition_hold_scope()
+            .and_then(|scope| Ok((scope, self.tools()?)));
+        let (scope, tools) = match result {
+            Ok(pair) => pair,
+            Err(error) => {
+                self.transition17.hold.status(format!("{error:#}"), true);
+                return;
+            }
+        };
+        self.transition17.hold.invalidate();
+        self.transition17.hold.status = None;
+        let generation = self.transition17.hold.generation;
+        if let Some(token) = &self.draft_cancel {
+            token.store(true, Ordering::Release);
+        }
+        let before = self.cut.clone();
+        let gate = self.render_gate.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let token = Arc::clone(&cancel);
+        let checked = scope.clone();
+        let wake = ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        match thread::Builder::new()
+            .name("kadrs-transition-hold-ab".into())
+            .spawn(move || {
+                let result = (|| {
+                    let mut after = before.clone();
+                    after.set_transition_graph(
+                        checked.stamp.seam,
+                        checked.duration_ms,
+                        checked.candidate,
+                    )?;
+                    let _gate = twin_gate(&gate, &token)?;
+                    render_transition_hold_ab(&tools, &before, &after, checked.stamp.seam, &token)
+                })();
+                let _ = tx.send(result);
+                wake.request_repaint();
+            }) {
+            Ok(_) => {
+                self.transition17.hold.job = Some(HoldJob {
+                    scope,
+                    generation,
+                    cancel,
+                    rx,
+                });
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+            Err(error) => self.transition17.hold.status(format!("{error:#}"), true),
+        }
+    }
+
+    fn tick_transition_hold(&mut self, ctx: &egui::Context) {
+        if self.transition17.hold.job.is_none() && self.transition17.hold.review.is_none() {
+            return;
+        }
+        let current = self.transition_hold_scope().ok();
+        let state = &self.transition17.hold;
+        let stale = state
+            .review
+            .as_ref()
+            .is_some_and(|r| current.as_ref() != Some(&r.scope))
+            || state.job.as_ref().is_some_and(|j| {
+                !j.cancel.load(Ordering::Acquire) && current.as_ref() != Some(&j.scope)
+            });
+        if stale {
+            let lang = self.transition17.lang;
+            self.transition17.hold.invalidate();
+            self.transition17.hold.status(
+                lang.t(
+                    "Стык или проект изменился. Проверьте маску заново.",
+                    "The seam or project changed. Review the mask again.",
+                ),
+                true,
+            );
+        }
+        let state = &mut self.transition17.hold;
+        let reply = state.job.as_ref().and_then(|job| match job.rx.try_recv() {
+            Ok(result) => Some(result),
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err(anyhow::anyhow!(
+                "Hold A review worker ended without a result"
+            ))),
+            Err(mpsc::TryRecvError::Empty) => None,
+        });
+        if let Some(reply) = reply {
+            let Some(job) = state.job.take() else {
+                return;
+            };
+            if !job.cancel.load(Ordering::Acquire)
+                && job.generation == state.generation
+                && current.as_ref() == Some(&job.scope)
+            {
+                match reply.and_then(|proof| Ok((catalog_textures(ctx, &proof.frame)?, proof))) {
+                    Ok((picture, proof)) => {
+                        state.review = Some(HoldReview {
+                            scope: job.scope,
+                            generation: job.generation,
+                            proof,
+                            picture,
+                        })
+                    }
+                    Err(error) => state.status(format!("{error:#}"), true),
+                }
+            }
+        }
+        if state.job.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
+    fn publish_transition_hold(&mut self, ctx: &egui::Context) {
+        let lang = self.transition17.lang;
+        let current = self.transition_hold_scope().ok();
+        let Some(review) = self.transition17.hold.review.take() else {
+            return;
+        };
+        if self.transition17.motion_preview_busy()
+            || current.as_ref() != Some(&review.scope)
+            || review.generation != self.transition17.hold.generation
+        {
+            self.transition17.hold.status(
+                lang.t(
+                    "Проверка устарела. Снова откройте A/B.",
+                    "The review is stale. Render A/B again.",
+                ),
+                true,
+            );
+            return;
+        }
+        let HoldScope {
+            stamp,
+            duration_ms,
+            candidate,
+        } = review.scope;
+        // The worker has sealed the originals. Check retained file identity on
+        // the UI thread immediately before the single committed transaction.
+        if let Err(error) = review.proof.revalidate() {
+            self.transition17.hold.status(format!("{error:#}"), true);
+            return;
+        }
+        if self
+            .mutate(|cut| cut.set_transition_graph(stamp.seam, duration_ms, candidate))
+            .is_some()
+        {
+            self.finish_transition_hold(ctx, stamp.seam, false);
+        } else {
+            self.transition17.hold.status(self.note.0.clone(), true);
+        }
+    }
+
+    fn clear_transition_hold(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.transition17.draft.as_ref().map(|d| d.seam) else {
+            return;
+        };
+        let seam = seam_list(&self.cut).into_iter().find(|s| s.after == id);
+        if !self.transition17.open
+            || self.transition17.view != LabView::Hold
+            || self.transition17.motion_preview_busy()
+            || !self.transition_hold_gate(seam.as_ref()).can_clear
+        {
+            return;
+        }
+        let Some(mut preset) = self.cut.transition_graph(id).cloned() else {
+            return;
+        };
+        let Some(duration) = self
+            .cut
+            .transitions
+            .iter()
+            .find(|t| t.after_id == id)
+            .map(|t| t.duration_ms)
+        else {
+            return;
+        };
+        if let Err(error) = preset.set_outgoing_hold(None) {
+            self.transition17.hold.status(format!("{error:#}"), true);
+            return;
+        }
+        if self
+            .mutate(|cut| cut.set_transition_graph(id, duration, preset))
+            .is_some()
+        {
+            self.finish_transition_hold(ctx, id, true);
+        } else {
+            self.transition17.hold.status(self.note.0.clone(), true);
+        }
+    }
+
+    fn finish_transition_hold(&mut self, ctx: &egui::Context, id: u64, cleared: bool) {
+        if let Some(seam) = seam_list(&self.cut).iter().find(|s| s.after == id) {
+            self.transition_lab_pick(seam);
+        }
+        self.transition17.view = LabView::Hold;
+        self.sync_edit();
+        let lang = self.transition17.lang;
+        let message = if cleared {
+            lang.t("Маска снята. Базовый переход и звук сохранены. Отмена: Ctrl+Z после закрытия.",
+                "Mask cleared. The baseline transition and audio are unchanged. Undo: Ctrl+Z after closing.")
+        } else {
+            lang.t("Маска стоп-кадра применена. Перекрытие и звук не изменены. Отмена: Ctrl+Z после закрытия.",
+                "The Hold A mask is applied. Overlap and audio are unchanged. Undo: Ctrl+Z after closing.")
+        };
+        self.transition17.hold.status(message, false);
+        self.note(message);
+        ctx.request_repaint();
+    }
+
     fn transition_catalog_gate(&self, seam: Option<&Seam>) -> CatalogGate {
         let lang = self.transition17.lang;
         let found = seam.and_then(|seam| {
@@ -1052,6 +1560,9 @@ impl Studio {
             )),
             (Some(_), Some(t)) if !matches!(t.kind, TransitionKind::Dissolve | TransitionKind::Graph) => Some(lang.t(
                 "Каталог заменяет только «Растворение» или обычный граф.", "Catalog replaces only a Dissolve or an ordinary graph.",
+            )),
+            (Some(seam), Some(_)) if self.cut.transition_graph(seam.after).is_some_and(|preset| preset.outgoing_hold.is_some()) => Some(lang.t(
+                "Сначала снимите маску стоп-кадра A.", "Clear the Hold A mask first.",
             )),
             (Some(seam), Some(_)) if self.cut.motion_transition(seam.after).is_some()
                 || self.cut.transition_graph(seam.after).is_some_and(|preset| preset.animation.is_some()) => Some(lang.t(
@@ -1266,18 +1777,22 @@ impl Studio {
     }
 
     pub(super) fn transition_catalog_busy(&self) -> bool {
-        self.transition17.catalog.job.is_some()
+        self.transition17.catalog.job.is_some() || self.transition17.hold.job.is_some()
     }
 
     pub(super) fn transition_catalog_abort(&mut self) {
-        if self.transition_catalog_busy() || self.transition17.view == LabView::Catalog {
+        if self.transition_catalog_busy()
+            || matches!(self.transition17.view, LabView::Catalog | LabView::Hold)
+        {
             self.transition17.catalog.discard();
+            self.transition17.hold.invalidate();
             self.transition17.open = false;
             self.transition17.draft = None;
         }
     }
 
     pub(super) fn transition_catalog_tick(&mut self, ctx: &egui::Context) {
+        self.tick_transition_hold(ctx);
         if self.transition17.catalog.job.is_none() && self.transition17.catalog.review.is_none() {
             return;
         }
@@ -1326,7 +1841,7 @@ impl Studio {
                     draft,
                     frame,
                     sources,
-                }) if job.phase == CatalogWork::Review => match catalog_textures(ctx, frame) {
+                }) if job.phase == CatalogWork::Review => match catalog_textures(ctx, &frame) {
                     Ok(frame) => {
                         self.transition17.catalog.review = Some(CatalogReview {
                             scope: job.scope,
@@ -1447,7 +1962,24 @@ impl Studio {
         let unlocked = !self.cut.track_locks.is_edit_locked(EditLane::V1);
         let exporter_busy = self.progress.is_some();
         let mut issue = None;
-        if self
+        if seam.is_some_and(|id| {
+            self.cut
+                .transition_graph(id)
+                .is_some_and(|p| p.outgoing_hold.is_some())
+        }) || self
+            .transition17
+            .draft
+            .as_ref()
+            .is_some_and(|d| d.preset.outgoing_hold.is_some())
+        {
+            issue = Some(
+                lang.t(
+                    "Сначала снимите маску стоп-кадра A.",
+                    "Clear the Hold A mask first.",
+                )
+                .into(),
+            );
+        } else if self
             .transition17
             .draft
             .as_ref()
@@ -1793,6 +2325,7 @@ impl Studio {
         let twin_installed = self.cut.motion_transition(draft.seam).is_some();
         let valid = seam.is_some_and(|seam| (seam.min..=seam.max).contains(&draft.duration_ms))
             && draft.preset.validate().is_ok()
+            && !draft.has_hold()
             && current
             && unlocked
             && idle
@@ -2011,8 +2544,17 @@ impl Studio {
             Ok(preset) => {
                 self.transition17.quick.discard();
                 if let Some(draft) = &mut self.transition17.draft {
+                    let hold = preset.outgoing_hold;
                     self.transition17.selected = preferred_node(&preset.graph);
                     draft.preset = preset;
+                    self.transition17.hold.load(hold);
+                    if hold.is_some() {
+                        self.transition17.view = LabView::Hold;
+                        self.transition17.hold.status(lang.t(
+                            "Пресет открыт как черновик. Сначала проверьте эту маску на сохранённом базовом графе.",
+                            "The preset is a draft. Review this mask on the saved baseline graph first.",
+                        ), false);
+                    }
                     self.transition17.status(
                         lang.t(
                             "Пресет открыт в черновике. Проект не изменён.",
@@ -2534,6 +3076,7 @@ fn form(
     twin_available: Option<&TwinAvailability>,
     quick: &QuickView,
     catalog: &CatalogGate,
+    hold: &HoldGate,
     #[cfg(debug_assertions)] qa: bool,
 ) -> Option<Action> {
     let mut action = None;
@@ -2607,12 +3150,20 @@ fn form(
             LabView::Catalog,
             lang.t("Каталог", "Catalog"),
         );
+        ui.selectable_value(
+            &mut state.view,
+            LabView::Hold,
+            lang.t("Стоп-кадр A", "Hold A"),
+        );
     });
     if previous_view == LabView::Quick && state.view != LabView::Quick {
         state.quick.discard();
     }
     if previous_view == LabView::Catalog && state.view != LabView::Catalog {
         state.catalog.discard();
+    }
+    if previous_view == LabView::Hold && state.view != LabView::Hold {
+        state.hold.invalidate();
     }
     ui.separator();
     if action.is_some() {
@@ -2624,6 +3175,7 @@ fn form(
         LabView::Catalog => {
             return transition_catalog_panel(ui, &mut state.catalog, catalog, lang, body)
         }
+        LabView::Hold => return transition_hold_panel(ui, &mut state.hold, hold, lang, body),
         LabView::Graph => {}
     }
     egui::ScrollArea::vertical()
@@ -2805,6 +3357,12 @@ fn form(
             action = Some(Action::Close);
         }
         let enabled = quick.can_apply;
+        if state.draft.as_ref().is_some_and(Draft::has_hold) {
+            ui.weak(lang.t(
+                "Маска применяется на вкладке «Стоп-кадр A» после проверки A/B. Снимите установленную маску перед правкой базового графа.",
+                "Review and apply the mask on Hold A. Clear an installed mask before editing the baseline graph.",
+            ));
+        }
         if quick.twin_installed {
             if state
                 .draft
@@ -2848,7 +3406,7 @@ fn form(
     action
 }
 
-fn catalog_textures(ctx: &egui::Context, frame: ImpactAbFrame) -> Result<CatalogFrame> {
+fn catalog_textures(ctx: &egui::Context, frame: &ImpactAbFrame) -> Result<CatalogFrame> {
     let (w, h) = (frame.width as usize, frame.height as usize);
     let count = w
         .checked_mul(h)
@@ -2875,6 +3433,15 @@ fn catalog_textures(ctx: &egui::Context, frame: ImpactAbFrame) -> Result<Catalog
 }
 
 fn catalog_picture(ui: &mut egui::Ui, frame: &CatalogFrame, lang: Language) {
+    transition_ab_picture(
+        ui,
+        frame,
+        lang,
+        lang.t("После: черновик каталога", "After: catalog draft"),
+    );
+}
+
+fn transition_ab_picture(ui: &mut egui::Ui, frame: &CatalogFrame, lang: Language, after: &str) {
     ui.label(
         Rich::new(format!(
             "{} #{} · {} fps",
@@ -2892,7 +3459,6 @@ fn catalog_picture(ui: &mut egui::Ui, frame: &CatalogFrame, lang: Language) {
         ui.add(egui::Image::new((texture.id(), native * factor)));
     };
     let before = lang.t("До: сохранённый переход", "Before: saved transition");
-    let after = lang.t("После: черновик каталога", "After: catalog draft");
     let width = ui.available_width();
     if width >= 406.0 {
         let half = (width - ui.spacing().item_spacing.x) * 0.5;
@@ -2914,6 +3480,158 @@ fn catalog_picture(ui: &mut egui::Ui, frame: &CatalogFrame, lang: Language) {
         "Один и тот же точный кадр. Звук здесь не воспроизводится.",
         "The same exact frame on both sides. Audio is not played here.",
     ));
+}
+
+fn transition_hold_panel(
+    ui: &mut egui::Ui,
+    state: &mut HoldUi,
+    gate: &HoldGate,
+    lang: Language,
+    height: f32,
+) -> Option<Action> {
+    let mut action = None;
+    egui::ScrollArea::vertical()
+        .id_salt("transition.hold.body")
+        .max_height(height)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            section(ui, lang.t("ЖЁСТКАЯ МАСКА СТОП-КАДРА A", "HARD HOLD A MASK"), design::MINT);
+            ui.weak(lang.t(
+                "A — левый исходящий клип. Внутри прямоугольника берётся его первый физический кадр перекрытия. Первый и последний кадры стыка, пиксели вне маски и звук не меняются.",
+                "A is the left/outgoing clip. The rectangle holds its first physical overlap frame. The first and last seam frames, all pixels outside the rectangle and the audio stay unchanged.",
+            ));
+            if let Some([a, b]) = gate.ids {
+                ui.monospace(format!("V1 A #{a} · B #{b} · {}×{}", gate.canvas[0], gate.canvas[1]));
+            }
+            if let Some(issue) = gate.issue {
+                ui.label(Rich::new(issue).small().color(C::LIGHT_RED));
+            }
+            if let Some(OutgoingHold::FirstOverlapA { rect }) = gate.installed {
+                ui.label(format!("{}: X[{}, {}) · Y[{}, {}) · .ktransition v6",
+                    lang.t("Сохранённая маска", "Saved mask"), rect.x0, rect.x1, rect.y0, rect.y1));
+            }
+            ui.weak(lang.t(
+                "Координаты X/Y: 0–10 000 от левого верхнего угла кадра. Правая и нижняя границы не входят в область; края кадра округляются к чётному пикселю вниз.",
+                "X/Y coordinates are 0–10,000 from the upper-left frame corner. Right and bottom are excluded; boundaries round down to even pixels.",
+            ));
+            let mut changed = false;
+            ui.add_enabled_ui(gate.issue.is_none(), |ui| {
+                for (axis, from, to) in [("X", 0, 2), ("Y", 1, 3)] {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(format!("{axis}0"));
+                        changed |= ui.add(egui::TextEdit::singleline(&mut state.fields[from])
+                            .id_salt(("hold edge", from)).desired_width(68.0)
+                            .font(egui::TextStyle::Monospace).char_limit(12)).changed();
+                        ui.label(format!("{axis}1"));
+                        changed |= ui.add(egui::TextEdit::singleline(&mut state.fields[to])
+                            .id_salt(("hold edge", to)).desired_width(68.0)
+                            .font(egui::TextStyle::Monospace).char_limit(12)).changed();
+                    });
+                }
+            });
+            if changed {
+                state.invalidate();
+                state.status(lang.t("Маска изменена. Проверьте A/B заново.", "The rectangle changed. Review A/B again."), false);
+            }
+            match hold_rect(&state.fields) {
+                Some(r) => {
+                    let pixel = |n, d| 2 * (u32::from(n) * (d / 2) / 10_000);
+                    ui.monospace(format!("{}: X[{}, {}) · Y[{}, {}) px",
+                        lang.t("На холсте проекта", "On the project canvas"),
+                        pixel(r.x0, gate.canvas[0]), pixel(r.x1, gate.canvas[0]),
+                        pixel(r.y0, gate.canvas[1]), pixel(r.y1, gate.canvas[1])));
+                }
+                None => {
+                    ui.label(Rich::new(lang.t("Введите целые границы 0–10 000: X0 < X1 и Y0 < Y1.", "Use integer boundaries 0–10,000, with X0 < X1 and Y0 < Y1.")).color(C::LIGHT_RED));
+                }
+            }
+            if let Some(review) = state.review.as_ref().filter(|r| r.generation == state.generation) {
+                let active = review.proof.affected_program_frames();
+                ui.monospace(format!("A Source #{} · Program [{}, {})", review.proof.donor_source_frame(), active.start, active.end));
+                transition_ab_picture(ui, &review.picture, lang, lang.t("После: черновик маски", "After: mask draft"));
+            }
+        });
+    if let Some(job) = &state.job {
+        let cancelled = job.cancel.load(Ordering::Acquire);
+        ui.horizontal_wrapped(|ui| {
+            ui.spinner();
+            ui.weak(if cancelled {
+                lang.t("Останавливаем проверку…", "Stopping the review…")
+            } else {
+                lang.t(
+                    "Проверяем оригиналы и рендерим общий A/B…",
+                    "Checking originals and rendering both frames with the shared compositor…",
+                )
+            });
+            if ui
+                .add_enabled(
+                    !cancelled,
+                    egui::Button::new(lang.t("Отменить проверку", "Cancel review")),
+                )
+                .clicked()
+            {
+                action = Some(Action::CancelHold);
+            }
+        });
+    }
+    if let Some((text, error)) = &state.status {
+        ui.label(
+            Rich::new(text)
+                .small()
+                .color(if *error { C::LIGHT_RED } else { design::MINT }),
+        );
+    }
+    ui.separator();
+    let idle = state.job.is_none() && !gate.other_worker;
+    let proposed = hold_rect(&state.fields).map(|rect| OutgoingHold::FirstOverlapA { rect });
+    let ready = idle
+        && gate.issue.is_none()
+        && state.review.as_ref().is_some_and(|r| {
+            r.generation == state.generation && r.scope.candidate.outgoing_hold == proposed
+        });
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(
+                idle && gate.issue.is_none()
+                    && proposed.is_some()
+                    && proposed != gate.installed
+                    && !ready,
+                egui::Button::new(lang.t("Проверить A/B маски", "Review mask A/B")),
+            )
+            .clicked()
+        {
+            action = Some(Action::ReviewHold);
+        }
+        if ui
+            .add_enabled(
+                ready,
+                egui::Button::new(lang.t("Применить маску", "Apply mask")).fill(design::MINT_DARK),
+            )
+            .clicked()
+        {
+            action = Some(Action::ApplyHold);
+        }
+        if gate.installed.is_some()
+            && ui
+                .add_enabled(
+                    idle && gate.can_clear,
+                    egui::Button::new(lang.t("Снять маску", "Clear mask")),
+                )
+                .clicked()
+        {
+            action = Some(Action::ClearHold);
+        }
+        if ui
+            .button(lang.t("Отклонить черновик", "Discard draft"))
+            .clicked()
+        {
+            action = Some(Action::RejectHold);
+        }
+        if ui.button(lang.t("Закрыть", "Close")).clicked() {
+            action = Some(Action::Close);
+        }
+    });
+    action
 }
 
 fn transition_catalog_panel(
@@ -4549,6 +5267,57 @@ fn property_panel(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hold_form_uses_exact_normalized_half_open_integer_coordinates() {
+        let rect = HoldRect {
+            x0: 0,
+            y0: 25,
+            x1: 10_000,
+            y1: 10_000,
+        };
+        let text = hold_fields(Some(OutgoingHold::FirstOverlapA { rect }));
+        assert_eq!(text, ["0", "25", "10000", "10000"]);
+        assert_eq!(hold_rect(&text), Some(rect));
+        for bad in ["", "-1", "1.5", "1e2", "10001", " 12", "000001"] {
+            let mut fields = text.clone();
+            fields[0] = bad.into();
+            assert!(hold_rect(&fields).is_none(), "{bad}");
+        }
+        let mut collapsed = text;
+        collapsed[2] = "0".into();
+        assert!(hold_rect(&collapsed).is_none());
+    }
+
+    #[test]
+    fn hold_draft_accepts_matching_loaded_v6_but_not_a_replacement_graph() -> Result<()> {
+        let before = TransitionPreset::keyframed_mix();
+        let rect = hold_rect(&hold_fields(None)).unwrap();
+        let mut loaded = before.clone();
+        loaded.set_outgoing_hold(Some(OutgoingHold::FirstOverlapA { rect }))?;
+        assert_eq!(loaded.version, 6);
+        assert!(same_hold_baseline(&loaded, &before));
+        assert!(!same_hold_baseline(&loaded, &TransitionPreset::iris()));
+        let draft = Draft {
+            seam: 1,
+            duration_ms: 500,
+            preset: loaded.clone(),
+            original_transition: None,
+            original_preset: Some(before.clone()),
+        };
+        assert!(draft.has_hold());
+        let mut ui = HoldUi::default();
+        let old_generation = ui.generation;
+        ui.load(loaded.outgoing_hold);
+        assert_ne!(ui.generation, old_generation);
+        assert_eq!(hold_rect(&ui.fields), Some(rect));
+        let stamped = ui.generation;
+        ui.invalidate();
+        assert_ne!(ui.generation, stamped);
+        loaded.set_outgoing_hold(None)?;
+        assert_eq!(loaded, before);
+        Ok(())
+    }
 
     #[test]
     fn catalog_feather_is_exact_and_only_the_editable_copy_changes() -> Result<()> {

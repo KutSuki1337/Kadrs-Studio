@@ -197,6 +197,10 @@ fn check_seam(t: &Timeline, seam: u64) -> Result<usize> {
                 installed.animation.is_none(),
                 "Каталог не заменяет анимированные графы Transition Lab"
             );
+            ensure!(
+                installed.outgoing_hold.is_none(),
+                "Каталог не заменяет сохранённый стоп-кадр A: сначала снимите маску"
+            );
         }
         _ => anyhow::bail!("Рецепт заменяет только Dissolve или статический граф Transition Lab"),
     }

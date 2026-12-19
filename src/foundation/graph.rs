@@ -9,7 +9,9 @@
 //! once, including alpha. The timeline's FFmpeg path uses its own pixel format.
 
 use anyhow::{anyhow, ensure, Context, Result};
-use serde::de::{Error as _, IgnoredAny, SeqAccess, Visitor};
+use serde::de::{
+    value::MapAccessDeserializer, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor,
+};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -24,6 +26,7 @@ pub const PARAMETRIC_PRESET_VERSION: u32 = 2;
 pub const ANIMATED_PRESET_VERSION: u32 = 3;
 pub const WEIGHT_COMBINE_PRESET_VERSION: u32 = 4;
 pub const ANIMATED_CONSTANT_PRESET_VERSION: u32 = 5;
+pub const OUTGOING_HOLD_PRESET_VERSION: u32 = 6;
 pub const MAX_PUBLISHED_CURVE_KEYS: usize = 4;
 pub const MAX_PUBLISHED_PARAMETERS: usize = 8;
 pub const MAX_PUBLISHED_LABEL_CHARS: usize = 40;
@@ -777,10 +780,146 @@ impl PublishedAnimation {
     }
 }
 
+const HOLD_RECT_UNITS: u16 = 10_000;
+
+/// Half-open rectangle in 1/10000 canvas units. These are stored editor
+/// coordinates, not source UVs or preview widget pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct HoldRect {
+    pub x0: u16,
+    pub y0: u16,
+    pub x1: u16,
+    pub y1: u16,
+}
+
+impl HoldRect {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.x0 < self.x1
+                && self.y0 < self.y1
+                && self.x1 <= HOLD_RECT_UNITS
+                && self.y1 <= HOLD_RECT_UNITS,
+            "Transition hold needs a nonempty half-open rectangle within 0..={HOLD_RECT_UNITS}"
+        );
+        Ok(())
+    }
+
+    /// The exact [x0, y0, x1, y1] edges on the normalized YUV420 raster.
+    /// Each edge floors on the corresponding chroma grid before doubling.
+    pub fn pixel_bounds(&self, width: u32, height: u32) -> Result<[u32; 4]> {
+        self.validate()?;
+        ensure!(
+            width > 0 && height > 0 && width % 2 == 0 && height % 2 == 0,
+            "Transition hold needs a positive even YUV420 canvas"
+        );
+        let edge = |unit: u16, dimension: u32| {
+            let chroma = u64::from(unit) * u64::from(dimension / 2) / u64::from(HOLD_RECT_UNITS);
+            // The validated unit is <= the denominator, so this is <= dimension.
+            (2 * chroma) as u32
+        };
+        let rect = [
+            edge(self.x0, width),
+            edge(self.y0, height),
+            edge(self.x1, width),
+            edge(self.y1, height),
+        ];
+        ensure!(
+            rect[0] < rect[2] && rect[1] < rect[3],
+            "Transition hold rectangle collapses on this YUV420 canvas"
+        );
+        Ok(rect)
+    }
+}
+
+/// A closed, path-free selector. The program renderer obtains the actual
+/// first physical outgoing A sample in the overlap; the weight graph remains
+/// a same-time A/B baseline and never pretends to evaluate the temporal hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum OutgoingHold {
+    FirstOverlapA { rect: HoldRect },
+}
+
+impl OutgoingHold {
+    pub const fn rect(self) -> HoldRect {
+        match self {
+            Self::FirstOverlapA { rect } => rect,
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        self.rect().validate()
+    }
+}
+
+// Serde's derived struct decoder accepts positional JSON arrays, including
+// for nested structs. The new selector and rectangle are named-only in
+// every entry point (preset files, Timeline, BranchStore and Recovery).
+fn named_hold_object<'de, D, T>(de: D) -> std::result::Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct Named<T>(std::marker::PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Named<T> {
+        type Value = T;
+
+        fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+            out.write_str("a named transition hold object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> std::result::Result<T, A::Error> {
+            T::deserialize(MapAccessDeserializer::new(map))
+        }
+    }
+    de.deserialize_map(Named(std::marker::PhantomData))
+}
+
+impl<'de> Deserialize<'de> for HoldRect {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            x0: u16,
+            y0: u16,
+            x1: u16,
+            y1: u16,
+        }
+
+        let Wire { x0, y0, x1, y1 } = named_hold_object(de)?;
+        let rect = Self { x0, y0, x1, y1 };
+        rect.validate().map_err(D::Error::custom)?;
+        Ok(rect)
+    }
+}
+
+impl<'de> Deserialize<'de> for OutgoingHold {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum Kind {
+            FirstOverlapA,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            kind: Kind,
+            rect: HoldRect,
+        }
+
+        let Wire { kind, rect } = named_hold_object(de)?;
+        Ok(match kind {
+            Kind::FirstOverlapA => Self::FirstOverlapA { rect },
+        })
+    }
+}
+
 /// Strict .ktransition envelope: v1 plain, v2 static aliases, v3 animated
-/// Reveal Feather, v4 Weight Combine, v5 one animated direct A/B Mix.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(try_from = "PresetWire")]
+/// Reveal Feather, v4 Weight Combine, v5 one animated direct A/B Mix, and
+/// v6 one outgoing hold wrapped around a static graph v1 A/B baseline.
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct TransitionPreset {
     pub version: u32,
     pub name: String,
@@ -789,6 +928,8 @@ pub struct TransitionPreset {
     pub published: Vec<PublishedParameter>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub animation: Option<PublishedAnimation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outgoing_hold: Option<OutgoingHold>,
 }
 
 #[derive(Deserialize)]
@@ -801,6 +942,94 @@ struct PresetWire {
     published: Vec<PublishedParameter>,
     #[serde(default, deserialize_with = "present_animation")]
     animation: Option<PublishedAnimation>,
+    #[serde(default, deserialize_with = "present_outgoing_hold")]
+    outgoing_hold: Option<OutgoingHold>,
+}
+
+fn present_outgoing_hold<'de, D: Deserializer<'de>>(
+    de: D,
+) -> std::result::Result<Option<OutgoingHold>, D::Error> {
+    OutgoingHold::deserialize(de).map(Some)
+}
+
+impl<'de> Deserialize<'de> for TransitionPreset {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> std::result::Result<Self, D::Error> {
+        struct Preset;
+
+        impl<'de> Visitor<'de> for Preset {
+            type Value = TransitionPreset;
+
+            fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+                out.write_str("a typed .ktransition preset")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let wire = PresetWire::deserialize(MapAccessDeserializer::new(map))?;
+                TransitionPreset::try_from(wire).map_err(A::Error::custom)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                // Preserve the five historical fields for legacy positional
+                // inputs formerly accepted by serde's derived struct.
+                // Neither a v6 version nor a sixth field is positional.
+                #[derive(Deserialize)]
+                struct Aliases(
+                    #[serde(deserialize_with = "bounded_published")] Vec<PublishedParameter>,
+                );
+
+                let version = seq
+                    .next_element()?
+                    .ok_or_else(|| A::Error::invalid_length(0, &self))?;
+                if version == OUTGOING_HOLD_PRESET_VERSION {
+                    return Err(A::Error::custom(
+                        "transition hold v6 requires a named preset object",
+                    ));
+                }
+                let name = seq
+                    .next_element()?
+                    .ok_or_else(|| A::Error::invalid_length(1, &self))?;
+                let graph = seq
+                    .next_element()?
+                    .ok_or_else(|| A::Error::invalid_length(2, &self))?;
+                let published = seq
+                    .next_element::<Aliases>()?
+                    .map(|Aliases(p)| p)
+                    .unwrap_or_default();
+                let animation = seq.next_element()?;
+                if seq.next_element::<IgnoredAny>()?.is_some() {
+                    return Err(A::Error::invalid_length(6, &self));
+                }
+                TransitionPreset::try_from(PresetWire {
+                    version,
+                    name,
+                    graph,
+                    published,
+                    animation,
+                    outgoing_hold: None,
+                })
+                .map_err(A::Error::custom)
+            }
+        }
+
+        de.deserialize_struct(
+            "TransitionPreset",
+            &[
+                "version",
+                "name",
+                "graph",
+                "published",
+                "animation",
+                "outgoing_hold",
+            ],
+            Preset,
+        )
+    }
 }
 
 /// Omission means static; null is not a second spelling of omission.
@@ -865,6 +1094,7 @@ impl TryFrom<PresetWire> for TransitionPreset {
             graph: wire.graph,
             published: wire.published,
             animation: wire.animation,
+            outgoing_hold: wire.outgoing_hold,
         };
         preset.validate()?;
         Ok(preset)
@@ -972,6 +1202,7 @@ impl TransitionPreset {
             graph: TransitionGraph::crossfade(GraphEase::Smooth),
             published: Vec::new(),
             animation: None,
+            outgoing_hold: None,
         }
     }
 
@@ -991,6 +1222,7 @@ impl TransitionPreset {
                 label: "Mix".into(),
             }],
             animation: None,
+            outgoing_hold: None,
         }
     }
 
@@ -1050,13 +1282,28 @@ impl TransitionPreset {
             graph,
             published: Vec::new(),
             animation: None,
+            outgoing_hold: None,
         };
         preset.sync_graph_envelope();
         preset
     }
 
+    /// Set or explicitly clear a hold without changing the underlying A/B
+    /// graph, any aliases or the prior canonical envelope on clear.
+    pub fn set_outgoing_hold(&mut self, hold: Option<OutgoingHold>) -> Result<()> {
+        self.validate()?;
+        if self.outgoing_hold == hold {
+            return Ok(());
+        }
+        self.edit_published(|next| {
+            next.outgoing_hold = hold;
+            next.version = next.envelope_version();
+            Ok(())
+        })
+    }
+
     /// Recompute the two wire versions after an explicit graph edit.
-    /// Never changes authored nodes or discards aliases or an animation.
+    /// Never changes authored nodes or discards aliases, animation or a hold.
     /// The caller must validate the edited candidate before committing it.
     pub fn sync_graph_envelope(&mut self) {
         self.graph.version = if self.graph.has_weight_combine() {
@@ -1100,6 +1347,7 @@ impl TransitionPreset {
             graph,
             published: Vec::new(),
             animation: None,
+            outgoing_hold: None,
         }
     }
 
@@ -1175,7 +1423,8 @@ impl TransitionPreset {
     /// alias, topology and single-curve scope, not the prospective keys or
     /// the fully expanded expression budget; the setter validates those.
     pub fn can_animate_published(&self, node: NodeId, field: PublishedField) -> bool {
-        self.graph.nodes.len() <= MAX_GRAPH_NODES
+        self.outgoing_hold.is_none()
+            && self.graph.nodes.len() <= MAX_GRAPH_NODES
             && self.published.len() <= MAX_PUBLISHED_PARAMETERS
             && matches!(self.graph.version, 1 | GRAPH_VERSION)
             && !self.graph.has_weight_combine()
@@ -1230,6 +1479,10 @@ impl TransitionPreset {
             "transition presets with Weight Combine do not support animation"
         );
         ensure!(
+            keys.is_none() || self.outgoing_hold.is_none(),
+            "Сначала снимите удержание A: оно не совмещается с кривой Transition Lab"
+        );
+        ensure!(
             field != PublishedField::ConstantValue || self.is_direct_ab_mix(node),
             "animated Mix must be the published Constant directly weighting root Crossfade(Source A, Source B)"
         );
@@ -1245,7 +1498,9 @@ impl TransitionPreset {
     }
 
     fn envelope_version(&self) -> u32 {
-        if self.graph.version == WEIGHT_COMBINE_GRAPH_VERSION {
+        if self.outgoing_hold.is_some() {
+            OUTGOING_HOLD_PRESET_VERSION
+        } else if self.graph.version == WEIGHT_COMBINE_GRAPH_VERSION {
             WEIGHT_COMBINE_PRESET_VERSION
         } else if let Some(curve) = &self.animation {
             match curve.field {
@@ -1344,14 +1599,25 @@ impl TransitionPreset {
     /// may also use this cost to bound total pixel work for a whole export.
     pub fn render_complexity(&self) -> Result<u32> {
         ensure!(
-            matches!(self.version, PRESET_VERSION | PARAMETRIC_PRESET_VERSION | ANIMATED_PRESET_VERSION | WEIGHT_COMBINE_PRESET_VERSION | ANIMATED_CONSTANT_PRESET_VERSION),
-            "unsupported .ktransition version {}; supported versions are {PRESET_VERSION}, {PARAMETRIC_PRESET_VERSION}, {ANIMATED_PRESET_VERSION}, {WEIGHT_COMBINE_PRESET_VERSION} and {ANIMATED_CONSTANT_PRESET_VERSION}",
+            matches!(self.version, PRESET_VERSION | PARAMETRIC_PRESET_VERSION | ANIMATED_PRESET_VERSION | WEIGHT_COMBINE_PRESET_VERSION | ANIMATED_CONSTANT_PRESET_VERSION | OUTGOING_HOLD_PRESET_VERSION),
+            "unsupported .ktransition version {}; supported versions are 1–{OUTGOING_HOLD_PRESET_VERSION}",
             self.version
+        );
+        ensure!(
+            (self.version == OUTGOING_HOLD_PRESET_VERSION) == self.outgoing_hold.is_some(),
+            ".ktransition v{OUTGOING_HOLD_PRESET_VERSION} requires an outgoing hold and vice versa"
         );
         ensure!(
             self.version == self.envelope_version(),
             ".ktransition requires v{PRESET_VERSION} without aliases, v{PARAMETRIC_PRESET_VERSION} with static aliases, v{ANIMATED_PRESET_VERSION} with one Feather curve, v{WEIGHT_COMBINE_PRESET_VERSION} with Weight Combine, or v{ANIMATED_CONSTANT_PRESET_VERSION} with one Mix curve"
         );
+        if let Some(hold) = &self.outgoing_hold {
+            hold.validate()?;
+            ensure!(
+                self.graph.version == 1 && self.animation.is_none(),
+                "Для удержания A нужен обычный статический граф v1 без анимации и Weight Combine"
+            );
+        }
         ensure!(
             self.version != WEIGHT_COMBINE_PRESET_VERSION || self.animation.is_none(),
             "transition presets with Weight Combine do not support animation"
@@ -3488,6 +3754,296 @@ mod mix_curve_tests {
             .set_published_animation(NodeId(3), MIX, None)
             .is_err());
         assert_eq!(serde_json::to_vec(&feather)?, exact);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod outgoing_hold_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    const RECT: HoldRect = HoldRect {
+        x0: 1251,
+        y0: 3737,
+        x1: 7781,
+        y1: 9001,
+    };
+    const HOLD: OutgoingHold = OutgoingHold::FirstOverlapA { rect: RECT };
+    const MIX: PublishedField = PublishedField::ConstantValue;
+
+    fn keys(last: f32) -> Vec<PublishedCurveKey> {
+        vec![
+            PublishedCurveKey {
+                at_permille: 0,
+                value: 0.0,
+            },
+            PublishedCurveKey {
+                at_permille: 1000,
+                value: last,
+            },
+        ]
+    }
+
+    fn legacy_presets() -> Result<[TransitionPreset; 5]> {
+        let v1 = TransitionPreset::sweep();
+        let v2 = TransitionPreset::keyframed_mix();
+        let mut v3 = TransitionPreset::iris();
+        v3.publish_parameter(PublishedParameter {
+            node: NodeId(5),
+            field: PublishedField::RevealFeather,
+            label: "Feather".into(),
+        })?;
+        v3.set_published_animation(NodeId(5), PublishedField::RevealFeather, Some(keys(0.25)))?;
+        let v4 = TransitionPreset::weight_combine(WeightCombineOp::Min);
+        let mut v5 = v2.clone();
+        v5.set_published_animation(NodeId(3), MIX, Some(keys(1.0)))?;
+        Ok([v1, v2, v3, v4, v5])
+    }
+
+    #[test]
+    fn exact_even_half_open_canvas_edges_and_collapse() -> Result<()> {
+        assert_eq!(HOLD.rect(), RECT);
+        assert_eq!(RECT.pixel_bounds(1280, 720)?, [160, 268, 994, 648]);
+        assert_eq!(RECT.pixel_bounds(640, 360)?, [80, 134, 496, 324]);
+        let all = HoldRect {
+            x0: 0,
+            y0: 0,
+            x1: 10_000,
+            y1: 10_000,
+        };
+        assert_eq!(all.pixel_bounds(2, 2)?, [0, 0, 2, 2]);
+        assert_eq!(all.pixel_bounds(u32::MAX - 1, 2)?, [0, 0, u32::MAX - 1, 2]);
+        for (w, h) in [(0, 720), (1280, 0), (1, 720), (1280, 361), (641, 360)] {
+            assert!(RECT.pixel_bounds(w, h).is_err());
+        }
+        let one_unit = HoldRect {
+            x1: RECT.x0 + 1,
+            ..RECT
+        };
+        one_unit.validate()?;
+        assert!(one_unit.pixel_bounds(1280, 720).is_err());
+        let exactly_one_cell = HoldRect {
+            x0: 2500,
+            x1: 5000,
+            y0: 5000,
+            y1: 10_000,
+        };
+        assert_eq!(exactly_one_cell.pixel_bounds(8, 4)?, [2, 2, 4, 4]);
+        for bad in [
+            HoldRect {
+                x1: RECT.x0,
+                ..RECT
+            },
+            HoldRect {
+                y0: RECT.y1 + 1,
+                ..RECT
+            },
+            HoldRect { x1: 10_001, ..RECT },
+            HoldRect {
+                y1: u16::MAX,
+                ..RECT
+            },
+        ] {
+            assert!(bad.validate().is_err());
+            assert!(bad.pixel_bounds(1280, 720).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn hold_is_an_atomic_wrapper_around_only_static_graph_v1() -> Result<()> {
+        let mut aliases = TransitionPreset::keyframed_mix();
+        let before = aliases.clone();
+        let prior_bytes = serde_json::to_vec(&before)?;
+        let prior_cost = before.render_complexity()?;
+        let a = [12, 42, 100, 230];
+        let b = [200, 33, 6, 10];
+        let baseline = before.graph.compile()?.render_pixel(a, b, 0.25)?;
+
+        aliases.set_outgoing_hold(Some(HOLD))?;
+        assert_eq!(aliases.version, OUTGOING_HOLD_PRESET_VERSION);
+        assert_eq!(aliases.graph, before.graph);
+        assert_eq!(aliases.published, before.published);
+        assert_eq!(aliases.render_complexity()?, prior_cost);
+        assert_eq!(aliases.graph.compile()?.render_pixel(a, b, 0.25)?, baseline);
+        assert!(!aliases.can_animate_published(NodeId(3), MIX));
+        let active = aliases.clone();
+        let invalid = OutgoingHold::FirstOverlapA {
+            rect: HoldRect {
+                x1: RECT.x0,
+                ..RECT
+            },
+        };
+        assert!(aliases.set_outgoing_hold(Some(invalid)).is_err());
+        assert!(aliases
+            .set_published_animation(NodeId(3), MIX, Some(keys(1.0)))
+            .is_err());
+        assert_eq!(aliases, active);
+
+        // A legitimate static edit keeps the new envelope; Clear restores
+        // the prior version, not a hard-coded v1, and carries no rectangle.
+        aliases.set_published_value(NodeId(3), MIX, 0.75)?;
+        assert_eq!(aliases.version, OUTGOING_HOLD_PRESET_VERSION);
+        assert_eq!(aliases.outgoing_hold, Some(HOLD));
+        aliases.set_published_value(NodeId(3), MIX, 0.5)?;
+        aliases.set_outgoing_hold(None)?;
+        assert_eq!(serde_json::to_vec(&aliases)?, prior_bytes);
+        aliases.unpublish_parameter(NodeId(3), MIX)?;
+        assert_eq!(aliases.version, PRESET_VERSION);
+        let prior_v1 = serde_json::to_vec(&aliases)?;
+        aliases.set_outgoing_hold(Some(HOLD))?;
+        aliases.sync_graph_envelope();
+        assert_eq!(aliases.version, OUTGOING_HOLD_PRESET_VERSION);
+        assert_eq!(aliases.graph.version, 1);
+        aliases.set_outgoing_hold(None)?;
+        assert_eq!(serde_json::to_vec(&aliases)?, prior_v1);
+
+        for mut unsupported in legacy_presets()?.into_iter().filter(|p| p.version != 2) {
+            let bytes = serde_json::to_vec(&unsupported)?;
+            assert!(unsupported.set_outgoing_hold(Some(HOLD)).is_err());
+            assert_eq!(serde_json::to_vec(&unsupported)?, bytes);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn hold_v6_named_wire_rejects_malformed_and_retagged_inputs() -> Result<()> {
+        let mut p = TransitionPreset::keyframed_mix();
+        p.set_outgoing_hold(Some(HOLD))?;
+        let wire = serde_json::to_value(&p)?;
+        let expected = json!({
+            "kind": "first_overlap_a",
+            "rect": {"x0":1251,"y0":3737,"x1":7781,"y1":9001}
+        });
+        assert_eq!(wire["outgoing_hold"], expected);
+        let raw = serde_json::to_string(&p)?;
+        assert_eq!(serde_json::from_str::<TransitionPreset>(&raw)?, p);
+        assert_eq!(serde_json::from_value::<TransitionPreset>(wire.clone())?, p);
+        let reject = |value: Value| {
+            assert!(
+                serde_json::from_slice::<TransitionPreset>(&serde_json::to_vec(&value).unwrap())
+                    .is_err(),
+                "unexpectedly accepted {value}"
+            );
+        };
+
+        // Refuse the new field for every old envelope even on a valid
+        // legacy graph, and refuse v6 with an omitted or misspecified field.
+        for ver in 1..=5 {
+            let mut bad = wire.clone();
+            bad["version"] = ver.into();
+            reject(bad);
+        }
+        let mut missing = wire.clone();
+        missing.as_object_mut().unwrap().remove("outgoing_hold");
+        reject(missing);
+        for bad in [
+            Value::Null,
+            json!([]),
+            json!(["first_overlap_a", expected["rect"]]),
+            json!({"kind":"first_overlap_b","rect":expected["rect"]}),
+            json!({"kind":"first_overlap_a","rect":[1251,3737,7781,9001]}),
+            json!({"kind":"first_overlap_a","rect":expected["rect"],"path":"source.mov"}),
+            json!({"kind":"first_overlap_a","rect":expected["rect"],"ordinal":0}),
+            json!({"kind":"first_overlap_a","rect":{"x0":1251,"y0":3737,"x1":7781}}),
+            json!({"kind":"first_overlap_a","rect":{"x0":1251,"y0":3737,"x1":7781,"y1":9001,"invert":false}}),
+            json!({"kind":"first_overlap_a","rect":{"x0":1251.0,"y0":3737,"x1":7781,"y1":9001}}),
+            json!({"kind":"first_overlap_a","rect":{"x0":-1,"y0":3737,"x1":7781,"y1":9001}}),
+            json!({"kind":"first_overlap_a","rect":{"x0":1251,"y0":3737,"x1":10001,"y1":9001}}),
+            json!({"kind":"first_overlap_a","rect":{"x0":1251,"y0":9001,"x1":7781,"y1":9001}}),
+        ] {
+            let mut candidate = wire.clone();
+            candidate["outgoing_hold"] = bad;
+            reject(candidate);
+        }
+        for (needle, replacement) in [
+            (
+                r#""outgoing_hold":{"#,
+                r#""outgoing_hold":null,"outgoing_hold":{"#,
+            ),
+            (
+                r#""kind":"first_overlap_a""#,
+                r#""kind":"first_overlap_a","kind":"first_overlap_a""#,
+            ),
+            (r#""x0":1251"#, r#""x0":1251,"x0":1200"#),
+        ] {
+            let duplicate = raw.replacen(needle, replacement, 1);
+            assert_ne!(duplicate, raw);
+            assert!(serde_json::from_str::<TransitionPreset>(&duplicate).is_err());
+        }
+
+        for unsupported in legacy_presets()?.into_iter().filter(|p| p.version != 2) {
+            let mut candidate = serde_json::to_value(unsupported)?;
+            candidate["version"] = json!(6);
+            candidate["outgoing_hold"] = expected.clone();
+            reject(candidate);
+        }
+        reject(json!([6, p.name, p.graph, p.published, null, expected]));
+        Ok(())
+    }
+
+    #[test]
+    fn old_v1_through_v5_files_match_the_existing_writer_shape_and_open() -> Result<()> {
+        #[derive(Serialize)]
+        struct Existing<'a> {
+            version: u32,
+            name: &'a str,
+            graph: &'a TransitionGraph,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            published: &'a Vec<PublishedParameter>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            animation: &'a Option<PublishedAnimation>,
+        }
+
+        let temp = tempfile::tempdir()?;
+        for (index, preset) in legacy_presets()?.into_iter().enumerate() {
+            assert_eq!(preset.version, index as u32 + 1);
+            let expected = format!(
+                "{}\n",
+                serde_json::to_string_pretty(&Existing {
+                    version: preset.version,
+                    name: &preset.name,
+                    graph: &preset.graph,
+                    published: &preset.published,
+                    animation: &preset.animation,
+                })?
+            );
+            let path = temp
+                .path()
+                .join(format!("legacy-{}.ktransition", preset.version));
+            preset.save_new(&path)?;
+            assert_eq!(fs::read(&path)?, expected.as_bytes());
+            assert_eq!(TransitionPreset::load(&path)?, preset);
+
+            // The old derived reader's positional wire predates the new
+            // named-only hold; its old shape remains accepted as before.
+            let mut old_sequence = vec![
+                json!(preset.version),
+                json!(preset.name),
+                json!(preset.graph),
+            ];
+            if !preset.published.is_empty() {
+                old_sequence.push(json!(preset.published));
+            }
+            if let Some(curve) = &preset.animation {
+                old_sequence.push(json!(curve));
+            }
+            assert_eq!(
+                serde_json::from_value::<TransitionPreset>(json!(old_sequence))?,
+                preset
+            );
+        }
+
+        let mut preset = TransitionPreset::keyframed_mix();
+        let existing_path = temp.path().join("legacy-2.ktransition");
+        let before = fs::read(&existing_path)?;
+        preset.set_outgoing_hold(Some(HOLD))?;
+        let held = temp.path().join("new-6.ktransition");
+        preset.save_new(&held)?;
+        assert_eq!(TransitionPreset::load(&held)?, preset);
+        assert!(preset.save_new(&existing_path).is_err());
+        assert_eq!(fs::read(&existing_path)?, before);
         Ok(())
     }
 }

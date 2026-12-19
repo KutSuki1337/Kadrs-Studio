@@ -68,7 +68,8 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 
-pub(crate) const PROJECT_VERSION: u32 = IMPACT_FLASH_OFFSET_VERSION;
+pub(crate) const PROJECT_VERSION: u32 = OUTGOING_HOLD_PROJECT_VERSION;
+const OUTGOING_HOLD_PROJECT_VERSION: u32 = 56;
 const IMPACT_FLASH_OFFSET_VERSION: u32 = 55;
 const IMPACT_FLASH_OFFSET_LOCATION_ERROR: &str =
     "Смещение вспышки должно находиться в timeline.impact_flash_offsets версии 55";
@@ -1493,6 +1494,7 @@ impl Timeline {
             && self.source_relink_pin.is_none()
             && self.source_relink_group_pin.is_none()
             && !self.has_temporal_exact_frame_mode()
+            && !crate::transition_hold::has_hold(self)
         {
             return edit(self);
         }
@@ -4876,7 +4878,9 @@ impl Timeline {
     /// Keep vanilla saves readable by Kadrs 0.12/0.13; older applications
     /// refuse variant data they cannot correctly render rather than drop it.
     pub(crate) fn project_schema_version(&self) -> u32 {
-        if !self.impact_flash_offsets.is_empty() {
+        if crate::transition_hold::has_hold(self) {
+            OUTGOING_HOLD_PROJECT_VERSION
+        } else if !self.impact_flash_offsets.is_empty() {
             IMPACT_FLASH_OFFSET_VERSION
         } else if self.has_temporal_frame_echo_ramp() {
             TEMPORAL_FRAME_ECHO_RAMP_VERSION
@@ -5527,6 +5531,10 @@ impl Timeline {
 
     fn split_video_model(&mut self, index: usize, source_ms: u64) -> Result<u64> {
         self.require_legacy_v1()?;
+        ensure!(
+            !crate::transition_hold::has_hold(self),
+            "Сначала снимите стоп-кадр A: деление клипов его стыка не поддерживается"
+        );
         let left_id = self
             .base
             .clips
@@ -5755,6 +5763,11 @@ impl Timeline {
         self.require_editable_lane(Lane::V1)?;
         if let Some(binding) = binding {
             ensure!(
+                self.transition_graph(after_id)
+                    .is_none_or(|preset| preset.outgoing_hold.is_none()),
+                "Сначала снимите стоп-кадр A: Twin Drift нельзя применить на том же стыке"
+            );
+            ensure!(
                 !self
                     .transition_graph(after_id)
                     .is_some_and(|preset| preset.animation.is_some()),
@@ -5842,7 +5855,11 @@ impl Timeline {
         choice: Option<(TransitionKind, u64, TransitionProjection)>,
         preset: Option<TransitionPreset>,
     ) -> Result<()> {
-        self.with_sync_guard(|next| next.commit_transition_model(after_id, choice, preset))
+        if preset.as_ref().is_some_and(|p| p.outgoing_hold.is_some()) {
+            self.with_validated_edit(|next| next.commit_transition_model(after_id, choice, preset))
+        } else {
+            self.with_sync_guard(|next| next.commit_transition_model(after_id, choice, preset))
+        }
     }
 
     fn commit_transition_model(
@@ -5862,6 +5879,11 @@ impl Timeline {
             }
             if kind == TransitionKind::Graph {
                 if let Some(preset) = preset {
+                    ensure!(
+                        preset.outgoing_hold.is_none()
+                            || !self.motion_transitions.contains_key(&after_id),
+                        "Сначала снимите Twin Drift: его нельзя совместить со стоп-кадром A"
+                    );
                     ensure!(
                         preset.animation.is_none() || !self.motion_transitions.contains_key(&after_id),
                         "Сначала снимите Twin Drift: его совмещение с анимацией ручки Transition Lab пока не поддерживается"
@@ -5982,7 +6004,10 @@ impl Timeline {
     pub fn repair_transitions(&mut self) {
         // Native V1 must never silently discard incompatible data or
         // repair its checked shadow. Validation reports any inconsistency.
-        if self.native_v1.is_some() || self.track_locks.v1_edit {
+        if self.native_v1.is_some()
+            || self.track_locks.v1_edit
+            || crate::transition_hold::has_hold(self)
+        {
             return;
         }
         self.repair_speed_curves();
@@ -6152,6 +6177,7 @@ impl Timeline {
         self.validate_temporal_impacts()?;
         self.validate_primary(&self.v1_gaps, &self.transitions)?;
         Self::validate_transition_graphs(&self.transitions, &self.transition_graphs)?;
+        crate::transition_hold::plan(self).context("Недопустимый стык со стоп-кадром A")?;
         ensure!(
             self.motion_transitions.len() <= MAX_TRANSITION_GRAPHS,
             "Too many measured motion transitions"
@@ -6799,7 +6825,13 @@ impl Timeline {
 
     pub(crate) fn check_timeline_schema(&self, version: u32) -> Result<()> {
         ensure!(
-            (version == IMPACT_FLASH_OFFSET_VERSION) == !self.impact_flash_offsets.is_empty(),
+            (version == OUTGOING_HOLD_PROJECT_VERSION) == crate::transition_hold::has_hold(self),
+            "Стоп-кадр A требует версии проекта {OUTGOING_HOLD_PROJECT_VERSION}, которая допустима только с сохранённым стоп-кадром"
+        );
+        let has_flash = !self.impact_flash_offsets.is_empty();
+        ensure!(
+            (version >= IMPACT_FLASH_OFFSET_VERSION || !has_flash)
+                && (version != IMPACT_FLASH_OFFSET_VERSION || has_flash),
             "{IMPACT_FLASH_OFFSET_LOCATION_ERROR}; поле должно быть непустым"
         );
         let has_echo_ramp = self.has_temporal_frame_echo_ramp();

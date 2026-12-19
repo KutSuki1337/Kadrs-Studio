@@ -16,6 +16,7 @@ use crate::motion_transition::review_pair;
 use crate::native_v1::supports_native_rate;
 use crate::timeline::Timeline;
 use crate::transition_catalog_draft::TransitionCatalogDraft;
+use crate::transition_hold::{self, HoldPlan, HoldWitness};
 use anyhow::{ensure, Context, Result};
 use same_file::Handle;
 use std::{
@@ -40,6 +41,31 @@ pub struct ImpactAbFrame {
     pub frame: u64,
     pub before: Vec<u8>,
     pub after: Vec<u8>,
+}
+
+/// A real stopped Program A/B pair and the physical original identities
+/// that proved its outgoing hold. UI must still compare its exact live
+/// project, revision, seam and draft before the separate Apply.
+pub struct TransitionHoldAb {
+    pub frame: ImpactAbFrame,
+    plan: HoldPlan,
+    witness: HoldWitness,
+}
+
+impl TransitionHoldAb {
+    /// Metadata-only late verification of the same original pair.
+    pub fn revalidate(&self) -> Result<()> {
+        self.witness.revalidate()
+    }
+
+    pub fn donor_source_frame(&self) -> u64 {
+        self.plan.donor
+    }
+
+    /// The two guard frames are excluded from this interval.
+    pub fn affected_program_frames(&self) -> std::ops::Range<u64> {
+        self.plan.start + 1..self.plan.start + self.plan.frames - 1
+    }
 }
 
 /// Known bounds at which the editor may explicitly review a binding
@@ -450,6 +476,111 @@ pub fn render_transition_catalog_ab(
         .context("Не удалось сравнить черновик каталога Transition Lab")
 }
 
+/// Compare an isolated add/change/clear of the masked first outgoing
+/// physical A frame. The candidate must preserve the installed baseline
+/// Graph/seam and the complete rest of the saved timeline. Both stills
+/// come from the normal compositor at a real *interior* Program ordinal.
+pub fn render_transition_hold_ab(
+    tools: &MediaTools,
+    before: &Timeline,
+    after: &Timeline,
+    after_id: u64,
+    cancel: &AtomicBool,
+) -> Result<TransitionHoldAb> {
+    check_cancel(cancel)?;
+    let (candidate, settings, plan, frame) = transition_hold_comparison(before, after, after_id)?;
+    let scope = if candidate
+        .transition_graph(after_id)
+        .is_some_and(|p| p.outgoing_hold.is_some())
+    {
+        &candidate
+    } else {
+        before // Clear reviews the previously active physical plate.
+    };
+    let witness = transition_hold::prove_sources(tools, scope, &plan, cancel)?;
+    witness.revalidate()?;
+    let frame = render_ab_stills(tools, before, &candidate, settings, frame, cancel)
+        .context("Не удалось сравнить стоп-кадр A через обычный рендер Program")?;
+    witness.revalidate()?;
+    check_cancel(cancel)?;
+    Ok(TransitionHoldAb {
+        frame,
+        plan,
+        witness,
+    })
+}
+
+fn transition_hold_comparison(
+    before: &Timeline,
+    after: &Timeline,
+    after_id: u64,
+) -> Result<(Timeline, ExportSettings, HoldPlan, u64)> {
+    let settings = review_settings(before)?;
+    before.validate()?;
+    let installed = before
+        .transition_graph(after_id)
+        .context("Сначала установите обычный Graph на выбранный стык")?;
+    let proposed = after
+        .transition_graph(after_id)
+        .context("В черновике не найден выбранный стык Graph")?;
+    ensure!(
+        installed.outgoing_hold != proposed.outgoing_hold,
+        "Стоп-кадр A на выбранном стыке не изменился"
+    );
+    let duration = before
+        .transitions
+        .iter()
+        .find(|t| t.after_id == after_id)
+        .context("У выбранного Graph нет сохранённой длительности стыка")?
+        .duration_ms;
+    // Bound the snapshot before taking an owned copy, then use the same
+    // isolated model transaction as Apply. Comparing its digest also
+    // checks raw distinctions like a surviving signed zero elsewhere.
+    catalog_snapshot_digest(before)?;
+    let mut preset = installed.clone();
+    preset.set_outgoing_hold(proposed.outgoing_hold)?;
+    let mut candidate = before.clone();
+    candidate.set_transition_graph(after_id, duration, preset)?;
+    ensure!(
+        impact_catalog_same_timeline(&candidate, after)?,
+        "Сравнение допускает только изменение маски стоп-кадра A выбранного стыка"
+    );
+    let new_plan = transition_hold::plan(&candidate)?;
+    let old_plan = transition_hold::plan(before)?;
+    for actual in [old_plan, new_plan].into_iter().flatten() {
+        ensure!(
+            actual.after_id == after_id,
+            "Маска относится к другому стыку Graph"
+        );
+        // The review raster may differ from the authored one. Do not
+        // claim a preview for a rectangle that vanishes on this grid.
+        actual
+            .rect
+            .pixel_bounds(settings.width, settings.height)
+            .context("На растре A/B слишком маленькая маска стоп-кадра A")?;
+    }
+    let plan = new_plan
+        .or(old_plan)
+        .context("Нет точного стыка стоп-кадра A")?;
+    let program_frames = compose::canonical_program_frames(before)?;
+    ensure!(
+        compose::motion_transition_overlap_frames(before, after_id)
+            == Some((plan.start, plan.frames))
+            && compose::motion_transition_overlap_frames(&candidate, after_id)
+                == Some((plan.start, plan.frames))
+            && compose::canonical_program_frames(&candidate)? == program_frames
+            && before.video_spans() == candidate.video_spans()
+            && before.duration_ms() == candidate.duration_ms(),
+        "Изменились физические границы выбранного стыка Graph"
+    );
+    let frame = plan
+        .start
+        .checked_add(plan.frames / 2)
+        .context("Переполнение номера кадра сравнения стоп-кадра A")?;
+    ensure!(frame < program_frames, "Кадр стоп-кадра A вне программы");
+    Ok((candidate, settings, plan, frame))
+}
+
 /// Compare one saved Transition Lab scalar against a draft. Both stills
 /// use the exact same programme ordinal from the renderer's actual overlap,
 /// rather than a millisecond seek or a generated graph preview. Equal output
@@ -781,6 +912,63 @@ mod tests {
             volume: 1.0,
         });
         t
+    }
+
+    #[test]
+    fn hold_review_checks_a_real_interior_ordinal_and_one_exact_authored_change() -> Result<()> {
+        use crate::foundation::graph::{HoldRect, OutgoingHold, TransitionPreset};
+        let hold = OutgoingHold::FirstOverlapA {
+            rect: HoldRect {
+                x0: 2_500,
+                y0: 2_500,
+                x1: 7_500,
+                y1: 7_500,
+            },
+        };
+        for fps in [24, 60, 120] {
+            let mut before = timeline(2_000);
+            before.base.fps = fps;
+            (before.base.width, before.base.height) = (320, 180);
+            (before.base.clips[0].in_ms, before.base.clips[0].out_ms) = (250, 1_250);
+            before.base.clips.push(Clip {
+                id: 2,
+                media: Media {
+                    path: "/unopened/second.mp4".into(),
+                    duration_ms: 2_000,
+                    has_audio: false,
+                },
+                in_ms: 500,
+                out_ms: 1_500,
+                blur_frames: 0,
+                volume: 1.0,
+            });
+            let mut baseline = TransitionPreset::twin_drift();
+            baseline.graph.version = 1; // The four-node static crossfade is also a valid Graph v1.
+            before.set_transition_graph(1, 250, baseline)?;
+            let mut after = before.clone();
+            let mut preset = before.transition_graph(1).unwrap().clone();
+            preset.set_outgoing_hold(Some(hold))?;
+            after.set_transition_graph(1, 250, preset)?;
+
+            let (candidate, settings, plan, n) = transition_hold_comparison(&before, &after, 1)?;
+            let (seam, frames) = (u64::from(fps) * 3 / 4, u64::from(fps) / 4);
+            assert_eq!(candidate, after);
+            assert_eq!(settings.fps, fps);
+            assert_eq!(
+                (plan.start, plan.frames, plan.donor),
+                (seam, frames, u64::from(fps))
+            );
+            assert_eq!(n, seam + frames / 2);
+            assert!((seam + 1..seam + frames - 1).contains(&n));
+            assert_eq!(transition_hold_comparison(&after, &before, 1)?.0, before);
+
+            let mut forbidden = after.clone();
+            forbidden.base.clips[1].volume = 0.5;
+            assert!(transition_hold_comparison(&before, &forbidden, 1).is_err());
+            assert!(transition_hold_comparison(&before, &after, 2).is_err());
+            assert!(transition_hold_comparison(&after, &after, 1).is_err());
+        }
+        Ok(())
     }
 
     #[test]

@@ -100,6 +100,11 @@ impl Seam<'_> {
             .is_some_and(|preset| preset.version == WEIGHT_COMBINE_PRESET_VERSION)
     }
 
+    fn has_outgoing_hold(self) -> bool {
+        self.graph
+            .is_some_and(|preset| preset.outgoing_hold.is_some())
+    }
+
     fn has_mix_curve(self) -> bool {
         self.graph
             .is_some_and(|preset| preset.version == ANIMATED_CONSTANT_PRESET_VERSION)
@@ -551,6 +556,9 @@ impl MergePlan {
             let combined_masks = left.combines_weights()
                 || right.combines_weights()
                 || base_seam.is_some_and(Seam::combines_weights);
+            let hold = left.has_outgoing_hold()
+                || right.has_outgoing_hold()
+                || base_seam.is_some_and(Seam::has_outgoing_hold);
             let mix_curve = left.has_mix_curve()
                 || right.has_mix_curve()
                 || base_seam.is_some_and(Seam::has_mix_curve);
@@ -563,10 +571,12 @@ impl MergePlan {
                 right,
                 base_seam,
                 base.is_some(),
-                compatible && !v1_locked && !combined_masks && !mix_curve,
+                compatible && !v1_locked && !combined_masks && !mix_curve && !hold,
                 Seam::describe,
                 if v1_locked {
                     "Текущая дорожка V1 заблокирована для правок."
+                } else if hold {
+                    "Маска стоп-кадра A хранится в ветке, но не переносится этим слиянием."
                 } else if mix_curve {
                     "Кривая смеси A/B сохраняется в ветке, но не переносится выборочным слиянием."
                 } else if combined_masks {

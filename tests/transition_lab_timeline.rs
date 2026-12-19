@@ -40,6 +40,7 @@ fn candidate() -> TransitionPreset {
         graph: TransitionGraph::crossfade(GraphEase::Smooth),
         published: Vec::new(),
         animation: None,
+        outgoing_hold: None,
     }
 }
 

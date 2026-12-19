@@ -35,6 +35,7 @@ use crate::temporal_brush::{
 use crate::temporal_brush_render::{self, BrushEffects, FollowSchedules};
 use crate::timeline::{Overlay, Timeline, TrackKind, TrackMatte, TrackMatteMode, TransitionKind};
 use crate::transform::TransformFx;
+use crate::transition_hold;
 use anyhow::{bail, ensure, Context, Result};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
@@ -65,6 +66,8 @@ mod scene3d_composite;
 mod scene3d_stream;
 #[path = "sdr_lut_render.rs"]
 mod sdr_lut_render;
+#[path = "transition_hold_render.rs"]
+mod transition_hold_render;
 #[path = "transition_lab_render.rs"]
 mod transition_lab_render;
 
@@ -2672,6 +2675,11 @@ pub fn render_with_settings_cancelable(
         "Локальная кисть 2× требует исходную частоту проекта: {} кадр/с",
         timeline.base.fps
     );
+    ensure!(
+        !transition_hold::has_hold(timeline) || settings.fps == timeline.base.fps,
+        "Стоп-кадр A требует исходную частоту проекта: {} кадр/с",
+        timeline.base.fps
+    );
     settings.validate()?;
     // Validate the effective snapshot in render_timeline before creating any
     // workspace. FPS-dependent transition/FX limits follow export geometry.
@@ -3278,6 +3286,11 @@ fn render_timeline(
     let overlays = timeline.composite_overlays();
     let (canvas_w, canvas_h, frames_per_second) =
         (timeline.base.width, timeline.base.height, timeline.base.fps);
+    let hold_plan = transition_hold::plan(timeline)?;
+    ensure!(
+        hold_plan.is_none() || frames_per_second == authored_fps,
+        "Стоп-кадр A требует исходную частоту проекта: {authored_fps} кадр/с"
+    );
     let active_lut = timeline.v1_sdr_lut.as_ref().filter(|lut| lut.is_active());
     let active_key = timeline.pip_chroma.filter(|key| {
         timeline.is_track_enabled(TrackKind::Video, timeline.overlay_track(key.clip_id))
@@ -3392,7 +3405,8 @@ fn render_timeline(
         + audio_inputs.len()
         + detached_extra_inputs(timeline)
         + scenes.input_count()
-        + usize::from(active_lut.is_some());
+        + usize::from(active_lut.is_some())
+        + usize::from(hold_plan.is_some());
     ensure!(inputs <= MAX_INPUTS, "This renderer supports up to {MAX_INPUTS} source inputs per render, including separate extracted audio seeks; split the timeline into shorter projects");
     ensure!(
         timeline.titles.len() <= 100,
@@ -3447,6 +3461,25 @@ fn render_timeline(
     let fps = timeline.base.fps;
     let base_end = spans.last().map_or(0, |span| span.end);
     let total_frames = program_frame_count(timeline, base_end);
+    let hold_witness = hold_plan
+        .as_ref()
+        .map(|plan| -> Result<_> {
+            let [left_span, right_span] = spans.as_slice() else {
+                bail!("Нет двух фактических интервалов Program для стоп-кадра A");
+            };
+            ensure!(
+                timeline.base.clips[0].id == plan.left_id
+                    && timeline.base.clips[1].id == plan.right_id
+                    && right_span.transition == Some(TransitionKind::Graph)
+                    && right_span.start == plan.start
+                    && right_span.incoming == plan.frames
+                    && plan.start.checked_add(plan.frames) == Some(left_span.end)
+                    && left_span.end <= total_frames,
+                "Фактические интервалы композитора изменили стык стоп-кадра A"
+            );
+            transition_hold::prove_sources(tools, timeline, plan, cancel)
+        })
+        .transpose()?;
     let total_samples = if native.is_some() {
         native_v1_render::exact_samples(total_frames, fps)?
     } else {
@@ -3571,7 +3604,8 @@ fn render_timeline(
         + projective_frames
         + temporal_frames
         + scenes.raster_count() as u64
-        + lut_plan.as_ref().map_or(0, |(_, plan)| plan.frames);
+        + lut_plan.as_ref().map_or(0, |(_, plan)| plan.frames)
+        + u64::from(hold_plan.is_some());
     let directory = out
         .parent()
         .context("Output must have a parent directory")?;
@@ -3905,6 +3939,9 @@ fn render_timeline(
                 // An active Echo also proved the other V1 color sources:
                 // no proxy may substitute any of those originals.
                 && reverse_plan.as_ref().is_none_or(|proof| !proof.expected_local_mode.is_frame_echo())
+                // The held plate and the simultaneous A/B blend both
+                // refer to the same proved physical originals.
+                && !hold_plan.as_ref().is_some_and(|p| [p.left_id, p.right_id].contains(&clip.id))
                 && !pinned_original
                     .as_ref()
                     .is_some_and(|(ids, _)| ids.contains(&clip.id))
@@ -4462,6 +4499,23 @@ fn render_timeline(
         ));
     }
     background = "canvas".to_owned();
+    if let Some((plan, witness)) = hold_plan.as_ref().zip(hold_witness.as_ref()) {
+        let held = transition_hold_render::prepare(
+            tools,
+            workspace.path(),
+            plan,
+            witness,
+            width,
+            height,
+            fps,
+            cancel,
+        )?;
+        prepared += 1;
+        report(prep_share * (prepared as f64 / prepared_frames as f64) as f32);
+        background = held
+            .append(&mut process, &mut graph, &background, &mut next_input)
+            .to_owned();
+    }
 
     for (i, overlay) in overlays.into_iter().enumerate() {
         check_cancel(cancel)?;
@@ -4973,6 +5027,10 @@ fn render_timeline(
             check_cancel(cancel)?;
             witness.revalidate()?;
         }
+        if let Some(witness) = &hold_witness {
+            check_cancel(cancel)?;
+            witness.revalidate()?;
+        }
         matte_sources.revalidate(cancel)?;
         graph_seams.check_motion_sources(timeline, cancel)?;
         temporal_follow.check_sources(cancel)?;
@@ -5036,6 +5094,9 @@ fn render_timeline(
         .context("Cannot flush composed MP4")?;
     check_cancel(cancel)?;
     if let Some((_, witness)) = &pinned_original {
+        witness.revalidate()?;
+    }
+    if let Some(witness) = &hold_witness {
         witness.revalidate()?;
     }
     if let Some(proxies) = proxies.as_deref() {
