@@ -1066,7 +1066,6 @@ mod coverage_tests {
     use super::*;
     use crate::{
         scene3d::{SceneLight, SceneObject},
-        scene3d_motion::SceneCameraKey,
         scene_mesh::MeshTriangle,
     };
 
@@ -1177,10 +1176,7 @@ mod coverage_tests {
         let error = render_scene_rgba(&scene, 17, 13, &cancel).unwrap_err();
         assert!(error.to_string().contains("canceled"), "{error:#}");
         cancel.store(false, Ordering::Relaxed);
-        scene.animation.camera.push(SceneCameraKey {
-            ms: 100,
-            value: scene.camera,
-        });
+        scene.camera.target[0] = f32::NAN;
         let error = render_scene_rgba(&scene, 17, 13, &cancel).unwrap_err();
         assert!(error.to_string().contains("invalid 3D scene"), "{error:#}");
     }

@@ -298,19 +298,56 @@ impl SceneDocument {
         }
     }
 
-    /// Only static, unrigged authored scenes can use a transparent background.
-    /// Even a dormant or uninstanced rig belongs to this authored scene.
+    /// Eligibility for the currently authored state, regardless of the flag.
+    /// Static scenes may contain unrigged meshes and materials; if camera or
+    /// object keys are stored, only the primitive-only tier is supported.
     pub fn supports_transparent_background(&self) -> bool {
-        self.animation.is_empty()
-            && self.mesh_rigs.is_empty()
+        if self.animation.is_empty() {
+            self.has_no_rig_resources()
+        } else {
+            self.supports_animated_transparent_background()
+        }
+    }
+
+    /// Whether camera/object keys can coexist with a transparent background.
+    /// This also works before the first key is written. Dormant imported
+    /// resources count, not just meshes instantiated by the current pose.
+    pub fn supports_animated_transparent_background(&self) -> bool {
+        self.mesh_assets.is_empty()
+            && self.mesh_materials.is_empty()
+            && self.has_no_rig_resources()
+            && self.objects.iter().all(|object| {
+                matches!(
+                    object.primitive,
+                    ScenePrimitive::Cube | ScenePrimitive::Sphere | ScenePrimitive::Plane
+                )
+            })
+    }
+
+    /// Authored storage tier, not a check for visible motion or placement.
+    pub fn has_animated_transparent_background(&self) -> bool {
+        self.transparent_background && !self.animation.is_empty()
+    }
+
+    fn has_no_rig_resources(&self) -> bool {
+        self.mesh_rigs.is_empty()
             && self.mesh_rig_offsets.is_empty()
             && self.mesh_rig_rotations.is_empty()
+    }
+
+    fn check_mesh_insert_scope(&self) -> Result<()> {
+        ensure!(
+            !self.has_animated_transparent_background(),
+            "Для импорта сетки отключите прозрачный фон или удалите ключи 3D-сцены"
+        );
+        Ok(())
     }
 
     /// Insert one path-free mesh and a white-tinted editable instance.
     /// The caller commits this candidate through Timeline::update_scene_3d,
     /// which owns the single revision increment. Errors leave self intact.
     pub fn insert_mesh(&mut self, mesh: SceneMesh, name: &str) -> Result<(SceneMeshId, u64)> {
+        self.check_mesh_insert_scope()?;
         let name = name.trim();
         validate_name(name)?;
         self.validate()?;
@@ -384,6 +421,7 @@ impl SceneDocument {
                 None => self.insert_mesh(mesh, name),
             };
         };
+        self.check_mesh_insert_scope()?;
         material.validate_for(&mesh)?;
         check_scene_material_budget(&self.mesh_materials, Some(&material))?;
         let mut candidate = self.clone();
@@ -639,7 +677,7 @@ impl SceneDocument {
         ensure!(self.revision != 0, "Scene revision cannot be zero");
         ensure!(
             !self.transparent_background || self.supports_transparent_background(),
-            "Прозрачный фон доступен только для статичной 3D-сцены без анимации и скелетов"
+            "Прозрачный фон доступен для статичной 3D-сцены без скелетов или анимированной сцены только с примитивами"
         );
         validate_name(&self.name)?;
         ensure!(

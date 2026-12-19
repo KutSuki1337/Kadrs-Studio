@@ -10,7 +10,7 @@ use crate::{
     scene3d_render::{
         check_raster_canvas, mesh_render_work, project_object_axes, project_object_point,
         render_scene_rgb, render_scene_rgb_prepared, render_scene_rgb_reusing_prepared,
-        PreparedSceneMeshes,
+        render_scene_rgba, PreparedSceneMeshes,
     },
     scene_material::MAX_SCENE_MATERIALS,
     scene_mesh::{SceneMesh, SceneMeshId, MAX_SCENE_MESHES},
@@ -666,7 +666,7 @@ fn pose(
     ensure!(!cancel.load(Ordering::Relaxed), "Scene rendering canceled");
     ensure!(
         !scene.transparent_background || scene.supports_transparent_background(),
-        "Прозрачный фон доступен только для статичной 3D-сцены без анимации и скелетов"
+        "Прозрачный фон несовместим с ресурсами или типами объектов этой 3D-сцены"
     );
     time.require_in(scene.duration_ms)?;
     ensure!(
@@ -794,6 +794,35 @@ pub fn render_scene_rgb_at(
     render_scene_rgb(&pose(doc, time, cancel, None)?, width, height, cancel)
 }
 
+/// Sample one source-local pose into tight, straight RGBA8 using the same
+/// geometry, shading and binary ray coverage as the static raster. The
+/// exact source clock is used for camera/object interpolation; opacity
+/// itself is never interpolated.
+pub fn render_scene_rgba_at(
+    doc: &SceneDocument,
+    time: SceneTime,
+    width: u32,
+    height: u32,
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>> {
+    ensure!(!cancel.load(Ordering::Relaxed), "Scene rendering canceled");
+    if doc.animation.is_empty() && doc.mesh_rigs.is_empty() {
+        time.require_in(doc.duration_ms)?;
+        return render_scene_rgba(doc, width, height, cancel);
+    }
+    check_raster_canvas(width, height, cancel)?;
+    time.require_in(doc.duration_ms)?;
+    if doc.transparent_background {
+        // Check the actual authored scene, not its pose: a snapshot drops
+        // tracks and any dormant rig data. In particular it must not make
+        // an unsupported source or a malformed inactive key appear valid.
+        doc.validate()
+            .context("Cannot render an invalid animated transparent 3D scene")?;
+    }
+    mesh_render_work(doc, width, height)?;
+    render_scene_rgba(&pose(doc, time, cancel, None)?, width, height, cancel)
+}
+
 fn camera_keys<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<SceneCameraKey>, D::Error> {
     bounded::<D, SceneCameraKey, MAX_SCENE_KEYS>(d)
 }
@@ -839,4 +868,193 @@ where
         }
     }
     d.deserialize_seq(Bounded::<T, LIMIT>(PhantomData))
+}
+
+#[cfg(test)]
+mod timed_coverage_tests {
+    use super::*;
+    use crate::{scene3d::SceneLight, scene_mesh::MeshTriangle};
+
+    fn animated_scene() -> SceneDocument {
+        let mut scene = SceneDocument::default();
+        scene.duration_ms = 300;
+        scene.background = [19, 41, 63];
+        scene.transparent_background = true;
+        scene.camera = SceneCamera {
+            position: [0.0, 0.0, 3.0],
+            target: [0.0; 3],
+            fov_y_degrees: 90.0,
+        };
+        scene.light = SceneLight {
+            direction: [0.0, 0.0, 1.0],
+            intensity: 0.0,
+            ambient: 1.0,
+        };
+        let initial = SceneTransform {
+            translation: [-0.25, 0.0, 0.0],
+            ..Default::default()
+        };
+        scene.objects = vec![SceneObject {
+            id: 1,
+            name: "Axial box".into(),
+            primitive: ScenePrimitive::Cube,
+            transform: initial,
+            color: scene.background, // Coverage must never key out matching color.
+        }];
+        scene.animation.camera = vec![
+            SceneCameraKey {
+                ms: 140,
+                value: scene.camera,
+            },
+            SceneCameraKey {
+                ms: 150,
+                value: SceneCamera {
+                    position: [2.0, 0.0, 3.0],
+                    target: [2.0, 0.0, 0.0],
+                    ..scene.camera
+                },
+            },
+        ];
+        scene.animation.objects = vec![SceneObjectTrack {
+            object_id: 1,
+            keys: vec![
+                SceneTransformKey {
+                    ms: 140,
+                    value: initial,
+                },
+                SceneTransformKey {
+                    ms: 150,
+                    value: SceneTransform {
+                        translation: [3.75, 0.0, 0.0],
+                        ..initial
+                    },
+                },
+            ],
+        }];
+        scene
+    }
+
+    #[test]
+    fn exact_nonzero_placement_phase_moves_camera_and_object_coverage() {
+        let cancel = AtomicBool::new(false);
+        let mut scene = animated_scene();
+        let placement = SceneClip {
+            id: 2,
+            scene_id: scene.id,
+            start_ms: 208,
+            in_ms: 99,
+            out_ms: 240,
+        };
+        let w = 17;
+        let h = 13;
+        assert!(SceneTime::for_clip_frame(&placement, 4, 24).is_err());
+        assert!(SceneTime::for_clip_frame(&placement, 8, 24).is_err());
+        let cases = [
+            (5, 99_000.0, -0.25),              // Before the first keys.
+            (6, 422_000.0 / 3.0, -7.0 / 60.0), // Relative object minus camera.
+            (7, 547_000.0 / 3.0, 1.75),        // Hold both final keys.
+        ];
+        for (frame, time_us, projected_x) in cases {
+            let time = SceneTime::for_clip_frame(&placement, frame, 24).unwrap();
+            assert_eq!(time.as_microseconds_f64(), time_us);
+            let image = render_scene_rgba_at(&scene, time, w, h, &cancel).unwrap();
+            assert_eq!(image.len(), (w * h * 4) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    // Independent axial pinhole oracle: z-depth lies in
+                    // [2.5, 3.5] and one pixel has slope 2/13. The sampled
+                    // row constrains the farthest possible depth before
+                    // exiting the top/bottom of the cube. Over that depth
+                    // interval the sample's X is monotone: include a side
+                    // face too if its X range intersects the box width.
+                    let sx = (f64::from(x) - 8.0) * (2.0 / 13.0);
+                    let sy = (f64::from(y) - 6.0) * (2.0 / 13.0);
+                    let far = (0.5 / sy.abs()).min(3.5);
+                    let left = (sx * 2.5).min(sx * far);
+                    let right = (sx * 2.5).max(sx * far);
+                    let hit = far >= 2.5 && left <= projected_x + 0.5 && right >= projected_x - 0.5;
+                    let expected = if hit { [19, 41, 63, 255] } else { [0; 4] };
+                    let at = ((y * w + x) * 4) as usize;
+                    assert_eq!(&image[at..][..4], &expected, "frame {frame}, ({x},{y})");
+                }
+            }
+        }
+        let fractional = SceneTime::for_clip_frame(&placement, 6, 24).unwrap();
+        let rounded = SceneTime::at_ms(fractional.rounded_ms());
+        assert_eq!(rounded, SceneTime::at_ms(141));
+        let at = ((6 * w + 9) * 4) as usize;
+        assert_eq!(
+            &render_scene_rgba_at(&scene, fractional, w, h, &cancel).unwrap()[at..][..4],
+            &[0; 4]
+        );
+        assert_eq!(
+            &render_scene_rgba_at(&scene, rounded, w, h, &cancel).unwrap()[at..][..4],
+            &[19, 41, 63, 255]
+        );
+
+        // An opaque document retains the timed RGB function's output.
+        scene.transparent_background = false;
+        let rgb = render_scene_rgb_at(&scene, fractional, w, h, &cancel).unwrap();
+        let rgba = render_scene_rgba_at(&scene, fractional, w, h, &cancel).unwrap();
+        for (color, pixel) in rgb.chunks_exact(3).zip(rgba.chunks_exact(4)) {
+            assert_eq!(pixel[..3], *color);
+            assert_eq!(pixel[3], 255);
+        }
+    }
+
+    #[test]
+    fn static_same_limits_and_authored_errors_before_sampling() {
+        let cancel = AtomicBool::new(false);
+        let mut scene = animated_scene();
+        let time = SceneTime::at_ms(100);
+        for (w, h) in [(0, 7), (7, 0), (3_841, 1), (3_000, 3_000)] {
+            let error = render_scene_rgba_at(&scene, time, w, h, &cancel).unwrap_err();
+            assert!(error.to_string().contains("3D scene canvas"), "{error:#}");
+        }
+        let error =
+            render_scene_rgba_at(&scene, SceneTime::at_ms(301), 17, 13, &cancel).unwrap_err();
+        assert!(error.to_string().contains("source duration"), "{error:#}");
+        cancel.store(true, Ordering::Relaxed);
+        let error = render_scene_rgba_at(&scene, time, 17, 13, &cancel).unwrap_err();
+        assert!(error.to_string().contains("canceled"), "{error:#}");
+        cancel.store(false, Ordering::Relaxed);
+
+        let animation = std::mem::take(&mut scene.animation);
+        let (_, instance) = scene
+            .insert_mesh(
+                SceneMesh {
+                    positions: vec![[-1.0, -0.75, 0.0], [1.0, -0.75, 0.0], [0.0, 1.0, 0.0]],
+                    triangles: vec![MeshTriangle {
+                        indices: [0, 1, 2],
+                        color: [0, 181, 39],
+                        double_sided: true,
+                    }],
+                },
+                "Dormant mesh",
+            )
+            .unwrap();
+        scene.objects.retain(|object| object.id != instance);
+        let at_end = SceneTime::at_ms(scene.duration_ms);
+        assert_eq!(
+            render_scene_rgba_at(&scene, at_end, 17, 13, &cancel).unwrap(),
+            render_scene_rgba(&scene, 17, 13, &cancel).unwrap()
+        );
+        scene.animation = animation;
+        let error = render_scene_rgba_at(&scene, time, 17, 13, &cancel).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("invalid animated transparent 3D scene"),
+            "{error:#}"
+        );
+        scene.mesh_assets.clear();
+        // Both keys are in the future at the requested time. The pose at
+        // that time from malformed duplicate keys could still be valid.
+        scene.animation.camera[1].ms = scene.animation.camera[0].ms;
+        let error = render_scene_rgba_at(&scene, time, 17, 13, &cancel).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("strictly increasing"),
+            "{error:#}"
+        );
+    }
 }

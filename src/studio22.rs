@@ -4,8 +4,8 @@ use kadrs::scene3d::{
     SceneCamera, SceneClip, SceneDocument, SceneId, SceneObject, ScenePrimitive, SceneTransform,
 };
 use kadrs::scene3d_motion::{
-    evaluate_scene, project_rig_joint_axes, render_scene_rgb_at, ProjectedRigAxes, SceneCameraKey,
-    SceneObjectTrack, SceneTime, SceneTransformKey,
+    evaluate_scene, project_rig_joint_axes, render_scene_rgb_at, render_scene_rgba_at,
+    ProjectedRigAxes, SceneCameraKey, SceneObjectTrack, SceneTime, SceneTransformKey,
 };
 use kadrs::scene3d_render::render_scene_rgba;
 use kadrs::{
@@ -189,7 +189,7 @@ impl Session {
         }
         anyhow::ensure!(
             !value || self.draft.supports_transparent_background(),
-            "Прозрачный фон доступен только для статичной сцены без ключей и скелета."
+            "Прозрачный фон недоступен для скелетов и анимации с GLB."
         );
         self.draft.transparent_background = value;
         self.playing = None;
@@ -596,6 +596,11 @@ impl Session {
         let Some(key) = self.key_draft else {
             return Ok(());
         };
+        anyhow::ensure!(
+            !self.draft.transparent_background
+                || self.draft.supports_animated_transparent_background(),
+            "Для ключей в сцене с GLB выключите прозрачный фон."
+        );
         let mut candidate = self.draft.clone();
         anyhow::ensure!(
             key.ms <= candidate.duration_ms,
@@ -1003,22 +1008,7 @@ impl Studio {
                 let frame = (|| {
                     let _guard = viewport_gate(&gate, &worker_cancel)?;
                     let (width, height) = size;
-                    let pixels = if worker_doc.transparent_background {
-                        ViewportPixels::TransparentRgba(render_scene_rgba(
-                            &worker_doc,
-                            width,
-                            height,
-                            &worker_cancel,
-                        )?)
-                    } else {
-                        ViewportPixels::OpaqueRgb(render_scene_rgb_at(
-                            &worker_doc,
-                            time,
-                            width,
-                            height,
-                            &worker_cancel,
-                        )?)
-                    };
+                    let pixels = render_viewport_pixels(&worker_doc, time, size, &worker_cancel)?;
                     let projected_joint = joint.and_then(|target| {
                         project_rig_joint_axes(
                             &worker_doc,
@@ -1141,11 +1131,13 @@ impl Studio {
             .scenes3d
             .iter()
             .any(|(id, scene)| *id != edit.before.id && !scene.mesh_materials.is_empty());
-        let other_transparent = self
+        let other_alpha_version = self
             .cut
             .scenes3d
             .iter()
-            .any(|(id, doc)| *id != edit.before.id && doc.transparent_background);
+            .filter(|(id, _)| **id != edit.before.id)
+            .filter_map(|(_, doc)| scene_alpha_version(doc))
+            .max();
         let importing = self.scene22.mesh_busy();
         let import_cancelled = self
             .scene22
@@ -1165,7 +1157,7 @@ impl Studio {
             .show(ctx, |ui| {
                 ui.set_width(width);
                 let edit = self.scene22.edit.as_mut().expect("shown scene");
-                // Only the new static alpha workflow follows live property edits.
+                // Only the alpha workflow follows live property edits.
                 // The old opaque and animated editor keeps its original refresh policy.
                 let alpha_before = edit.draft.transparent_background;
                 // No SceneDocument/Arc-map allocation on idle or pointer hover.
@@ -1191,7 +1183,7 @@ impl Studio {
                     other_rotations,
                     project_has_materials,
                     other_materials,
-                    other_transparent,
+                    other_alpha_version,
                     importing,
                     import_cancelled,
                     height,
@@ -1452,10 +1444,7 @@ impl Studio {
         };
         if !can_import_mesh(&edit.draft) {
             if let Some(edit) = &mut self.scene22.edit {
-                edit.mesh_status = Some((
-                    "В сцене исчерпан лимит объектов или встроенных сеток.".into(),
-                    true,
-                ));
+                edit.mesh_status = Some((mesh_import_refusal(&edit.draft).into(), true));
             }
             return;
         }
@@ -1618,7 +1607,17 @@ impl Studio {
 }
 
 fn can_import_mesh(doc: &SceneDocument) -> bool {
-    doc.objects.len() < 16 && doc.mesh_assets.len() < MAX_SCENE_MESHES
+    !doc.has_animated_transparent_background()
+        && doc.objects.len() < 16
+        && doc.mesh_assets.len() < MAX_SCENE_MESHES
+}
+
+fn mesh_import_refusal(doc: &SceneDocument) -> &'static str {
+    if doc.has_animated_transparent_background() {
+        "Чтобы импортировать GLB, выключите прозрачный фон анимированной сцены."
+    } else {
+        "В сцене исчерпан лимит объектов или встроенных сеток."
+    }
 }
 
 fn mesh_object_name(path: &Path) -> String {
@@ -1708,11 +1707,20 @@ fn with_imported_glb(
     asset: ImportedSceneGlb,
     name: &str,
 ) -> Result<(SceneDocument, u64, ImportedDetails)> {
+    anyhow::ensure!(
+        !doc.has_animated_transparent_background(),
+        "{}",
+        mesh_import_refusal(doc)
+    );
     let ImportedSceneGlb {
         mesh,
         rig,
         material,
     } = asset;
+    anyhow::ensure!(
+        !doc.transparent_background || rig.is_none(),
+        "Чтобы добавить GLB со скелетом, выключите прозрачный фон."
+    );
     let vertices = mesh.positions.len();
     let triangles = mesh.triangles.len();
     let rig_details = rig.as_ref().map(RigDetails::from_rig);
@@ -1739,6 +1747,35 @@ fn with_imported_glb(
     );
     candidate.validate()?;
     Ok((candidate, object, details))
+}
+
+fn scene_alpha_version(doc: &SceneDocument) -> Option<u32> {
+    if doc.has_animated_transparent_background() {
+        Some(60)
+    } else {
+        doc.transparent_background.then_some(59)
+    }
+}
+
+fn render_viewport_pixels(
+    doc: &SceneDocument,
+    time: SceneTime,
+    (width, height): (u32, u32),
+    cancel: &AtomicBool,
+) -> Result<ViewportPixels> {
+    if doc.has_animated_transparent_background() {
+        Ok(ViewportPixels::TransparentRgba(render_scene_rgba_at(
+            doc, time, width, height, cancel,
+        )?))
+    } else if doc.transparent_background {
+        Ok(ViewportPixels::TransparentRgba(render_scene_rgba(
+            doc, width, height, cancel,
+        )?))
+    } else {
+        Ok(ViewportPixels::OpaqueRgb(render_scene_rgb_at(
+            doc, time, width, height, cancel,
+        )?))
+    }
 }
 
 /// The same camera aspect as the current project, rounded to the closest
@@ -1796,7 +1833,7 @@ fn form(
     other_rotations: bool,
     project_has_materials: bool,
     other_materials: bool,
-    other_transparent: bool,
+    other_alpha_version: Option<u32>,
     importing: bool,
     import_cancelled: bool,
     height: f32,
@@ -1804,7 +1841,7 @@ fn form(
 ) -> Option<Action> {
     let mut action = None;
     let dirty = edit.dirty();
-    let saves_transparency = other_transparent || edit.draft.transparent_background;
+    let alpha_version = other_alpha_version.max(scene_alpha_version(&edit.draft));
     let saves_rotations = other_rotations || !edit.draft.mesh_rig_rotations.is_empty();
     let saves_materials = other_materials || !edit.draft.mesh_materials.is_empty();
     let new_material = edit
@@ -1820,8 +1857,13 @@ fn form(
                 .color(design::TEXT),
         );
         ui.label(Rich::new("S1 / CPU").small().strong().color(TINT));
-        if saves_transparency {
-            ui.label(Rich::new("Формат v59").small().strong().color(design::MINT));
+        if let Some(version) = alpha_version {
+            ui.label(
+                Rich::new(format!("Формат v{version}"))
+                    .small()
+                    .strong()
+                    .color(design::MINT),
+            );
         } else if saves_materials {
             ui.label(Rich::new("Формат v24").small().strong().color(design::MINT));
         }
@@ -1863,7 +1905,11 @@ fn form(
         });
         if ui.add_enabled(!importing && can_import_mesh(&edit.draft), egui::Button::new("Импорт GLB…"))
             .on_hover_text(format!("Ctrl+Shift+G · локальный GLB до 4 МиБ; для статической сетки {MAX_MESH_VERTICES} вершин и {MAX_MESH_TRIANGLES} треугольников. Скелет: одна сетка, один skin, до 16 костей. Текстура: встроенный RGB PNG до {MAX_MATERIAL_DIM}×{MAX_MATERIAL_DIM}, ближайший пиксель без повторения."))
-            .on_disabled_hover_text("Импорт уже идёт или в сцене исчерпан лимит объектов или сеток.")
+            .on_disabled_hover_text(if importing {
+                "Импорт уже идёт."
+            } else {
+                mesh_import_refusal(&edit.draft)
+            })
             .clicked()
         {
             action = Some(Action::PickMesh);
@@ -1885,8 +1931,8 @@ fn form(
         .keys()
         .any(|id| !edit.before.mesh_assets.contains_key(id))
     {
-        let version = if saves_transparency {
-            59
+        let version = if let Some(version) = alpha_version {
+            version
         } else if saves_materials {
             24
         } else if saves_rotations {
@@ -1918,15 +1964,15 @@ fn form(
             .strong()
             .color(design::TITLE),
         );
-        if new_material && !project_has_materials && !saves_transparency {
+        if new_material && !project_has_materials && alpha_version.is_none() {
             weak(ui, "Формат v24 сохраняет текстуру вместе с ключами костей. Старые Kadrs не откроют файл. После сохранения GLB и PNG не нужны.");
         } else {
             weak(ui, format!("Старые версии Kadrs не откроют файл v{version}. После применения и сохранения исходный GLB не требуется."));
         }
     }
     if !edit.draft.mesh_rig_rotations.is_empty() && edit.before.mesh_rig_rotations.is_empty() {
-        let warning = if saves_transparency {
-            "Ключи вращения в черновике · проект сохраняется в v59 из-за прозрачной сцены."
+        let warning = if alpha_version.is_some() {
+            "Ключи вращения в черновике. Формат проекта указан выше."
         } else if saves_materials {
             "Ключи вращения в черновике · формат v24 из-за встроенных текстур."
         } else if project_has_rotations {
@@ -1936,8 +1982,8 @@ fn form(
         };
         ui.label(Rich::new(warning).small().strong().color(design::TITLE));
     } else if !edit.draft.mesh_rig_offsets.is_empty() && edit.before.mesh_rig_offsets.is_empty() {
-        let warning = if saves_transparency {
-            "Ключи смещения в черновике · проект сохраняется в v59 из-за прозрачной сцены."
+        let warning = if alpha_version.is_some() {
+            "Ключи смещения в черновике. Формат проекта указан выше."
         } else if saves_materials {
             "Ключи смещения в черновике · формат v24 из-за встроенных текстур."
         } else if saves_rotations {
@@ -1952,8 +1998,8 @@ fn form(
     if project_has_rotations && !saves_rotations {
         weak(
             ui,
-            if saves_transparency {
-                "Последний ключ вращения удалён в черновике. Прозрачная сцена сохраняет формат v59."
+            if alpha_version.is_some() {
+                "Последний ключ вращения удалён в черновике. Формат проекта указан выше."
             } else if saves_materials {
                 "Последний ключ вращения удалён в черновике. Формат v24 сохраняется из-за встроенных текстур."
             } else {
@@ -2435,7 +2481,7 @@ fn scene_background_option(ui: &mut egui::Ui, edit: &mut Session) -> egui::Respo
         )
         .on_hover_text("Только фон камеры. Объекты, включая плоскость, остаются непрозрачными.")
         .on_disabled_hover_text(
-            "Только статичные сцены без ключей камеры и объектов и без скелета.",
+            "Без скелета. В анимированной сцене поддерживаются только примитивы без GLB.",
         );
     if response.changed() {
         if let Err(error) = edit.set_transparent_background(transparent) {
@@ -2476,11 +2522,14 @@ fn properties(ui: &mut egui::Ui, edit: &mut Session) -> Option<Action> {
     scene_background_option(ui, edit);
     if edit.draft.transparent_background {
         weak(ui, "Объекты остаются непрозрачными. Шахматка — только здесь; в Program видны нижние дорожки.");
+        if !edit.draft.supports_animated_transparent_background() {
+            weak(
+                ui,
+                "С GLB прозрачность поддерживается только без ключей и скелета.",
+            );
+        }
     } else if !edit.draft.supports_transparent_background() {
-        weak(
-            ui,
-            "Прозрачный фон недоступен: в сцене есть ключи или скелет.",
-        );
+        weak(ui, "Прозрачный фон недоступен: скелет или анимация с GLB.");
     }
     if min_duration > 1 {
         weak(
@@ -2520,8 +2569,14 @@ fn properties(ui: &mut egui::Ui, edit: &mut Session) -> Option<Action> {
         }
     });
     match edit.panel {
-        Panel::Keys if edit.draft.transparent_background => {
-            weak(ui, "Чтобы редактировать ключи, выключите прозрачный фон.");
+        Panel::Keys
+            if edit.draft.transparent_background
+                && !edit.draft.supports_animated_transparent_background() =>
+        {
+            weak(
+                ui,
+                "Чтобы добавить ключи в сцену с GLB, выключите прозрачный фон.",
+            );
         }
         Panel::Keys => return keys_form(ui, edit),
         Panel::Bones => bones_form(ui, edit),
@@ -3746,9 +3801,11 @@ mod tests {
             value: keyed.camera,
         });
         let mut edit = Session::new(keyed.clone(), 150, SceneTime::at_ms(0));
-        assert!(edit.set_transparent_background(true).is_err());
-        assert_eq!(edit.draft, keyed);
-        assert!(!edit.refresh);
+        assert!(edit.set_transparent_background(true)?);
+        assert_eq!(scene_alpha_version(&edit.draft), Some(60));
+        assert_eq!(edit.draft.animation, keyed.animation);
+        assert_eq!(edit.before, keyed);
+        assert!(edit.refresh);
 
         let mut asset = imported_triangle(900_000);
         asset.rig.as_mut().expect("rig").animation.clear();
@@ -3764,9 +3821,12 @@ mod tests {
     #[test]
     fn real_scene_checkbox_can_opt_out_after_key_attempt_without_committing_the_draft() -> Result<()>
     {
-        let baseline = SceneDocument::default();
+        let mut asset = imported_triangle(900_000);
+        asset.rig = None;
+        let (baseline, _, _) = with_imported_glb(&SceneDocument::default(), asset, "Static mesh")?;
         let mut edit = Session::new(baseline.clone(), 0, SceneTime::at_ms(0));
         edit.set_transparent_background(true)?;
+        assert_eq!(scene_alpha_version(&edit.draft), Some(59));
         edit.key_draft = Some(KeyDraft {
             target: KeyTarget::Camera,
             old_ms: None,
@@ -3814,6 +3874,72 @@ mod tests {
         assert_eq!(edit.before, baseline);
         assert_eq!(edit.draft, baseline);
         assert!(edit.refresh && !edit.dirty());
+        edit.store_key()?;
+        assert_eq!(edit.draft.animation.camera.len(), 1);
+        assert!(!edit.draft.transparent_background);
+        assert!(edit.set_transparent_background(true).is_err());
+        assert!(!edit.draft.transparent_background);
+        Ok(())
+    }
+
+    #[test]
+    fn primitive_key_authoring_switches_v59_to_v60_and_samples_the_exact_cursor() -> Result<()> {
+        let mut doc = SceneDocument::default();
+        doc.objects
+            .retain(|object| object.primitive == ScenePrimitive::Cube);
+        doc.camera.position = [0.0, 0.0, 4.0];
+        doc.camera.target = [0.0, 0.0, 0.0];
+        doc.camera.fov_y_degrees = 60.0;
+        let object = &mut doc.objects[0];
+        object.transform = SceneTransform {
+            translation: [-0.75, 0.0, 0.0],
+            ..SceneTransform::default()
+        };
+        let id = object.id;
+        let left = object.transform;
+        let right = SceneTransform {
+            translation: [0.75, 0.0, 0.0],
+            ..left
+        };
+        doc.validate()?;
+        let mut edit = Session::new(doc.clone(), 250, SceneTime::at_ms(0));
+        edit.set_transparent_background(true)?;
+        assert_eq!(scene_alpha_version(&edit.draft), Some(59));
+        for (ms, pose) in [(0, left), (1000, right)] {
+            edit.key_draft = Some(KeyDraft {
+                target: KeyTarget::Object(id),
+                old_ms: None,
+                ms,
+                pose: Pose::Object(pose),
+            });
+            edit.store_key()?;
+            assert_eq!(edit.time, SceneTime::at_ms(ms));
+            assert_eq!(scene_alpha_version(&edit.draft), Some(60));
+        }
+        assert_eq!(edit.before, doc);
+        assert!(edit.draft.transparent_background && !can_import_mesh(&edit.draft));
+        assert!(with_imported_glb(&edit.draft, imported_triangle(900_000), "Refused").is_err());
+        let cancel = AtomicBool::new(false);
+        let size = (64, 40);
+        let start = render_viewport_pixels(&edit.draft, SceneTime::at_ms(0), size, &cancel)?;
+        let end = render_viewport_pixels(&edit.draft, SceneTime::at_ms(1000), size, &cancel)?;
+        let (ViewportPixels::TransparentRgba(start), ViewportPixels::TransparentRgba(end)) =
+            (start, end)
+        else {
+            panic!("expected animated viewport RGBA")
+        };
+        assert_eq!(start.len(), 64 * 40 * 4);
+        let coverage = |p: &[u8], x: usize, y: usize| p[(y * 64 + x) * 4 + 3];
+        assert_eq!(
+            [coverage(&start, 24, 20), coverage(&start, 39, 20)],
+            [255, 0]
+        );
+        assert_eq!([coverage(&end, 24, 20), coverage(&end, 39, 20)], [0, 255]);
+        edit.drop_key()?;
+        edit.pick_key(0);
+        edit.drop_key()?;
+        assert!(edit.draft.animation.is_empty());
+        assert_eq!(scene_alpha_version(&edit.draft), Some(59));
         Ok(())
     }
 

@@ -103,7 +103,7 @@ fn transparent_wire_requires_version_59_and_a_strict_bool_even_unplaced() -> Res
     );
     assert!(cut.scene_clips.is_empty());
     assert_eq!(save(&Timeline::load(&p)?, &p)?.0, raw);
-    for version in [1, 10, 15, 16, 17, 24, 57, 58] {
+    for version in [1, 10, 15, 16, 17, 24, 57, 58, 60] {
         let mut malformed = wire.clone();
         malformed["version"] = json!(version);
         forged_rejected(&invalid, &malformed)?;
@@ -181,7 +181,8 @@ fn minimal_skin() -> (SceneMesh, SceneRig) {
 }
 
 #[test]
-fn authored_inert_keys_and_uninstanced_rigs_are_atomic_refusals() -> Result<()> {
+fn opaque_keys_still_coexist_with_separate_static_alpha_but_dormant_rigs_refuse_alpha() -> Result<()>
+{
     let dir = tempfile::tempdir()?;
     let p = dir.path().join("Mixed scenes.kadrs");
     let mut cut = Timeline::default();
@@ -205,16 +206,19 @@ fn authored_inert_keys_and_uninstanced_rigs_are_atomic_refusals() -> Result<()> 
     let (_, instance) = rigged.insert_skin(mesh.clone(), rig.clone(), "Dormant static rig")?;
     rigged.objects.retain(|object| object.id != instance);
     assert!(!rigged.has_temporal_content());
-    for opaque in [camera, transform, rigged] {
+    for (opaque, expected_alpha) in [(camera, true), (transform, true), (rigged, false)] {
         opaque.validate()?;
-        assert!(!opaque.supports_transparent_background());
-        let mut scene = opaque.clone();
-        scene.transparent_background = true;
-        assert!(scene.validate().is_err());
-        assert!(evaluate_scene(&scene, SceneTime::at_ms(0)).is_err());
-        let before = serde_json::to_vec(&cut)?;
-        assert!(cut.update_scene_3d(id, scene).is_err());
-        assert_eq!(serde_json::to_vec(&cut)?, before);
+        assert_eq!(opaque.supports_transparent_background(), expected_alpha);
+        assert!(!opaque.has_animated_transparent_background());
+        if !expected_alpha {
+            let mut scene = opaque.clone();
+            scene.transparent_background = true;
+            assert!(scene.validate().is_err());
+            assert!(evaluate_scene(&scene, SceneTime::at_ms(0)).is_err());
+            let before = serde_json::to_vec(&cut)?;
+            assert!(cut.update_scene_3d(id, scene).is_err());
+            assert_eq!(serde_json::to_vec(&cut)?, before);
+        }
         let mut independent = cut.clone();
         independent.update_scene_3d(id, opaque)?;
         let alpha = independent.new_scene_3d("Separate valid transparent scene".into())?;
@@ -384,7 +388,28 @@ fn lower_bindings_hold_their_exact_version_and_keep_their_no_s1_scope() -> Resul
         let (raw, mut later) = save(&cut, &path59)?;
         assert_eq!(later["version"], 59);
         assert_eq!(save(&Timeline::load(&path59)?, &path59)?.0, raw);
+        let static_draft = cut.scenes3d[&id].clone();
+        let mut animated_draft = static_draft.clone();
+        animated_draft.animation.camera.push(SceneCameraKey {
+            ms: 0,
+            value: animated_draft.camera,
+        });
+        cut.update_scene_3d(id, animated_draft)?;
+        let path60 = dir.path().join(format!("Animated over {legacy}.kadrs"));
+        let (raw60, mut later60) = save(&cut, &path60)?;
+        assert_eq!(later60["version"], 60);
+        assert_eq!(save(&Timeline::load(&path60)?, &path60)?.0, raw60);
+        let committed60 = serde_json::to_vec(&cut)?;
+        assert!(cut.add_scene_clip(id, 500, 0, 500).is_err());
+        assert_eq!(serde_json::to_vec(&cut)?, committed60);
+        later60["version"] = json!(59);
+        forged_rejected(&invalid, &later60)?;
         if legacy == 58 {
+            later60["version"] = json!(60);
+            later60["timeline"]["impact_x_displacement"] = original_x.clone();
+            later60["timeline"]["impact_pulses"] = pulse.clone();
+            forged_rejected(&invalid, &later60)?;
+
             later["timeline"]["impact_x_displacement"] = original_x.clone();
             later["timeline"]["impact_pulses"] = pulse.clone();
             forged_rejected(&invalid, &later)?; // Both together remain forbidden.

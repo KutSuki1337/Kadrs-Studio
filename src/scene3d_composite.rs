@@ -24,6 +24,8 @@ const MAX_STATIC_PAYLOAD_BYTES: u128 = 96_000_000;
 const MAX_ACTIVE_PIXEL_FRAMES: u128 = 1_000_000_000;
 const MAX_MOTION_ACTIVE: u128 = 240_000_000;
 const MAX_MOTION_WINDOW: u128 = 360_000_000;
+// Same 1,080,000,000-byte window as legacy RGB, including any gaps.
+const MAX_RGBA_MOTION_WINDOW: u128 = 270_000_000;
 // Additional mesh-specific estimate, independent of the existing pixel/pipe caps.
 const MAX_MESH_JOB_WORK: u128 = 1_000_000_000;
 
@@ -123,11 +125,10 @@ impl Plan {
                 "S1 exceeds the one billion active pixel-frame budget; shorten the S1 clips or lower the output canvas/FPS"
             );
             let temporal = doc.has_temporal_content();
-            // Validated scene documents already refuse animated or rigged
-            // transparency. The motion pipe must never silently discard A.
+            // The motion pipe must never silently discard a requested A.
             ensure!(
                 !doc.transparent_background || doc.supports_transparent_background(),
-                "Прозрачный фон S1 доступен только для статичной сцены без скелета"
+                "Прозрачный фон S1 требует статичной сцены без скелета или анимации только базовых фигур"
             );
             if !raster_slots.contains_key(&doc.id) || temporal {
                 let evaluated_frames = if temporal { end - start } else { 1 };
@@ -169,10 +170,16 @@ impl Plan {
                     motion_pixel_frames <= MAX_MOTION_ACTIVE,
                     "Animated S1 exceeds 240 million active pixel-frames; shorten the animated spans or lower output canvas/FPS"
                 );
+                let straight_alpha = doc.has_animated_transparent_background();
+                ensure!(
+                    !doc.transparent_background || straight_alpha,
+                    "Для анимированного прозрачного S1 нужны ключи базовых фигур или камеры"
+                );
                 plan.motion.push(MotionSpan {
                     clip: *clip,
                     start,
                     end,
+                    straight_alpha,
                 });
                 continue;
             }
@@ -210,10 +217,18 @@ impl Plan {
             });
         }
         if let (Some(first), Some(last)) = (plan.motion.first(), plan.motion.last()) {
-            ensure!(
-                area * u128::from(last.end - first.start) <= MAX_MOTION_WINDOW,
-                "Animated S1 spans exceed the 360 million pixel-frame pipe window; bring the animated clips closer, shorten them, or lower output canvas/FPS"
-            );
+            let window = area * u128::from(last.end - first.start);
+            if plan.motion.iter().any(|span| span.straight_alpha) {
+                ensure!(
+                    window <= MAX_RGBA_MOTION_WINDOW,
+                    "Окно анимированных S1 с прозрачностью превышает 270 млн пиксель-кадров RGBA; сблизьте клипы или уменьшите холст либо частоту кадров"
+                );
+            } else {
+                ensure!(
+                    window <= MAX_MOTION_WINDOW,
+                    "Animated S1 spans exceed the 360 million pixel-frame pipe window; bring the animated clips closer, shorten them, or lower output canvas/FPS"
+                );
+            }
         }
         Ok(plan)
     }

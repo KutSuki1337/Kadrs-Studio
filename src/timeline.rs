@@ -70,7 +70,8 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 
-pub(crate) const PROJECT_VERSION: u32 = TRANSPARENT_SCENE_VERSION;
+pub(crate) const PROJECT_VERSION: u32 = ANIMATED_TRANSPARENT_SCENE_VERSION;
+const ANIMATED_TRANSPARENT_SCENE_VERSION: u32 = 60;
 const TRANSPARENT_SCENE_VERSION: u32 = 59;
 const MOTION_STABILIZE_VERSION: u32 = 58;
 const MOTION_STABILIZE_LOCATION_ERROR: &str =
@@ -5205,7 +5206,9 @@ impl Timeline {
     /// Keep vanilla saves readable by Kadrs 0.12/0.13; older applications
     /// refuse variant data they cannot correctly render rather than drop it.
     pub(crate) fn project_schema_version(&self) -> u32 {
-        if self.has_transparent_scene_background() {
+        if self.has_animated_transparent_scene_background() {
+            ANIMATED_TRANSPARENT_SCENE_VERSION
+        } else if self.has_transparent_scene_background() {
             TRANSPARENT_SCENE_VERSION
         } else if self.motion_stabilize.is_some() {
             MOTION_STABILIZE_VERSION
@@ -5370,6 +5373,12 @@ impl Timeline {
     /// The authored flag requires the new format even before S1 placement.
     fn has_transparent_scene_background(&self) -> bool {
         self.scenes3d.values().any(|scene| scene.transparent_background)
+    }
+
+    fn has_animated_transparent_scene_background(&self) -> bool {
+        self.scenes3d
+            .values()
+            .any(SceneDocument::has_animated_transparent_background)
     }
 
     fn has_scene_animation(&self) -> bool {
@@ -7193,13 +7202,22 @@ impl Timeline {
 
     pub(crate) fn check_timeline_schema(&self, version: u32) -> Result<()> {
         ensure!(
-            (version == TRANSPARENT_SCENE_VERSION) == self.has_transparent_scene_background(),
-            "Для прозрачного фона 3D-сцены нужна версия проекта {TRANSPARENT_SCENE_VERSION}; эта версия требует хотя бы одну такую сцену"
+            (version == ANIMATED_TRANSPARENT_SCENE_VERSION)
+                == self.has_animated_transparent_scene_background(),
+            "Для прозрачного фона с ключами 3D-сцены нужна версия проекта {ANIMATED_TRANSPARENT_SCENE_VERSION}; эта версия требует хотя бы одну такую сцену"
         );
-        if version == TRANSPARENT_SCENE_VERSION {
-            // v59 can carry one previously valid lower binding along with
-            // an unplaced scene, but keeps normal scope validation. It does
-            // not combine these mutually exclusive picture effects.
+        let transparent_envelope = matches!(
+            version,
+            TRANSPARENT_SCENE_VERSION | ANIMATED_TRANSPARENT_SCENE_VERSION
+        );
+        ensure!(
+            transparent_envelope == self.has_transparent_scene_background(),
+            "Для статичного прозрачного фона 3D-сцены нужна версия проекта {TRANSPARENT_SCENE_VERSION}; эта версия требует хотя бы одну такую сцену"
+        );
+        if transparent_envelope {
+            // v59 and v60 can carry one previously valid lower binding along
+            // with an unplaced scene, but keep normal scope validation. They
+            // do not combine these mutually exclusive picture effects.
             ensure!(
                 self.motion_stabilize.is_none() || self.impact_x_displacement.is_none(),
                 "Стабилизацию и смещение X Impact нельзя совмещать"
