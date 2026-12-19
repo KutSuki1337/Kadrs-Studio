@@ -2,6 +2,7 @@ use super::*;
 use kadrs::motion_dna::{
     self, MotionBinding, MotionProfile, MotionQuality, MotionSample, MotionSourceClock,
 };
+use kadrs::motion_dna_aspect::{fit_xy_factors, fit_xy_to_canvas};
 use kadrs::motion_dna_roi::{self, SubjectRoi, SubjectRoiAnchor};
 use kadrs::timeline::MAX_MOTION_BINDINGS;
 use kadrs::transform::{TransformFx, MAX_ROTATION_DEG, MAX_SCALE, MIN_SCALE};
@@ -44,6 +45,10 @@ enum AnalysisMode {
     SubjectRoi,
 }
 impl AnalysisMode {
+    fn can_fit_aspect(self) -> bool {
+        matches!(self, Self::Similarity | Self::Background)
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Translation => "Смещение XY",
@@ -113,6 +118,7 @@ pub(super) struct MotionDnaUi {
     // Session-local attribution of this working result, never serialized and
     // never taken from the selector after the analysis has completed.
     analyzed: Option<AnalysisOrigin>,
+    aspect: AspectDraft,
     analysis_mode: AnalysisMode,
     curve: CurveView,
     point: usize,
@@ -129,7 +135,7 @@ struct AnalysisOrigin {
     source: PathBuf,
     mode: AnalysisMode,
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct AnalysisRequest {
     origin: AnalysisOrigin,
     start_ms: u64,
@@ -140,6 +146,186 @@ struct AnalysisTask {
     subject: Option<SubjectWork>,
     cancel: Arc<AtomicBool>,
     rx: mpsc::Receiver<Result<AnalysisOutput>>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct AspectReceipt {
+    request: AnalysisRequest,
+    extent: [u32; 2],
+    witness: AspectSourceStamp,
+}
+
+// Best-effort named file metadata, not a byte hash or an open-file lease.
+// Only the measurement worker and an explicit fitted write touch the path.
+#[derive(Clone, PartialEq, Eq)]
+struct AspectSourceStamp {
+    bytes: u64,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    identity_and_ctime: (u64, u64, i64, i64),
+    #[cfg(windows)]
+    creation: u64,
+}
+
+impl AspectSourceStamp {
+    fn read(path: &Path) -> Result<Self> {
+        let meta =
+            std::fs::symlink_metadata(path).context("Не удалось проверить исходник Motion DNA")?;
+        anyhow::ensure!(
+            meta.is_file() && meta.len() > 0,
+            "Для пропорций XY нужен обычный непустой файл."
+        );
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        #[cfg(windows)]
+        use std::os::windows::fs::MetadataExt;
+        #[cfg(windows)]
+        anyhow::ensure!(
+            meta.file_attributes() & 0x0400 == 0,
+            "Для пропорций XY не поддерживается файловая ссылка."
+        );
+        Ok(Self {
+            bytes: meta.len(),
+            modified: meta.modified()?,
+            #[cfg(unix)]
+            identity_and_ctime: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+            #[cfg(windows)]
+            creation: meta.creation_time(),
+        })
+    }
+
+    fn revalidate(&self, path: &Path) -> Result<()> {
+        anyhow::ensure!(&Self::read(path)? == self, "Исходник Motion DNA изменился после замера. Измерьте повторно или явно используйте исходную кривую.");
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct AspectRaster {
+    extent: [u32; 2],
+    witness: Option<AspectSourceStamp>,
+}
+
+fn measure_aspect(
+    path: &Path,
+    analyze: impl FnOnce() -> Result<(MotionProfile, [u32; 2])>,
+) -> Result<AnalysisOutput> {
+    let before = AspectSourceStamp::read(path).ok();
+    let (profile, extent) = analyze()?;
+    let after = AspectSourceStamp::read(path).ok();
+    let witness = match (before, after) {
+        (Some(before), Some(after)) => {
+            anyhow::ensure!(
+                before == after,
+                "Исходник Motion DNA изменился во время замера."
+            );
+            Some(before)
+        }
+        _ => None, // Keep legacy raw motion when no metadata is available.
+    };
+    Ok(AnalysisOutput::Profile(
+        profile,
+        Some(AspectRaster { extent, witness }),
+    ))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AspectChoice {
+    canvas: [u32; 2],
+    target: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+struct AspectContext<'a> {
+    source: Option<&'a Path>,
+    range: (u64, u64),
+    mode: AnalysisMode,
+    choice: AspectChoice,
+}
+
+#[derive(Default)]
+struct AspectDraft {
+    receipt: Option<AspectReceipt>,
+    active: Option<AspectChoice>,
+    reset_notice: bool,
+}
+
+impl AspectDraft {
+    fn eligibility(
+        &self,
+        context: AspectContext<'_>,
+        profile: &MotionProfile,
+    ) -> Option<([u32; 2], [f64; 2])> {
+        let receipt = self.receipt.as_ref()?;
+        let request = &receipt.request;
+        if !request.origin.mode.can_fit_aspect()
+            || request.origin.mode != context.mode
+            || (request.start_ms, request.duration_ms) != context.range
+            || context.source != Some(request.origin.source.as_path())
+            || source_clock(profile).is_none()
+            || !profile.has_measurement()
+            || !profile.similarity.as_ref()?.translation_enabled
+            || !profile
+                .samples
+                .iter()
+                .any(|sample| sample.x != 0.0 || sample.y != 0.0)
+        {
+            return None;
+        }
+        let factors = fit_xy_factors(receipt.extent, context.choice.canvas).ok()?;
+        Some((receipt.extent, factors))
+    }
+
+    fn retire_if_stale(&mut self, choice: AspectChoice, enabled: bool) {
+        if self
+            .active
+            .is_some_and(|active| active != choice || !enabled)
+        {
+            self.active = None;
+            self.reset_notice = true;
+        }
+    }
+
+    fn set_active(&mut self, choice: AspectChoice, active: bool) {
+        self.active = active.then_some(choice);
+        self.reset_notice = false;
+    }
+
+    fn require_explicit_choice(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self.reset_notice,
+            "Выберите «Использовать исходную кривую» или заново включите сохранение пропорций XY."
+        );
+        Ok(())
+    }
+
+    fn profile_to_write(
+        &mut self,
+        raw: &MotionProfile,
+        context: AspectContext<'_>,
+    ) -> Result<MotionProfile> {
+        self.require_explicit_choice()?;
+        let Some(active) = self.active else {
+            return Ok(raw.clone());
+        };
+        let (extent, _) = self
+            .eligibility(context, raw)
+            .filter(|_| active == context.choice)
+            .context(
+                "Образец, участок, слой или холст изменились. Проверьте пропорции XY заново.",
+            )?;
+        let source = self
+            .receipt
+            .as_ref()
+            .context("Нет подтверждения исходника Motion DNA.")?;
+        if let Err(error) = source.witness.revalidate(&source.request.origin.source) {
+            self.receipt = None;
+            self.active = None;
+            self.reset_notice = true;
+            return Err(error);
+        }
+        fit_xy_to_canvas(raw, extent, active.canvas)
+    }
 }
 
 enum SubjectDraft {
@@ -163,7 +349,7 @@ impl SubjectWork {
 }
 
 enum AnalysisOutput {
-    Profile(MotionProfile),
+    Profile(MotionProfile, Option<AspectRaster>),
     Anchor(SubjectRoiAnchor),
 }
 
@@ -232,6 +418,7 @@ impl MotionDnaUi {
         self.working = self.observed.clone();
         self.reusable = false;
         self.analyzed = None;
+        self.aspect = AspectDraft::default();
         self.subject_draft = None;
         self.curve = CurveView::XY;
         self.point = 0;
@@ -270,8 +457,23 @@ impl MotionDnaUi {
         self.reusable = true;
         self.subject_draft = None;
         self.analyzed = origin;
+        self.aspect = AspectDraft::default();
         self.curve = CurveView::XY;
         self.point = 0;
+    }
+
+    fn aspect_context<'a>(
+        &self,
+        reference: Option<&'a Media>,
+        canvas: [u32; 2],
+        target: Option<u64>,
+    ) -> AspectContext<'a> {
+        AspectContext {
+            source: reference.map(|media| media.path.as_path()),
+            range: (self.start_ms, self.duration_ms),
+            mode: self.analysis_mode,
+            choice: AspectChoice { canvas, target },
+        }
     }
 
     fn sync_subject(
@@ -357,7 +559,7 @@ impl MotionDnaUi {
                     self.subject.install(ctx, &ticket, anchor)?;
                     self.message("Загружен первый кадр образца. Выделите область мышью.");
                 }
-                (SubjectWork::Measure(receipt), AnalysisOutput::Profile(profile)) => {
+                (SubjectWork::Measure(receipt), AnalysisOutput::Profile(profile, None)) => {
                     receipt.revalidate()?;
                     let clock = source_clock(&profile)
                         .context("В результате нет подтверждённых исходных PTS")?;
@@ -398,10 +600,10 @@ impl MotionDnaUi {
         request: AnalysisRequest,
         current_reference: Option<&Path>,
         canceled: bool,
-        result: Result<MotionProfile>,
+        result: Result<(MotionProfile, Option<AspectRaster>)>,
     ) {
         let AnalysisRequest {
-            origin,
+            ref origin,
             start_ms,
             duration_ms,
         } = request;
@@ -418,17 +620,34 @@ impl MotionDnaUi {
         }
 
         let mode = origin.mode;
-        let result = result.and_then(|profile| {
-            anyhow::ensure!(
-                mode != AnalysisMode::Background || source_clock(&profile).is_some(),
-                "В результате нет подтверждённых исходных PTS."
-            );
-            Ok(profile)
+        let result = result.and_then(|(profile, raster)| {
+            let receipt = if mode.can_fit_aspect() {
+                anyhow::ensure!(
+                    source_clock(&profile).is_some(),
+                    "В результате нет подтверждённых исходных PTS."
+                );
+                let AspectRaster { extent, witness } =
+                    raster.context("В результате нет размера фактического растра анализа.")?;
+                fit_xy_factors(extent, [1, 1])?;
+                witness.map(|witness| AspectReceipt {
+                    request: request.clone(),
+                    extent,
+                    witness,
+                })
+            } else {
+                anyhow::ensure!(
+                    raster.is_none(),
+                    "Размер растра не относится к этому режиму."
+                );
+                None
+            };
+            Ok((profile, receipt))
         });
         match result {
-            Ok(profile) => {
+            Ok((profile, receipt)) => {
                 let measured = measured_points(&profile);
-                self.use_profile(profile, Some(origin));
+                self.use_profile(profile, Some(request.origin));
+                self.aspect.receipt = receipt;
                 if measured == 0 {
                     self.message("Мало надёжных данных. Профиль можно посмотреть или сохранить, но не применить. Попробуйте более фактурный участок без склейки.");
                 } else {
@@ -537,7 +756,7 @@ impl Studio {
                 .finish_subject(ctx, request.origin, work, canceled, result);
         } else {
             let result = result.and_then(|output| match output {
-                AnalysisOutput::Profile(profile) => Ok(profile),
+                AnalysisOutput::Profile(profile, extent) => Ok((profile, extent)),
                 AnalysisOutput::Anchor(_) => anyhow::bail!("Ожидался профиль движения"),
             });
             self.motion12.complete_analysis(
@@ -580,6 +799,7 @@ impl Studio {
         let mut action = None;
         let export_active = self.progress.is_some();
         let bind_limit = self.cut.motion_bindings.len() >= MAX_MOTION_BINDINGS;
+        let canvas = [self.cut.base.width, self.cut.base.height];
         egui::Window::new("Motion DNA")
             .id(egui::Id::new("studio-motion-dna"))
             .open(&mut open)
@@ -597,6 +817,7 @@ impl Studio {
                     project.as_deref(),
                     export_active,
                     bind_limit,
+                    canvas,
                 );
             });
         if !open {
@@ -705,7 +926,7 @@ impl Studio {
                                         &worker_cancel,
                                     )?;
                                     receipt.revalidate()?;
-                                    Ok(AnalysisOutput::Profile(profile))
+                                    Ok(AnalysisOutput::Profile(profile, None))
                                 })(
                                 ),
                                 None => Err(anyhow::anyhow!("Нет подтверждённой области образца")),
@@ -717,28 +938,30 @@ impl Studio {
                                     start_ms,
                                     duration_ms,
                                     &worker_cancel,
-                                ),
-                                AnalysisMode::Similarity => motion_dna::analyze_similarity_pts(
-                                    &tools,
-                                    &media,
-                                    start_ms,
-                                    duration_ms,
-                                    &worker_cancel,
-                                ),
-                                AnalysisMode::Background => {
-                                    motion_dna::analyze_similarity_background_pts(
+                                )
+                                .map(|profile| AnalysisOutput::Profile(profile, None)),
+                                AnalysisMode::Similarity => measure_aspect(&media.path, || {
+                                    motion_dna::analyze_similarity_pts_with_extent(
                                         &tools,
                                         &media,
                                         start_ms,
                                         duration_ms,
                                         &worker_cancel,
                                     )
-                                }
+                                }),
+                                AnalysisMode::Background => measure_aspect(&media.path, || {
+                                    motion_dna::analyze_similarity_background_pts_with_extent(
+                                        &tools,
+                                        &media,
+                                        start_ms,
+                                        duration_ms,
+                                        &worker_cancel,
+                                    )
+                                }),
                                 AnalysisMode::SubjectRoi => {
                                     unreachable!("handled by the typed source worker")
                                 }
-                            }
-                            .map(AnalysisOutput::Profile),
+                            },
                         };
                         let _ = tx.send(result);
                         worker_ctx.request_repaint();
@@ -783,7 +1006,11 @@ impl Studio {
                 }
             }
             Action::Export => {
-                if let Err(error) = self.motion12.check_subject_draft() {
+                if let Err(error) = self
+                    .motion12
+                    .check_subject_draft()
+                    .and_then(|_| self.motion12.aspect.require_explicit_choice())
+                {
                     self.motion12
                         .error(format!("Профиль не сохранён: {error:#}"));
                     return;
@@ -796,7 +1023,17 @@ impl Studio {
                         .save_file()
                     {
                         let path = ext(path, "kmotion");
-                        match motion_dna::write_new(&path, &working.profile) {
+                        let context = self.motion12.aspect_context(
+                            reference.as_ref(),
+                            [self.cut.base.width, self.cut.base.height],
+                            target.as_ref().map(|item| item.id),
+                        );
+                        let result = self
+                            .motion12
+                            .aspect
+                            .profile_to_write(&working.profile, context)
+                            .and_then(|profile| motion_dna::write_new(&path, &profile));
+                        match result {
                             Ok(()) => self
                                 .motion12
                                 .message(format!("Профиль сохранён отдельно: {}", name(&path))),
@@ -808,7 +1045,7 @@ impl Studio {
                 }
             }
             Action::Apply => {
-                let (Some(target), Some(binding)) = (target, self.motion12.working.clone()) else {
+                let Some(target) = target else {
                     return;
                 };
                 if self.progress.is_some()
@@ -831,6 +1068,31 @@ impl Studio {
                         .error(format!("Профиль не применён: {error:#}"));
                     return;
                 }
+                let Some(working) = &self.motion12.working else {
+                    return;
+                };
+                let context = self.motion12.aspect_context(
+                    reference.as_ref(),
+                    [self.cut.base.width, self.cut.base.height],
+                    Some(target.id),
+                );
+                let used_fit = self.motion12.aspect.active.is_some();
+                let profile = match self
+                    .motion12
+                    .aspect
+                    .profile_to_write(&working.profile, context)
+                {
+                    Ok(profile) => profile,
+                    Err(error) => {
+                        self.motion12
+                            .error(format!("Профиль не применён: {error:#}"));
+                        return;
+                    }
+                };
+                let binding = MotionBinding {
+                    profile,
+                    strength: working.strength,
+                };
                 if self
                     .motion12
                     .analyzed
@@ -847,8 +1109,14 @@ impl Studio {
                     .is_some()
                 {
                     self.motion12.observed = self.cut.motion_binding(target.id).cloned();
+                    if used_fit {
+                        // The installed curve contains the fitted coefficients. It
+                        // is now a normal editable v3 binding, not a second fit input.
+                        self.motion12.working = self.motion12.observed.clone();
+                    }
                     self.motion12.reusable = false;
                     self.motion12.analyzed = None;
+                    self.motion12.aspect = AspectDraft::default();
                     self.motion12.subject_draft = None;
                     self.motion12.message("Применено. Проверьте результат в предпросмотре. Отмена вернёт прежний монтаж.");
                     self.note("Motion DNA применён к слою.");
@@ -882,6 +1150,76 @@ fn same_source(a: &Path, b: &Path) -> bool {
     a == b || same_file::is_same_file(a, b).unwrap_or(false)
 }
 
+fn draw_aspect_controls(
+    ui: &mut egui::Ui,
+    aspect: &mut AspectDraft,
+    profile: &MotionProfile,
+    context: AspectContext<'_>,
+    busy: bool,
+    same_input: bool,
+) -> Option<[f64; 2]> {
+    let eligible = (!same_input)
+        .then(|| aspect.eligibility(context, profile))
+        .flatten();
+    aspect.retire_if_stale(context.choice, eligible.is_some());
+    let mut on = aspect.active.is_some();
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(
+                !busy && eligible.is_some(),
+                egui::Checkbox::new(&mut on, "Сохранить пропорции XY"),
+            )
+            .on_disabled_hover_text(
+                "Нужен новый замер XY ненулевого движения всего кадра или фона в текущем участке.",
+            )
+            .on_hover_text(
+                "Уменьшает только одну ось при вписывании растра анализа в холст проекта.",
+            )
+            .changed()
+        {
+            aspect.set_active(context.choice, on);
+        }
+        ui.weak(if on {
+            "Вписано в холст"
+        } else {
+            "По осям холста"
+        });
+    });
+    if let Some(([rw, rh], [fx, fy])) = eligible {
+        let [cw, ch] = context.choice.canvas;
+        ui.monospace(format!(
+            "Анализ {rw}×{rh} → холст {cw}×{ch} · X×{fx:.4} · Y×{fy:.4}"
+        ))
+        .on_hover_text(
+            "Растр взят из этого замера, холст — из настроек проекта, не окна предпросмотра.",
+        );
+    }
+    if aspect.reset_notice {
+        ui.horizontal_wrapped(|ui| {
+            ui.weak("Сохранение пропорций выключено: изменились условия замера или переноса. Показана исходная кривая.");
+            if ui.add_enabled(!busy, egui::Button::new("Использовать исходную кривую")).clicked() {
+                aspect.set_active(context.choice, false);
+            }
+        });
+    }
+    if on {
+        ui.weak("После применения сохраняются доли XY. При смене формата кадра или экспорте с другим соотношением сторон они не пересчитываются.");
+        eligible.map(|(_, factors)| factors)
+    } else {
+        None
+    }
+}
+
+fn aspect_axes(sample: &MotionSample, fit: Option<[f64; 2]>) -> [f32; 2] {
+    match fit {
+        Some([fx, fy]) => [
+            (f64::from(sample.x) * fx) as f32,
+            (f64::from(sample.y) * fy) as f32,
+        ],
+        None => [sample.x, sample.y],
+    }
+}
+
 fn motion_panel(
     ui: &mut egui::Ui,
     state: &mut MotionDnaUi,
@@ -890,6 +1228,7 @@ fn motion_panel(
     project: Option<&Path>,
     export_active: bool,
     bind_limit: bool,
+    canvas: [u32; 2],
 ) -> Option<Action> {
     let mut action = None;
     section(ui, "ПЕРЕНОС ДВИЖЕНИЯ", design::MINT);
@@ -989,6 +1328,19 @@ fn motion_panel(
         }
     }
     state.sync_subject(reference, project, true);
+    let aspect_context = state.aspect_context(reference, canvas, target.map(|item| item.id));
+    if state.aspect.active.is_some() {
+        let still_eligible = !same_draft_input
+            && state.working.as_ref().is_some_and(|working| {
+                state
+                    .aspect
+                    .eligibility(aspect_context, &working.profile)
+                    .is_some()
+            });
+        state
+            .aspect
+            .retire_if_stale(aspect_context.choice, still_eligible);
+    }
     let subject_mode = state.analysis_mode == AnalysisMode::SubjectRoi;
     if subject_mode {
         ui.weak(AnalysisMode::SubjectRoi.detail());
@@ -1047,7 +1399,7 @@ fn motion_panel(
             }
             if ui
                 .add_enabled(
-                    state.working.is_some() && !state.stale_subject_draft(),
+                    state.working.is_some() && !state.stale_subject_draft() && !state.aspect.reset_notice,
                     egui::Button::new("Сохранить .kmotion"),
                 )
                 .on_hover_text(
@@ -1135,6 +1487,14 @@ fn motion_panel(
         } else {
             state.curve = CurveView::XY;
         }
+        let fit = draw_aspect_controls(
+            ui,
+            &mut state.aspect,
+            &working.profile,
+            aspect_context,
+            busy,
+            same_draft_input,
+        );
         ui.horizontal_wrapped(|ui| {
             match state.curve {
                 CurveView::XY => {
@@ -1151,7 +1511,7 @@ fn motion_panel(
             ui.label(Rich::new("Склейка").color(SKIP_COLOR));
             ui.weak("Удержано / нет оценки");
         });
-        draw_curves(ui, &working.profile, state.curve, &mut state.point);
+        draw_curves(ui, &working.profile, state.curve, &mut state.point, fit);
         ui.add_enabled_ui(!busy, |ui| {
             ui.horizontal_wrapped(|ui| {
                 if ui
@@ -1190,6 +1550,12 @@ fn motion_panel(
                 MotionQuality::Unreliable | MotionQuality::Cut
             );
             ui.horizontal_wrapped(|ui| {
+                if let Some(factors) = fit {
+                    let [x, y] = aspect_axes(sample, Some(factors));
+                    ui.monospace(format!("X {x:+.4} · Y {y:+.4}"));
+                    ui.weak("Доли ширины и высоты холста. Для правки XY выключите сохранение пропорций.");
+                    return;
+                }
                 ui.label("X");
                 changed |= ui
                     .add_enabled(
@@ -1287,6 +1653,7 @@ fn motion_panel(
                     && can_add
                     && !same_draft_input
                     && !stale_subject
+                    && !state.aspect.reset_notice
                     && state
                         .working
                         .as_ref()
@@ -1305,6 +1672,8 @@ fn motion_panel(
                 "Достигнут лимит привязок Motion DNA."
             } else if stale_subject {
                 "Загрузите актуальный кадр и измерьте область заново."
+            } else if state.aspect.reset_notice {
+                "Явно выберите исходную кривую или снова включите сохранение пропорций XY."
             } else if same_draft_input || target.is_none() {
                 "Выберите слой V2+ с другим исходным видео."
             } else {
@@ -1435,7 +1804,13 @@ fn curve_values(
     }
 }
 
-fn draw_curves(ui: &mut egui::Ui, profile: &MotionProfile, view: CurveView, selected: &mut usize) {
+fn draw_curves(
+    ui: &mut egui::Ui,
+    profile: &MotionProfile,
+    view: CurveView,
+    selected: &mut usize,
+    fit: Option<[f64; 2]>,
+) {
     let (outer, response) = ui.allocate_exact_size(
         egui::vec2(ui.available_width().max(160.0), 116.0),
         egui::Sense::click(),
@@ -1456,6 +1831,20 @@ fn draw_curves(ui: &mut egui::Ui, profile: &MotionProfile, view: CurveView, sele
         CurveView::Zoom => 0.075,
         CurveView::Roll => 2.0,
     };
+    let visible_values = |index: usize| {
+        let mut values = curve_values(profile, index, view);
+        if view == CurveView::XY && fit.is_some() {
+            let xy = aspect_axes(&profile.samples[index], fit);
+            for (entry, adjusted) in values.iter_mut().zip(xy) {
+                if let Some((value, _, _)) = entry {
+                    *value = adjusted;
+                }
+            }
+        }
+        values
+    };
+    // Fit only changes the plotted coefficients. Keep the y-domain of the
+    // raw draft so switching between A and B cannot rescale the axes.
     let range = (0..profile.samples.len()).fold(minimum, |extent, index| {
         curve_values(profile, index, view)
             .into_iter()
@@ -1543,11 +1932,7 @@ fn draw_curves(ui: &mut egui::Ui, profile: &MotionProfile, view: CurveView, sele
     for (i, pair) in profile.samples.windows(2).enumerate() {
         let (a, b) = (&pair[0], &pair[1]);
         let weak = skipped(a) || skipped(b);
-        for (first, second) in
-            curve_values(profile, i, view)
-                .into_iter()
-                .zip(curve_values(profile, i + 1, view))
-        {
+        for (first, second) in visible_values(i).into_iter().zip(visible_values(i + 1)) {
             let (Some((start, color, enabled)), Some((end, _, _))) = (first, second) else {
                 continue;
             };
@@ -1586,7 +1971,7 @@ fn draw_curves(ui: &mut egui::Ui, profile: &MotionProfile, view: CurveView, sele
                 [egui::pos2(px, rect.top()), egui::pos2(px, rect.bottom())],
                 egui::Stroke::new(1.0_f32, design::TEXT),
             );
-            for (channel, value) in curve_values(profile, i, view).into_iter().enumerate() {
+            for (channel, value) in visible_values(i).into_iter().enumerate() {
                 if let Some((v, color, enabled)) = value {
                     painter.circle_filled(
                         egui::pos2(px, y(v)),
@@ -1644,6 +2029,232 @@ mod motion_ui_tests {
                 source_clock: None,
             }),
         }
+    }
+
+    fn observed_profile() -> MotionProfile {
+        let mut result = profile(0.2);
+        result.similarity.as_mut().unwrap().source_clock = Some(MotionSourceClock {
+            time_base_num: 1,
+            time_base_den: 1000,
+            first_pts: 17,
+            ticks: vec![0, 1000],
+        });
+        result
+    }
+
+    fn aspect_test_source(dir: &Path, basename: &str) -> Result<(PathBuf, AspectSourceStamp)> {
+        let path = dir.join(basename);
+        std::fs::write(&path, b"private synthetic test fixture")?;
+        Ok((path.clone(), AspectSourceStamp::read(&path)?))
+    }
+
+    #[test]
+    fn aspect_same_path_replacement_stops_fit_and_preserves_raw_draft() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (source, witness) = aspect_test_source(dir.path(), "reference.mov")?;
+        let raw = observed_profile();
+        let request = AnalysisRequest {
+            origin: AnalysisOrigin {
+                source: source.clone(),
+                mode: AnalysisMode::Similarity,
+            },
+            start_ms: 250,
+            duration_ms: 1000,
+        };
+        let context = AspectContext {
+            source: Some(source.as_path()),
+            range: (250, 1000),
+            mode: AnalysisMode::Similarity,
+            choice: AspectChoice {
+                canvas: [180, 320],
+                target: Some(21),
+            },
+        };
+        let mut ui = MotionDnaUi::default();
+        ui.use_profile(raw.clone(), Some(request.origin.clone()));
+        ui.aspect.receipt = Some(AspectReceipt {
+            request,
+            extent: [320, 180],
+            witness,
+        });
+        ui.aspect.set_active(context.choice, true);
+        assert_ne!(ui.aspect.profile_to_write(&raw, context)?, raw);
+        std::fs::rename(&source, dir.path().join("old-reference.mov"))?;
+        #[cfg(unix)]
+        std::fs::write(&source, b"private synthetic test fixture")?;
+        #[cfg(not(unix))]
+        std::fs::write(&source, b"replacement fixture of different length")?;
+        assert!(ui.aspect.profile_to_write(&raw, context).is_err());
+        assert!(
+            ui.aspect.receipt.is_none() && ui.aspect.active.is_none() && ui.aspect.reset_notice
+        );
+        assert_eq!(ui.working.as_ref().unwrap().profile, raw);
+        assert!(ui.aspect.profile_to_write(&raw, context).is_err());
+        ui.aspect.set_active(context.choice, false);
+        assert_eq!(ui.aspect.profile_to_write(&raw, context)?, raw);
+        Ok(())
+    }
+
+    #[test]
+    fn aspect_worker_rejects_replaced_identity_and_keeps_raw_when_stat_is_unavailable() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let (source, _) = aspect_test_source(dir.path(), "reference.mov")?;
+        let raw = observed_profile();
+        assert!(measure_aspect(&source, || {
+            std::fs::rename(&source, dir.path().join("old-reference.mov"))?;
+            std::fs::write(&source, b"replacement fixture of different length")?;
+            Ok((raw.clone(), [320, 180]))
+        })
+        .is_err());
+        let absent = dir.path().join("unavailable.mov");
+        let AnalysisOutput::Profile(unchanged, Some(raster)) =
+            measure_aspect(&absent, || Ok((raw.clone(), [320, 180])))?
+        else {
+            panic!("raw preview should be returned");
+        };
+        assert_eq!(unchanged, raw);
+        assert!(raster.witness.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn aspect_review_is_opt_in_and_writes_one_copy_of_the_original_curve() -> Result<()> {
+        let raw = observed_profile();
+        let dir = tempfile::tempdir()?;
+        let (source, witness) = aspect_test_source(dir.path(), "landscape.mov")?;
+        let request = AnalysisRequest {
+            origin: AnalysisOrigin {
+                source,
+                mode: AnalysisMode::Similarity,
+            },
+            start_ms: 250,
+            duration_ms: 1000,
+        };
+        let context = AspectContext {
+            source: Some(request.origin.source.as_path()),
+            range: (250, 1000),
+            mode: AnalysisMode::Similarity,
+            choice: AspectChoice {
+                canvas: [180, 320],
+                target: Some(21),
+            },
+        };
+        let mut fit = AspectDraft {
+            receipt: Some(AspectReceipt {
+                request: request.clone(),
+                extent: [320, 180],
+                witness,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(fit.profile_to_write(&raw, context)?, raw);
+        let factors = fit.eligibility(context, &raw).unwrap().1;
+        assert_eq!(factors[0], 1.0);
+        assert_eq!(factors[1], 81.0 / 256.0);
+        fit.set_active(context.choice, true);
+        let candidate = fit.profile_to_write(&raw, context)?;
+        assert_eq!(candidate.similarity, raw.similarity);
+        assert_eq!(candidate.samples[0], raw.samples[0]);
+        assert_eq!(
+            candidate.samples[1].y,
+            aspect_axes(&raw.samples[1], Some(factors))[1]
+        );
+        assert_eq!(raw.samples[1].y, -0.1);
+        assert_eq!(candidate, fit.profile_to_write(&raw, context)?);
+        fit.set_active(context.choice, false);
+        assert_eq!(fit.profile_to_write(&raw, context)?, raw);
+        Ok(())
+    }
+
+    #[test]
+    fn aspect_receipt_refuses_stale_inputs_and_canvas_and_is_not_inferred_on_copy() -> Result<()> {
+        let raw = observed_profile();
+        let dir = tempfile::tempdir()?;
+        let (source, witness) = aspect_test_source(dir.path(), "landscape.mov")?;
+        let request = AnalysisRequest {
+            origin: AnalysisOrigin {
+                source,
+                mode: AnalysisMode::Background,
+            },
+            start_ms: 250,
+            duration_ms: 1000,
+        };
+        let context = AspectContext {
+            source: Some(request.origin.source.as_path()),
+            range: (250, 1000),
+            mode: AnalysisMode::Background,
+            choice: AspectChoice {
+                canvas: [180, 320],
+                target: Some(21),
+            },
+        };
+        let mut ui = MotionDnaUi::default();
+        ui.use_profile(raw.clone(), Some(request.origin.clone()));
+        ui.aspect.receipt = Some(AspectReceipt {
+            request: request.clone(),
+            extent: [320, 180],
+            witness,
+        });
+        ui.aspect.set_active(context.choice, true);
+        for stale in [
+            AspectContext {
+                range: (251, 1000),
+                ..context
+            },
+            AspectContext {
+                source: Some(Path::new("other.mov")),
+                ..context
+            },
+            AspectContext {
+                mode: AnalysisMode::SubjectRoi,
+                ..context
+            },
+            AspectContext {
+                choice: AspectChoice {
+                    canvas: [160, 320],
+                    ..context.choice
+                },
+                ..context
+            },
+            AspectContext {
+                choice: AspectChoice {
+                    target: Some(22),
+                    ..context.choice
+                },
+                ..context
+            },
+        ] {
+            assert!(ui.aspect.profile_to_write(&raw, stale).is_err());
+        }
+        let mut disabled = raw.clone();
+        disabled.similarity.as_mut().unwrap().translation_enabled = false;
+        assert!(ui.aspect.eligibility(context, &disabled).is_none());
+        let mut zero = raw.clone();
+        zero.samples[1].x = 0.0;
+        zero.samples[1].y = 0.0;
+        assert!(ui.aspect.eligibility(context, &zero).is_none());
+        ui.aspect.retire_if_stale(
+            AspectChoice {
+                canvas: [160, 320],
+                ..context.choice
+            },
+            true,
+        );
+        assert!(ui.aspect.active.is_none() && ui.aspect.reset_notice);
+        assert!(ui.aspect.receipt.is_some());
+        assert!(ui.aspect.profile_to_write(&raw, context).is_err());
+        ui.aspect.set_active(context.choice, false);
+        assert_eq!(ui.aspect.profile_to_write(&raw, context)?, raw);
+        ui.observed = Some(MotionBinding {
+            profile: raw.clone(),
+            strength: 1.0,
+        });
+        ui.copy_attached();
+        assert!(ui.aspect.eligibility(context, &raw).is_none());
+        ui.use_profile(raw, None);
+        assert!(ui.aspect.receipt.is_none());
+        Ok(())
     }
 
     #[test]
@@ -1761,9 +2372,15 @@ mod motion_ui_tests {
         let old_mode = AnalysisMode::Similarity;
         let new_mode = AnalysisMode::Background;
         assert!(AnalysisMode::default() == AnalysisMode::Translation);
-        let source = PathBuf::from("edge-source.mp4");
+        let dir = tempfile::tempdir()?;
+        let (source, source_stamp) = aspect_test_source(dir.path(), "edge-source.mp4")?;
+        let (prior_source, prior_stamp) = aspect_test_source(dir.path(), "prior-sample.mp4")?;
+        let raster = AspectRaster {
+            extent: [320, 180],
+            witness: Some(source_stamp.clone()),
+        };
         let prior_origin = AnalysisOrigin {
-            source: "prior-sample.mp4".into(),
+            source: prior_source,
             mode: old_mode,
         };
         let request = AnalysisRequest {
@@ -1784,6 +2401,16 @@ mod motion_ui_tests {
         let mut old = profile(0.25);
         old.similarity.as_mut().unwrap().zoom_enabled = false;
         ui.use_profile(old, Some(prior_origin.clone()));
+        let old_aspect = AspectReceipt {
+            request: AnalysisRequest {
+                origin: prior_origin.clone(),
+                start_ms: 0,
+                duration_ms: 1000,
+            },
+            extent: [320, 180],
+            witness: prior_stamp,
+        };
+        ui.aspect.receipt = Some(old_aspect.clone());
         ui.working.as_mut().unwrap().strength = 0.73;
         let before = ui.working.clone();
         let mut update = profile(-0.15);
@@ -1807,22 +2434,58 @@ mod motion_ui_tests {
             .is_some_and(|(reason, error)| *error && reason.contains("Фон по краям не измерен")));
         assert_eq!(ui.working, before);
         assert!(ui.analyzed.as_ref() == Some(&prior_origin));
+        assert!(ui.aspect.receipt.as_ref() == Some(&old_aspect));
 
-        ui.complete_analysis(request.clone(), Some(&source), true, Ok(update.clone()));
+        ui.complete_analysis(
+            request.clone(),
+            Some(&source),
+            true,
+            Ok((update.clone(), Some(raster.clone()))),
+        );
         assert_eq!(ui.working, before);
-        ui.complete_analysis(request.clone(), None, false, Ok(update.clone()));
+        ui.complete_analysis(
+            request.clone(),
+            None,
+            false,
+            Ok((update.clone(), Some(raster.clone()))),
+        );
         assert_eq!(ui.working, before);
         ui.analysis_mode = old_mode;
-        ui.complete_analysis(request.clone(), Some(&source), false, Ok(update.clone()));
+        ui.complete_analysis(
+            request.clone(),
+            Some(&source),
+            false,
+            Ok((update.clone(), Some(raster.clone()))),
+        );
         assert_eq!(ui.working, before);
         assert!(ui.analyzed.as_ref() == Some(&prior_origin));
 
         ui.analysis_mode = new_mode;
         ui.duration_ms += 1;
-        ui.complete_analysis(request.clone(), Some(&source), false, Ok(update.clone()));
+        ui.complete_analysis(
+            request.clone(),
+            Some(&source),
+            false,
+            Ok((update.clone(), Some(raster.clone()))),
+        );
         assert_eq!(ui.working, before);
+        assert!(ui.aspect.receipt.as_ref() == Some(&old_aspect));
         ui.duration_ms -= 1;
-        ui.complete_analysis(request, Some(&source), false, Ok(update.clone()));
+        ui.complete_analysis(
+            request.clone(),
+            Some(&source),
+            false,
+            Ok((update.clone(), Some(raster))),
+        );
+        assert!(
+            ui.aspect.receipt.as_ref()
+                == Some(&AspectReceipt {
+                    request,
+                    extent: [320, 180],
+                    witness: source_stamp,
+                })
+        );
+        assert!(ui.aspect.active.is_none());
         let fitted = ui.working.as_ref().unwrap();
         assert_eq!(fitted.strength, 0.73);
         assert!(!fitted.profile.similarity.as_ref().unwrap().zoom_enabled);

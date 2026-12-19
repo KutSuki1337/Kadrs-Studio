@@ -489,6 +489,19 @@ pub fn analyze_similarity_pts(
     duration_ms: u64,
     cancel: &AtomicBool,
 ) -> Result<MotionProfile> {
+    Ok(analyze_similarity_pts_with_extent(tools, media, start_ms, duration_ms, cancel)?.0)
+}
+
+/// Return the observed profile and the actual square-pixel grayscale
+/// [width, height] from the same decode, after SAR and display rotation.
+/// The extent describes this measurement only; it is not preset metadata.
+pub fn analyze_similarity_pts_with_extent(
+    tools: &MediaTools,
+    media: &Media,
+    start_ms: u64,
+    duration_ms: u64,
+    cancel: &AtomicBool,
+) -> Result<(MotionProfile, [u32; 2])> {
     ensure!(!cancel.load(Ordering::Relaxed), "Motion analysis canceled");
     let frames = motion_dna_decode::decode_motion_similarity_pts(
         tools,
@@ -506,7 +519,7 @@ pub fn analyze_similarity_pts(
         .validate()
         .context("Observed Motion similarity returned an invalid profile")?;
     ensure!(!cancel.load(Ordering::Relaxed), "Motion analysis canceled");
-    Ok(result)
+    Ok((result, [frames.decoded.width, frames.decoded.height]))
 }
 
 /// Opt-in local measurement against the textured frame perimeter. Only
@@ -519,6 +532,22 @@ pub fn analyze_similarity_background_pts(
     duration_ms: u64,
     cancel: &AtomicBool,
 ) -> Result<MotionProfile> {
+    Ok(
+        analyze_similarity_background_pts_with_extent(tools, media, start_ms, duration_ms, cancel)?
+            .0,
+    )
+}
+
+/// Return the perimeter profile and the same decode's [width, height] in
+/// square pixels. Only an analysis that passes the existing support gate
+/// also returns its extent.
+pub fn analyze_similarity_background_pts_with_extent(
+    tools: &MediaTools,
+    media: &Media,
+    start_ms: u64,
+    duration_ms: u64,
+    cancel: &AtomicBool,
+) -> Result<(MotionProfile, [u32; 2])> {
     ensure!(!cancel.load(Ordering::Relaxed), "Motion analysis canceled");
     let frames = motion_dna_decode::decode_motion_similarity_pts(
         tools,
@@ -537,7 +566,7 @@ pub fn analyze_similarity_background_pts(
         .context("Background Motion DNA returned an invalid profile")?;
     ensure!(!cancel.load(Ordering::Relaxed), "Motion analysis canceled");
     check_background_coverage(&result.samples)?;
-    Ok(result)
+    Ok((result, [frames.decoded.width, frames.decoded.height]))
 }
 
 fn check_background_coverage(samples: &[MotionSample]) -> Result<()> {

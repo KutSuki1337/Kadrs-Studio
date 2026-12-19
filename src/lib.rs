@@ -58,6 +58,7 @@ pub mod media_relink_source;
 pub mod model;
 pub mod motion_blur;
 pub mod motion_dna;
+pub mod motion_dna_aspect;
 pub mod motion_dna_decode;
 pub mod motion_dna_fit;
 pub mod motion_dna_roi;
