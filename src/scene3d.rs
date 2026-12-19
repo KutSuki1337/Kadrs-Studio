@@ -299,10 +299,12 @@ impl SceneDocument {
     }
 
     /// Eligibility for the currently authored state, regardless of the flag.
-    /// Static scenes may contain unrigged meshes and materials; if camera or
-    /// object keys are stored, only the primitive-only tier is supported.
+    /// This keeps the static and primitive-only keyed tiers separate from
+    /// the opt-in shape for one existing imported, animated GLB rig.
     pub fn supports_transparent_background(&self) -> bool {
-        if self.animation.is_empty() {
+        if !self.mesh_rigs.is_empty() {
+            self.supports_imported_rig_transparent_background()
+        } else if self.animation.is_empty() {
             self.has_no_rig_resources()
         } else {
             self.supports_animated_transparent_background()
@@ -329,6 +331,47 @@ impl SceneDocument {
         self.transparent_background && !self.animation.is_empty()
     }
 
+    /// Eligibility for imported skeletal animation with transparent
+    /// background. This shape check does not replace full mesh/rig validation.
+    /// The stored resource counts even with zero motion amount or no instance.
+    pub fn supports_imported_rig_transparent_background(&self) -> bool {
+        let Some((&mesh, rig)) = self.mesh_rigs.first_key_value() else {
+            return false;
+        };
+        if self.mesh_rigs.len() != 1
+            || self.mesh_assets.len() != 1
+            || !self.mesh_assets.contains_key(&mesh)
+            || self.mesh_materials.keys().any(|&id| id != mesh)
+            || !self.mesh_rig_offsets.is_empty()
+            || !self.mesh_rig_rotations.is_empty()
+            || !self.animation.is_empty()
+            // Validated channel timestamps are ascending. Checking one
+            // endpoint per channel avoids rescanning all keys while posing.
+            || !rig
+                .animation
+                .iter()
+                .any(|channel| channel.keys.last().is_some_and(|key| key.time_us > 0))
+        {
+            return false;
+        }
+        let mut instances = self
+            .objects
+            .iter()
+            .filter_map(|object| match object.primitive {
+                ScenePrimitive::Mesh(id) => Some(id),
+                ScenePrimitive::Cube | ScenePrimitive::Sphere | ScenePrimitive::Plane => None,
+            });
+        instances
+            .next()
+            .is_none_or(|id| id == mesh && instances.next().is_none())
+    }
+
+    /// Authored v61 contents; deciding whether to render a timed pose
+    /// also requires the independent existing has_temporal_content predicate.
+    pub fn has_rigged_transparent_background(&self) -> bool {
+        self.transparent_background && !self.mesh_rigs.is_empty()
+    }
+
     fn has_no_rig_resources(&self) -> bool {
         self.mesh_rigs.is_empty()
             && self.mesh_rig_offsets.is_empty()
@@ -339,6 +382,18 @@ impl SceneDocument {
         ensure!(
             !self.has_animated_transparent_background(),
             "Для импорта сетки отключите прозрачный фон или удалите ключи 3D-сцены"
+        );
+        ensure!(
+            !self.has_rigged_transparent_background(),
+            "Для импорта сетки в сцену со скелетом отключите прозрачный фон"
+        );
+        Ok(())
+    }
+
+    fn check_manual_rig_layer_insert_scope(&self) -> Result<()> {
+        ensure!(
+            !self.has_rigged_transparent_background(),
+            "Для добавления ручных ключей скелета отключите прозрачный фон"
         );
         Ok(())
     }
@@ -480,6 +535,7 @@ impl SceneDocument {
         node: u16,
         key: RigOffsetKey,
     ) -> Result<()> {
+        self.check_manual_rig_layer_insert_scope()?;
         self.validate()?;
         let rig = self
             .mesh_rigs
@@ -563,6 +619,7 @@ impl SceneDocument {
         node: u16,
         key: RigRotationKey,
     ) -> Result<()> {
+        self.check_manual_rig_layer_insert_scope()?;
         self.validate()?;
         let rig = self
             .mesh_rigs
@@ -677,7 +734,7 @@ impl SceneDocument {
         ensure!(self.revision != 0, "Scene revision cannot be zero");
         ensure!(
             !self.transparent_background || self.supports_transparent_background(),
-            "Прозрачный фон доступен для статичной 3D-сцены без скелетов или анимированной сцены только с примитивами"
+            "Прозрачный фон недоступен для этой комбинации 3D-ресурсов и ключей"
         );
         validate_name(&self.name)?;
         ensure!(

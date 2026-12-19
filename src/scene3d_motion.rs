@@ -10,7 +10,8 @@ use crate::{
     scene3d_render::{
         check_raster_canvas, mesh_render_work, project_object_axes, project_object_point,
         render_scene_rgb, render_scene_rgb_prepared, render_scene_rgb_reusing_prepared,
-        render_scene_rgba, PreparedSceneMeshes,
+        render_scene_rgba, render_scene_rgba_prepared, render_scene_rgba_reusing_prepared,
+        PreparedSceneMeshes,
     },
     scene_material::MAX_SCENE_MATERIALS,
     scene_mesh::{SceneMesh, SceneMeshId, MAX_SCENE_MESHES},
@@ -589,12 +590,15 @@ struct BoundSkin {
 /// Cache for exactly one active scene document in an export/draft job.
 /// Only immutable unrigged and constant-bind shapes are retained; moving
 /// meshes are evaluated and rasterized per frame, then dropped.
-pub(crate) struct SceneFrameCache {
+pub(crate) struct SceneFrameCache<'scene> {
     binds: BTreeMap<SceneMeshId, BoundSkin>,
     static_bvhs: PreparedSceneMeshes,
+    // Only the RGBA constructor borrows the fully checked authored input.
+    // The borrow keeps the same document immutable for the cache lifetime.
+    rgba_source: Option<&'scene SceneDocument>,
 }
 
-impl SceneFrameCache {
+impl<'scene> SceneFrameCache<'scene> {
     pub(crate) fn new(scene: &SceneDocument, cancel: &AtomicBool) -> Result<Self> {
         let mut static_bvhs = if scene.mesh_rigs.is_empty() {
             PreparedSceneMeshes::new(scene, cancel)?
@@ -635,7 +639,28 @@ impl SceneFrameCache {
                 },
             );
         }
-        Ok(Self { binds, static_bvhs })
+        Ok(Self {
+            binds,
+            static_bvhs,
+            rgba_source: None,
+        })
+    }
+
+    /// Check the authored source once per active immutable job scene, not
+    /// on each frame (validating a rig already evaluates its bind geometry).
+    pub(crate) fn new_for_rgba(scene: &'scene SceneDocument, cancel: &AtomicBool) -> Result<Self> {
+        ensure!(!cancel.load(Ordering::Relaxed), "Scene rendering canceled");
+        ensure!(
+            scene.transparent_background,
+            "RGBA scene cache requires a transparent source"
+        );
+        scene
+            .validate()
+            .context("Cannot prepare an invalid transparent 3D scene")?;
+        ensure!(!cancel.load(Ordering::Relaxed), "Scene rendering canceled");
+        let mut prepared = Self::new(scene, cancel)?;
+        prepared.rgba_source = Some(scene);
+        Ok(prepared)
     }
 
     pub(crate) fn render_at(
@@ -655,13 +680,38 @@ impl SceneFrameCache {
             render_scene_rgb_reusing_prepared(&sampled, width, height, cancel, &self.static_bvhs)
         }
     }
+
+    /// Use the same posed mesh and reusable acceleration as the RGB path,
+    /// but rasterize straight RGBA directly, with no second color frame.
+    pub(crate) fn render_rgba_at(
+        &self,
+        doc: &SceneDocument,
+        time: SceneTime,
+        width: u32,
+        height: u32,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<u8>> {
+        check_raster_canvas(width, height, cancel)?;
+        ensure!(
+            self.rgba_source
+                .is_some_and(|source| std::ptr::eq(source, doc)),
+            "RGBA scene cache does not belong to this authored document"
+        );
+        mesh_render_work(doc, width, height)?;
+        let sampled = pose(doc, time, cancel, Some(self))?;
+        if doc.referenced_mesh_rigs().next().is_none() {
+            render_scene_rgba_prepared(&sampled, width, height, cancel, &self.static_bvhs)
+        } else {
+            render_scene_rgba_reusing_prepared(&sampled, width, height, cancel, &self.static_bvhs)
+        }
+    }
 }
 
 fn pose(
     scene: &SceneDocument,
     time: SceneTime,
     cancel: &AtomicBool,
-    cache: Option<&SceneFrameCache>,
+    cache: Option<&SceneFrameCache<'_>>,
 ) -> Result<SceneDocument> {
     ensure!(!cancel.load(Ordering::Relaxed), "Scene rendering canceled");
     ensure!(
@@ -797,7 +847,8 @@ pub fn render_scene_rgb_at(
 /// Sample one source-local pose into tight, straight RGBA8 using the same
 /// geometry, shading and binary ray coverage as the static raster. The
 /// exact source clock is used for camera/object interpolation; opacity
-/// itself is never interpolated.
+/// itself is never interpolated. A supported skinned source still needs a
+/// sampled pose at zero, even when its motion amount or instance count is zero.
 pub fn render_scene_rgba_at(
     doc: &SceneDocument,
     time: SceneTime,
@@ -1000,6 +1051,32 @@ mod timed_coverage_tests {
             assert_eq!(pixel[..3], *color);
             assert_eq!(pixel[3], 255);
         }
+    }
+
+    #[test]
+    fn prepared_rgba_authorizes_only_the_borrowed_authored_scene() {
+        let cancel = AtomicBool::new(false);
+        let scene = animated_scene();
+        let other = scene.clone(); // Even another equivalent allocation is not the job source.
+        let time = SceneTime::at_us(140_667);
+        let cache = SceneFrameCache::new_for_rgba(&scene, &cancel).unwrap();
+        assert_eq!(
+            cache.render_rgba_at(&scene, time, 17, 13, &cancel).unwrap(),
+            render_scene_rgba_at(&scene, time, 17, 13, &cancel).unwrap()
+        );
+        let error = cache
+            .render_rgba_at(&other, time, 17, 13, &cancel)
+            .unwrap_err();
+        assert!(error.to_string().contains("authored document"), "{error:#}");
+        let legacy = SceneFrameCache::new(&scene, &cancel).unwrap();
+        assert!(legacy
+            .render_rgba_at(&scene, time, 17, 13, &cancel)
+            .is_err());
+        cancel.store(true, Ordering::Relaxed);
+        let error = cache
+            .render_rgba_at(&scene, time, 17, 13, &cancel)
+            .unwrap_err();
+        assert!(error.to_string().contains("canceled"), "{error:#}");
     }
 
     #[test]

@@ -161,7 +161,7 @@ impl MotionSource<'_> {
         // Preserve only the active scene's immutable geometry acceleration.
         // Moving rig surfaces/BVHs live for one frame; nothing caches a raw
         // animation sequence or the prior clip's deformed frame.
-        let mut prepared: Option<(SceneId, SceneFrameCache)> = None;
+        let mut prepared: Option<(SceneId, SceneFrameCache<'_>)> = None;
         let mut send = |frame: &[u8]| -> Result<()> {
             ensure!(
                 frame.len() == bytes,
@@ -212,7 +212,7 @@ impl MotionSource<'_> {
     fn write_rgba(self, mut destination: impl Write, stop: &AtomicBool) -> Result<u64> {
         let pixels = self.width as usize * self.height as usize;
         let mut scratch = [0_u8; RGBA_CHUNK_BYTES];
-        let mut prepared: Option<(SceneId, SceneFrameCache)> = None;
+        let mut prepared: Option<(SceneId, SceneFrameCache<'_>)> = None;
         let mut next = self.spans[0].start;
         let mut count = 0;
         for span in self.spans {
@@ -236,10 +236,19 @@ impl MotionSource<'_> {
                 .get(&span.clip.scene_id)
                 .context("Animated S1 scene disappeared")?;
             ensure!(
-                doc.has_animated_transparent_background() == span.straight_alpha,
+                (doc.transparent_background && doc.has_temporal_content()) == span.straight_alpha,
                 "Animated S1 coverage changed after planning"
             );
-            if span.straight_alpha {
+            if span.straight_alpha && doc.has_rigged_transparent_background() {
+                if prepared.as_ref().is_none_or(|(id, _)| *id != doc.id) {
+                    // One immutable authored scene may be held at a time,
+                    // regardless of tier. Prepare/validate once, not once per
+                    // emitted frame. Dynamic skin geometry is never retained.
+                    drop(prepared.take());
+                    prepared = Some((doc.id, SceneFrameCache::new_for_rgba(doc, stop)?));
+                }
+            } else if span.straight_alpha {
+                // Keep #21's primitive-only path as it was.
                 prepared = None;
             } else {
                 prepare_opaque_cache(doc, &mut prepared, stop)?;
@@ -248,8 +257,13 @@ impl MotionSource<'_> {
                 super::check_cancel(stop)?;
                 let time = SceneTime::for_clip_frame(&span.clip, ordinal, self.fps)?;
                 if span.straight_alpha {
-                    let raster = render_scene_rgba_at(doc, time, self.width, self.height, stop)
-                        .with_context(|| format!("Cannot render transparent S1 frame {ordinal}"))?;
+                    let raster = match &prepared {
+                        Some((_, cache)) => {
+                            cache.render_rgba_at(doc, time, self.width, self.height, stop)
+                        }
+                        None => render_scene_rgba_at(doc, time, self.width, self.height, stop),
+                    }
+                    .with_context(|| format!("Cannot render transparent S1 frame {ordinal}"))?;
                     ensure!(
                         raster.len() == pixels * 4,
                         "Animated S1 raster has an invalid RGBA layout"
@@ -276,7 +290,7 @@ impl MotionSource<'_> {
 
 fn prepare_opaque_cache(
     doc: &SceneDocument,
-    prepared: &mut Option<(SceneId, SceneFrameCache)>,
+    prepared: &mut Option<(SceneId, SceneFrameCache<'_>)>,
     stop: &AtomicBool,
 ) -> Result<()> {
     if !doc
@@ -298,7 +312,7 @@ fn opaque_frame(
     time: SceneTime,
     width: u32,
     height: u32,
-    prepared: &Option<(SceneId, SceneFrameCache)>,
+    prepared: &Option<(SceneId, SceneFrameCache<'_>)>,
     stop: &AtomicBool,
 ) -> Result<Vec<u8>> {
     if let Some((_, cache)) = prepared {
@@ -545,6 +559,242 @@ mod tests {
         });
         t.update_scene_3d(id, scene).unwrap();
         id
+    }
+
+    fn rigged(timeline: &mut Timeline) -> (SceneId, crate::scene_mesh::SceneMeshId) {
+        use crate::scene3d::{SceneCamera, SceneLight};
+        use crate::scene_mesh::{MeshTriangle, SceneMesh};
+        use crate::scene_rig::{
+            RigChannel, RigInfluence, RigInterpolation, RigJoint, RigKey, RigLocal, RigNode,
+            RigProperty, SceneRig,
+        };
+        // This is a small authored rig DTO for a transport unit test. The
+        // actual GLB container admission is covered by the independent E2E.
+        let scene = timeline.new_scene_3d("Rigged motion".into()).unwrap();
+        let mut doc = timeline.scenes3d[&scene].clone();
+        doc.objects.clear();
+        doc.camera = SceneCamera {
+            position: [0., 0., 4.],
+            target: [0.; 3],
+            fov_y_degrees: 40.,
+        };
+        doc.light = SceneLight {
+            direction: [0., 0., 1.],
+            intensity: 0.,
+            ambient: 1.,
+        };
+        doc.background = [120, 25, 180];
+        let mesh = SceneMesh {
+            positions: vec![[-0.7, -0.5, 0.], [0.7, -0.5, 0.], [0., 0.7, 0.]],
+            triangles: vec![MeshTriangle {
+                indices: [0, 1, 2],
+                color: [113, 205, 68],
+                double_sided: false,
+            }],
+        };
+        let rig = SceneRig {
+            nodes: vec![RigNode {
+                parent: None,
+                bind: RigLocal::Trs {
+                    translation: [0.35, 0., 0.],
+                    rotation_xyzw: [0., 0., 0., 1.],
+                    scale: [1.; 3],
+                },
+            }],
+            joints: vec![RigJoint {
+                node: 0,
+                inverse_bind: [
+                    1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
+                ],
+            }],
+            influences: vec![
+                RigInfluence {
+                    joints: [0; 4],
+                    weights: [1., 0., 0., 0.]
+                };
+                3
+            ],
+            animation: vec![RigChannel {
+                node: 0,
+                target: RigProperty::Translation,
+                interpolation: RigInterpolation::Linear,
+                keys: vec![
+                    RigKey {
+                        time_us: 0,
+                        value: [0.35, 0., 0., 0.],
+                    },
+                    RigKey {
+                        time_us: 400_000,
+                        value: [1.50, 0., 0., 0.],
+                    },
+                ],
+            }],
+            motion_amount: 1.,
+        };
+        let (mesh, _) = doc.insert_skin(mesh, rig, "Opaque source rig").unwrap();
+        doc.transparent_background = true;
+        assert!(doc.has_rigged_transparent_background());
+        assert!(!doc.has_animated_transparent_background());
+        timeline.update_scene_3d(scene, doc).unwrap();
+        (scene, mesh)
+    }
+
+    #[test]
+    fn rig_only_motion_joins_the_same_rgba_pipe_without_scene_keys_or_legacy_retime() {
+        let mut timeline = Timeline::default();
+        timeline.base.width = 64;
+        timeline.base.height = 36;
+        timeline.base.fps = 25;
+        let opaque = animated(&mut timeline, false);
+        let primitive = animated(&mut timeline, true);
+        let (rig, mesh) = rigged(&mut timeline);
+        timeline.add_scene_clip(opaque, 0, 73, 113).unwrap(); // frame 0
+        timeline.add_scene_clip(primitive, 40, 181, 221).unwrap(); // frame 1
+        timeline.add_scene_clip(rig, 80, 111, 191).unwrap(); // frames 2..4
+        timeline.add_scene_clip(primitive, 160, 261, 301).unwrap(); // frame 4
+        timeline.add_scene_clip(rig, 240, 700, 780).unwrap(); // frames 6..8
+        timeline.add_scene_clip(opaque, 320, 333, 373).unwrap(); // frame 8
+        let plan = Plan::from_timeline(&timeline).unwrap();
+        assert_eq!(plan.input_count(), 1);
+        assert_eq!(plan.raster_count(), 0);
+        let source = plan.motion_source(&timeline).unwrap();
+        assert_eq!(
+            source
+                .spans
+                .iter()
+                .map(|s| s.straight_alpha)
+                .collect::<Vec<_>>(),
+            [false, true, true, true, true, false]
+        );
+        let stop = AtomicBool::new(false);
+        let authored = timeline.scenes3d[&rig].mesh_assets[&mesh].clone();
+        let mut out = vec![];
+        assert_eq!(source.write(&mut out, &stop).unwrap(), 9);
+        let frames: Vec<_> = out.chunks_exact(64 * 36 * 4).collect();
+        assert_eq!(out.len(), 9 * 64 * 36 * 4);
+        for (frame, time_ms) in [(0, 73), (8, 333)] {
+            let rgb = render_scene_rgb_at(
+                &timeline.scenes3d[&opaque],
+                SceneTime::at_ms(time_ms),
+                64,
+                36,
+                &stop,
+            )
+            .unwrap();
+            assert!(frames[frame]
+                .chunks_exact(4)
+                .zip(rgb.chunks_exact(3))
+                .all(|(packed, pixel)| &packed[..3] == pixel && packed[3] == 255));
+        }
+        for (frame, scene, time_ms) in [
+            (1, primitive, 181),
+            (2, rig, 111),
+            (3, rig, 151),
+            (4, primitive, 261),
+            (6, rig, 700),
+            (7, rig, 740),
+        ] {
+            let rgba = render_scene_rgba_at(
+                &timeline.scenes3d[&scene],
+                SceneTime::at_ms(time_ms),
+                64,
+                36,
+                &stop,
+            )
+            .unwrap();
+            assert_eq!(frames[frame], rgba.as_slice(), "mixed source frame {frame}");
+            assert!(rgba.chunks_exact(4).any(|p| p[3] == 255));
+            assert!(rgba.chunks_exact(4).any(|p| p == [0, 0, 0, 0]));
+        }
+        assert!(frames[5].iter().all(|&b| b == 0));
+        assert_ne!(frames[2], frames[6]);
+        assert_eq!(frames[6], frames[7], "imported terminal pose is held");
+        assert!(std::sync::Arc::ptr_eq(
+            &authored,
+            &timeline.scenes3d[&rig].mesh_assets[&mesh]
+        ));
+        let first = MotionSource {
+            spans: &source.spans[2..3],
+            ..source
+        };
+        let mut canceled = vec![];
+        assert!(first.write(&mut canceled, &AtomicBool::new(true)).is_err());
+        assert!(canceled.is_empty(), "a canceled rig emits no partial frame");
+    }
+
+    #[test]
+    fn nonmoving_rig_is_a_single_evaluated_pam_and_dormant_rig_never_leaks_raw_positions() {
+        use crate::scene3d_render::render_scene_rgba;
+        let mut timeline = Timeline::default();
+        timeline.base.width = 64;
+        timeline.base.height = 36;
+        timeline.base.fps = 24;
+        let (rig, mesh) = rigged(&mut timeline);
+        let mut doc = timeline.scenes3d[&rig].clone();
+        doc.set_rig_motion_amount(mesh, 0.).unwrap();
+        assert!(!doc.has_temporal_content() && doc.has_rigged_transparent_background());
+        timeline.update_scene_3d(rig, doc).unwrap();
+        timeline.add_scene_clip(rig, 250, 140, 265).unwrap();
+        timeline.add_scene_clip(rig, 600, 251, 376).unwrap();
+        let check_still = |timeline: &Timeline| {
+            let plan = Plan::from_timeline(timeline).unwrap();
+            assert_eq!(plan.input_count(), 1);
+            assert_eq!(plan.raster_count(), 1);
+            assert!(plan.motion_source(timeline).is_none());
+            let staging = tempfile::tempdir().unwrap();
+            plan.stage(timeline, staging.path(), &AtomicBool::new(false), || {})
+                .unwrap();
+            assert_eq!(std::fs::read_dir(staging.path()).unwrap().count(), 1);
+            let file = std::fs::read(staging.path().join("s1-scene-00.pam")).unwrap();
+            let header =
+                b"P7\nWIDTH 64\nHEIGHT 36\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n";
+            assert!(file.starts_with(header));
+            file[header.len()..].to_vec()
+        };
+        let stop = AtomicBool::new(false);
+        let doc = &timeline.scenes3d[&rig];
+        assert!(
+            render_scene_rgba(doc, 64, 36, &stop).is_err(),
+            "never raw skin"
+        );
+        let raster = check_still(&timeline);
+        assert_eq!(
+            raster,
+            render_scene_rgba_at(doc, SceneTime::at_ms(0), 64, 36, &stop).unwrap()
+        );
+        assert!(raster.chunks_exact(4).any(|p| p[3] == 255));
+        let mut raw = doc.clone();
+        raw.mesh_rigs.clear();
+        assert_ne!(
+            raster,
+            render_scene_rgba(&raw, 64, 36, &stop).unwrap(),
+            "the bind matrix is not the raw geometry"
+        );
+        let translated = std::sync::Arc::make_mut(raw.mesh_assets.get_mut(&mesh).unwrap());
+        for pos in &mut translated.positions {
+            pos[0] += 0.35; // authored bind matrix translates every vertex.
+        }
+        assert_eq!(raster, render_scene_rgba(&raw, 64, 36, &stop).unwrap());
+        let mut dormant = doc.clone();
+        dormant.set_rig_motion_amount(mesh, 1.).unwrap();
+        dormant.objects.clear();
+        assert!(dormant.mesh_rigs[&mesh].has_motion() && !dormant.has_temporal_content());
+        timeline.update_scene_3d(rig, dormant).unwrap();
+        assert!(timeline.scenes3d[&rig].has_rigged_transparent_background());
+        assert_eq!(check_still(&timeline), vec![0; 64 * 36 * 4]);
+
+        // Bypass the checked model edit to test this defensive Plan edge:
+        // new authored camera keys and a transparent imported rig cannot mix.
+        let illegal = timeline.scenes3d.get_mut(&rig).unwrap();
+        illegal.animation.camera.push(SceneCameraKey {
+            ms: 0,
+            value: illegal.camera,
+        });
+        let error = Plan::from_timeline(&timeline).err().unwrap().to_string();
+        assert!(
+            error.contains("не поддерживает прозрачный фон S1"),
+            "{error}"
+        );
     }
 
     #[test]

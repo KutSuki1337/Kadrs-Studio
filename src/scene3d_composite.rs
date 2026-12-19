@@ -6,7 +6,7 @@
 
 use super::scene3d_stream::{MotionSource, MotionSpan};
 use crate::scene3d::SceneId;
-use crate::scene3d_motion::{render_scene_rgb_at, SceneTime};
+use crate::scene3d_motion::{render_scene_rgb_at, render_scene_rgba_at, SceneTime};
 use crate::scene3d_render::{mesh_render_work, render_scene_rgba};
 use crate::timeline::Timeline;
 use anyhow::{ensure, Context, Result};
@@ -128,7 +128,7 @@ impl Plan {
             // The motion pipe must never silently discard a requested A.
             ensure!(
                 !doc.transparent_background || doc.supports_transparent_background(),
-                "Прозрачный фон S1 требует статичной сцены без скелета или анимации только базовых фигур"
+                "Эта 3D-сцена не поддерживает прозрачный фон S1"
             );
             if !raster_slots.contains_key(&doc.id) || temporal {
                 let evaluated_frames = if temporal { end - start } else { 1 };
@@ -170,16 +170,13 @@ impl Plan {
                     motion_pixel_frames <= MAX_MOTION_ACTIVE,
                     "Animated S1 exceeds 240 million active pixel-frames; shorten the animated spans or lower output canvas/FPS"
                 );
-                let straight_alpha = doc.has_animated_transparent_background();
-                ensure!(
-                    !doc.transparent_background || straight_alpha,
-                    "Для анимированного прозрачного S1 нужны ключи базовых фигур или камеры"
-                );
+                // Storage v60 counts authored camera/object keys. The
+                // actual timed renderer also owns active imported rig motion.
                 plan.motion.push(MotionSpan {
                     clip: *clip,
                     start,
                     end,
-                    straight_alpha,
+                    straight_alpha: doc.transparent_background,
                 });
                 continue;
             }
@@ -267,6 +264,12 @@ impl Plan {
             let pixels = match raster.format {
                 RasterFormat::Ppm => {
                     render_scene_rgb_at(doc, SceneTime::at_ms(0), self.width, self.height, cancel)
+                }
+                // A zero-motion or uninstanced rig still owns its authored
+                // v61 asset. Use the evaluated bind raster, never raw skin
+                // coordinates. The existing v59 unrigged path is unchanged.
+                RasterFormat::Pam if doc.has_rigged_transparent_background() => {
+                    render_scene_rgba_at(doc, SceneTime::at_ms(0), self.width, self.height, cancel)
                 }
                 RasterFormat::Pam => render_scene_rgba(doc, self.width, self.height, cancel),
             }

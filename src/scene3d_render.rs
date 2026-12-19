@@ -708,6 +708,33 @@ pub(crate) fn render_scene_rgb_reusing_prepared(
     render_core::<false>(doc, width, height, cancel, &prepared)
 }
 
+/// The same checked immutable acceleration path as prepared RGB, with
+/// direct coverage output for an evaluated transparent pose.
+pub(crate) fn render_scene_rgba_prepared(
+    doc: &SceneDocument,
+    width: u32,
+    height: u32,
+    cancel: &AtomicBool,
+    prepared: &PreparedSceneMeshes,
+) -> Result<Vec<u8>> {
+    check_frame(doc, width, height, cancel)?;
+    render_core::<true>(doc, width, height, cancel, prepared)
+}
+
+/// Reuse unchanged mesh Arcs; build only acceleration for changed posed
+/// meshes. As for prepared RGB, material gain remains outside the BVH.
+pub(crate) fn render_scene_rgba_reusing_prepared(
+    doc: &SceneDocument,
+    width: u32,
+    height: u32,
+    cancel: &AtomicBool,
+    reusable: &PreparedSceneMeshes,
+) -> Result<Vec<u8>> {
+    check_frame(doc, width, height, cancel)?;
+    let prepared = PreparedSceneMeshes::from_validated(doc, cancel, Some(reusable), false)?;
+    render_core::<true>(doc, width, height, cancel, &prepared)
+}
+
 fn require_evaluated(doc: &SceneDocument) -> Result<()> {
     ensure!(
         doc.referenced_mesh_rigs().next().is_none(),
