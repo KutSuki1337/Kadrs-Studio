@@ -44,6 +44,7 @@ pub mod impact;
 pub mod impact_catalog;
 pub mod impact_catalog_draft;
 pub mod impact_duck_offset;
+pub mod impact_flash_offset;
 pub mod impact_preview;
 mod impact_render;
 pub mod impact_v2;

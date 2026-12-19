@@ -3,6 +3,7 @@
 
 use crate::impact::{ImpactPulse, MAX_IMPACT_PULSES};
 use crate::impact_duck_offset::ImpactDuckOffset;
+use crate::impact_flash_offset::ImpactFlashOffset;
 use crate::impact_v2::{ImpactChroma, ImpactChromaDirection};
 use std::collections::BTreeMap;
 
@@ -62,6 +63,48 @@ impl WeightedPulse {
         self.start = first.max(0);
         self.gate_end = (self.end - 1).min(i128::from(samples) - 1);
         (self.start <= self.gate_end).then_some(self)
+    }
+
+    /// Rational video needs its own support test. Rounding to integer
+    /// samples (like `in_audio`) would discard valid fractional frames.
+    fn has_video_sample(self, fps: u32, frames: u64) -> bool {
+        if fps == 0 || frames == 0 {
+            return false;
+        }
+        let rate = i128::from(fps);
+        let unit = i128::from(SAMPLE_RATE);
+        let first = if self.attack == 0 {
+            (self.peak * rate + unit - 1).div_euclid(unit)
+        } else {
+            ((self.peak - i128::from(self.attack)) * rate).div_euclid(unit) + 1
+        }
+        .max(0);
+        first < i128::from(frames) && first * unit < self.end * rate
+    }
+
+    fn weight_at_frame(self, fps: u32, frame: u64) -> f64 {
+        let rate = i128::from(fps);
+        let clock = i128::from(frame) * i128::from(SAMPLE_RATE);
+        let peak = self.peak * rate;
+        let hold_end = self.hold_end * rate;
+        let end = self.end * rate;
+        let shape = if clock < peak {
+            let attack = i128::from(self.attack) * rate;
+            let distance = peak - clock;
+            if distance >= attack {
+                return 0.0;
+            }
+            // Match the existing FFmpeg-facing form `1 - distance/attack`
+            // as well as its shape, so exact catalogue ties remain ties.
+            1.0 - distance as f64 / attack as f64
+        } else if clock <= hold_end {
+            1.0
+        } else if clock < end {
+            (end - clock) as f64 / (i128::from(self.decay) * rate) as f64
+        } else {
+            return 0.0;
+        };
+        self.weight * shape
     }
 
     fn envelope(self, clock: &str) -> String {
@@ -145,10 +188,97 @@ pub(crate) fn apply_impact_video(
     // rounding and no integer floor for frames between sample positions.
     let clock = format!("(n*{SAMPLE_RATE}/{fps})");
     let brightness = channel_curve(pulses, &clock, |pulse| pulse.flash, VIDEO_BRIGHTNESS)?;
+    Some(append_flash(graph, input, &brightness))
+}
+
+/// Move only Flash on the same originally enabled, authored-active pulses
+/// as the old picture route. The support test governs graph inclusion; it
+/// does not truncate/rephase the original signed peak or either slope.
+pub(crate) fn apply_impact_video_shifted(
+    graph: &mut Vec<String>,
+    input: &str,
+    pulses: &[ImpactPulse],
+    offsets: &BTreeMap<u64, ImpactFlashOffset>,
+    fps: u32,
+    total_frames: u64,
+) -> Option<String> {
+    if offsets.is_empty() {
+        return apply_impact_video(graph, input, pulses, fps);
+    }
+    if fps == 0 || total_frames == 0 {
+        return None;
+    }
+    let mut affected_video = false;
+    let mut scene = Vec::with_capacity(pulses.len());
+    for pulse in pulses {
+        let Some(ordinary) = WeightedPulse::new(pulse, pulse.flash, VIDEO_BRIGHTNESS) else {
+            continue;
+        };
+        if let Some(offset) = offsets.get(&pulse.id) {
+            let shifted = WeightedPulse::at_peak(
+                pulse,
+                offset.shifted_peak(pulse.peak_sample),
+                ordinary.weight,
+            );
+            if shifted.has_video_sample(fps, total_frames) {
+                scene.push(shifted);
+                affected_video = true;
+            } else {
+                // A visible Flash moved wholly outside does not revert to
+                // legacy timing. A wholly inert offset does use the old graph.
+                affected_video |= ordinary.has_video_sample(fps, total_frames);
+            }
+        } else {
+            scene.push(ordinary);
+        }
+    }
+    if !affected_video {
+        return apply_impact_video(graph, input, pulses, fps);
+    }
+    if scene.is_empty() {
+        return None;
+    }
+    scene.sort_by_key(|pulse| (pulse.start, pulse.peak, pulse.end));
+    let clock = format!("(n*{SAMPLE_RATE}/{fps})");
+    let brightness = maximum_curve(&clock, &scene);
+    Some(append_flash(graph, input, &brightness))
+}
+
+/// Normalized Flash amplitude for catalogue selection, before the common
+/// brightness scale. Pulse eligibility/physical frame count belong to its
+/// caller, just as for `apply_impact_video_shifted`.
+pub(crate) fn impact_flash_weight_at_frame(
+    pulse: &ImpactPulse,
+    offset: Option<ImpactFlashOffset>,
+    fps: u32,
+    frame: u64,
+) -> f64 {
+    if fps == 0 {
+        return 0.0;
+    }
+    let Some(offset) = offset else {
+        let sample = (i128::from(frame) * i128::from(SAMPLE_RATE)) as f64 / f64::from(fps);
+        // Keep the existing unshifted catalogue scoring and tie behavior.
+        return f64::from(pulse.intensity)
+            * f64::from(pulse.flash)
+            * pulse.weight_at_sample(sample);
+    };
+    let Some(ordinary) = WeightedPulse::new(pulse, pulse.flash, 1.0) else {
+        return 0.0;
+    };
+    WeightedPulse::at_peak(
+        pulse,
+        offset.shifted_peak(pulse.peak_sample),
+        ordinary.weight,
+    )
+    .weight_at_frame(fps, frame)
+}
+
+fn append_flash(graph: &mut Vec<String>, input: &str, brightness: &str) -> String {
     graph.push(format!(
         "[{input}]eq=brightness='{brightness}':eval=frame[{VIDEO_LABEL}]"
     ));
-    Some(VIDEO_LABEL.to_owned())
+    VIDEO_LABEL.to_owned()
 }
 
 const CHROMA_LABEL: &str = "impact_chroma";
@@ -578,6 +708,153 @@ mod tests {
             assert!(picture[area..area + area / 4].iter().all(|&u| u == 121));
             assert!(picture[area + area / 4..].iter().all(|&v| v == 136));
         }
+    }
+
+    #[test]
+    fn flash_offset_preserves_exact_legacy_graph_when_absent_or_inert() {
+        let visible = pulse(0);
+        let between = pulse(44);
+        let duck_only = ImpactPulse {
+            id: 3,
+            flash: 0.0,
+            ..visible
+        };
+        let scene = [visible, between, duck_only];
+        let mut legacy = vec!["prior".to_owned()];
+        let label = apply_impact_video(&mut legacy, "v", &scene, 120);
+        for map in [
+            BTreeMap::new(),
+            BTreeMap::from([
+                (between.id, ImpactFlashOffset::new(19).unwrap()),
+                (duck_only.id, ImpactFlashOffset::new(-19).unwrap()),
+            ]),
+        ] {
+            let mut graph = vec!["prior".to_owned()];
+            assert_eq!(
+                apply_impact_video_shifted(&mut graph, "v", &scene, &map, 120, 4),
+                label
+            );
+            assert_eq!(graph, legacy);
+        }
+
+        let map = BTreeMap::from([(visible.id, ImpactFlashOffset::new(1_600).unwrap())]);
+        let mut graph = vec!["prior".to_owned()];
+        assert_eq!(
+            apply_impact_video_shifted(&mut graph, "v", &[visible], &map, 120, 4),
+            None
+        );
+        assert_eq!(graph, ["prior"]); // moved from frame zero to exclusive EOF
+    }
+
+    #[test]
+    fn flash_offset_signed_support_matches_sampled_positive_ordinals() {
+        let pulse = pulse(0);
+        for fps in [24, 29, 60, 120, 240] {
+            for frames in [0, 1, 2, 7] {
+                for peak in [-4_001, -1, 0, 1, 399, 400, 1_655, 1_656, 4_399, 9_600] {
+                    for (attack_samples, hold_samples, decay_samples) in [
+                        (0, 0, 1),
+                        (440, 0, 720),
+                        (1, 1, 1),
+                        (4_400, 0, 1),
+                        (0, 40, 4_400),
+                    ] {
+                        let pulse = ImpactPulse {
+                            attack_samples,
+                            hold_samples,
+                            decay_samples,
+                            ..pulse
+                        };
+                        let weighted = WeightedPulse::at_peak(&pulse, peak, 1.0);
+                        assert_eq!(
+                            weighted.has_video_sample(fps, frames),
+                            (0..frames).any(|frame| weighted.weight_at_frame(fps, frame) > 0.0),
+                            "{fps} FPS, frames={frames}, peak={peak}, {pulse:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn real_shifted_flash_handles_fractional_29_fps_and_both_signed_programme_edges() {
+        let tools = MediaTools::discover().expect("FFmpeg/FFprobe are required for Impact tests");
+        let narrow = pulse(1_654);
+        let left = ImpactPulse {
+            id: 2,
+            decay_samples: 500,
+            ..pulse(10)
+        };
+        let right = ImpactPulse {
+            id: 3,
+            attack_samples: 800,
+            ..pulse(1_500)
+        };
+        let overlap = ImpactPulse {
+            id: 4,
+            flash: 0.25,
+            ..pulse(0)
+        };
+        let sample = |scene: &[ImpactPulse], offsets: &BTreeMap<_, _>, fps, frames| {
+            for pulse in scene {
+                pulse.validate().unwrap();
+            }
+            let mut graph = Vec::new();
+            let label = apply_impact_video_shifted(&mut graph, "0:v", scene, offsets, fps, frames)
+                .expect("a Flash stage for this physical witness");
+            let frames_arg = frames.to_string();
+            let area = 32 * 18;
+            let bytes = fixture(
+                &tools,
+                &format!("nullsrc=s=32x18:r={fps},format=yuv420p,geq=lum=80:cb=121:cr=136"),
+                &graph,
+                &label,
+                &[
+                    "-frames:v",
+                    &frames_arg,
+                    "-c:v",
+                    "rawvideo",
+                    "-threads:v",
+                    "1",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-f",
+                    "rawvideo",
+                ],
+            );
+            assert_eq!(bytes.len(), frames as usize * area * 3 / 2);
+            bytes
+                .chunks_exact(area * 3 / 2)
+                .map(|p| {
+                    assert!(p[area..area + area / 4].iter().all(|&u| u == 121));
+                    assert!(p[area + area / 4..].iter().all(|&v| v == 136));
+                    i16::from(p[0]) - 80
+                })
+                .collect::<Vec<_>>()
+        };
+        let later = ImpactFlashOffset::new(1).unwrap();
+        // Frame #1 is at 48000/29 = 1655.1724… samples, between the
+        // shifted peak 1655 and exclusive end 1656. Flooring away the
+        // fraction would incorrectly give full gain or discard the frame.
+        let witness = impact_flash_weight_at_frame(&narrow, Some(later), 29, 1);
+        assert!((witness - 24.0 / 29.0).abs() < 1e-10);
+        assert_eq!(sample(&[narrow], &BTreeMap::new(), 29, 3), [0, 0, 0]);
+        let shifted = sample(&[narrow], &BTreeMap::from([(narrow.id, later)]), 29, 3);
+        assert_eq!([shifted[0], shifted[2]], [0, 0]);
+        assert!((48..=54).contains(&shifted[1]), "{shifted:?}");
+
+        // Signed peak -240 leaves a 0.52 decay at the first picture.
+        // Signed peak 1600 is at EOF, but its attack retains 0.50 at #3.
+        // The unshifted overlapping Flash is 0.25, so it must not add.
+        let offsets = BTreeMap::from([
+            (left.id, ImpactFlashOffset::new(-250).unwrap()),
+            (right.id, ImpactFlashOffset::new(100).unwrap()),
+        ]);
+        let lift = sample(&[left, right, overlap], &offsets, 120, 4);
+        assert!((28..=34).contains(&lift[0]), "{lift:?}");
+        assert_eq!([lift[1], lift[2]], [0, 0]);
+        assert!((28..=34).contains(&lift[3]), "{lift:?}");
     }
 
     #[test]

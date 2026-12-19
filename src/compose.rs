@@ -11,7 +11,9 @@ use crate::hfr_pitch_audio::{HfrPitchAudioClock, HfrPitchAudioInput};
 use crate::hfr_pitch_audio_render::{pitch_filter as hfr_pitch_filter, pitch_filter_aac};
 use crate::hfr_pitch_audio_source::{prove_hfr_pitch_audio_source, HfrPitchAudioSourceProof};
 use crate::high_rate_source::{verify_high_rate_source, HighRateSource};
-use crate::impact_render::{apply_impact_audio_shifted, apply_impact_chroma, apply_impact_video};
+use crate::impact_render::{
+    apply_impact_audio_shifted, apply_impact_chroma, apply_impact_video_shifted,
+};
 use crate::media::{
     canvas_filter, command, local_file, sdr_lut_canvas_filter, trail_filter, MediaTools,
     TrackMatteInput, TrackMatteSource, AUDIO_INPUT_FORMATS, INPUT_FORMATS,
@@ -4778,7 +4780,14 @@ fn render_timeline(
         source.append(&mut process, &mut next_input, &mut graph, &mut background);
     }
     let impact = timeline.active_impact_pulses();
-    if let Some(label) = apply_impact_video(&mut graph, &background, &impact, fps) {
+    if let Some(label) = apply_impact_video_shifted(
+        &mut graph,
+        &background,
+        &impact,
+        &timeline.impact_flash_offsets,
+        fps,
+        total_frames,
+    ) {
         background = label;
     }
     let chroma = timeline.active_impact_chroma();

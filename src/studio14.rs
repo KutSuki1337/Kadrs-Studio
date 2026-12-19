@@ -7,6 +7,7 @@ use kadrs::impact::{
 use kadrs::impact_catalog::CATALOG;
 use kadrs::impact_catalog_draft::CatalogDraft;
 use kadrs::impact_duck_offset::{ImpactDuckOffset, MAX_IMPACT_DUCK_OFFSET_SAMPLES};
+use kadrs::impact_flash_offset::{ImpactFlashOffset, MAX_IMPACT_FLASH_OFFSET_SAMPLES};
 use kadrs::impact_preview::{render_impact_ab, render_impact_catalog_ab, ImpactAbFrame};
 use kadrs::impact_v2::{
     plan_impact_from_beats, plan_impact_from_motion, read_impact_manual_preset,
@@ -19,6 +20,7 @@ use kadrs::motion_impact::DEFAULT_ACCELERATION_THRESHOLD;
 const MODAL_ID: &str = "kadrs.impact.v14";
 const SAMPLES_PER_MS: u64 = IMPACT_SAMPLE_RATE as u64 / 1000;
 const FLASH_COLOR: C = design::TITLE;
+const SHIFTED_FLASH_PLOT_COLOR: C = C::from_rgb(255, 157, 63);
 const DUCK_COLOR: C = design::VIDEO;
 
 #[derive(Default)]
@@ -372,6 +374,36 @@ struct Draft {
     chroma: ChromaControls,
     duck_text: String,
     original_duck: Option<ImpactDuckOffset>,
+    flash_text: String,
+    original_flash: Option<ImpactFlashOffset>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct OffsetLocks {
+    duck: bool,
+    flash: bool,
+}
+
+const DUCK_EDIT_LOCKED: &str =
+    "Снимите блокировку редактирования аудиодорожек, чтобы сдвинуть приглушение.";
+const FLASH_EDIT_LOCKED: &str =
+    "Снимите блокировку редактирования V1 и видеодорожек PiP, чтобы сдвинуть вспышку.";
+
+impl OffsetLocks {
+    fn for_timeline(cut: &Timeline) -> Self {
+        Self {
+            duck: !cut.track_locks.audio_edit.is_empty(),
+            flash: cut.track_locks.v1_edit || !cut.track_locks.video_edit.is_empty(),
+        }
+    }
+
+    fn permits_removal(
+        self,
+        duck: Option<ImpactDuckOffset>,
+        flash: Option<ImpactFlashOffset>,
+    ) -> bool {
+        !(self.duck && duck.is_some() || self.flash && flash.is_some())
+    }
 }
 
 impl Draft {
@@ -383,6 +415,8 @@ impl Draft {
             chroma: ChromaControls::default(),
             duck_text: "0".into(),
             original_duck: None,
+            flash_text: "0".into(),
+            original_flash: None,
         }
     }
 
@@ -422,6 +456,7 @@ impl Draft {
         Ok(ImpactManualPreset {
             fx,
             duck_offset: parse_duck_offset(&self.duck_text)?,
+            flash_offset: parse_flash_offset(&self.flash_text)?,
         })
     }
 
@@ -431,9 +466,13 @@ impl Draft {
             .duck_offset
             .map_or(0, ImpactDuckOffset::samples)
             .to_string();
+        self.flash_text = preset
+            .flash_offset
+            .map_or(0, ImpactFlashOffset::samples)
+            .to_string();
     }
 
-    fn checked(&self) -> Result<ImpactPulse> {
+    fn checked(&self, locks: OffsetLocks) -> Result<(ImpactPulse, ImpactManualPreset)> {
         let peak = self
             .parsed_peak()
             .context("Пик в сэмплах должен быть целым неотрицательным числом.")?;
@@ -442,13 +481,21 @@ impl Draft {
             ..self.pulse
         };
         pulse.validate()?;
-        self.manual_preset()?;
-        Ok(pulse)
+        let preset = self.manual_preset()?;
+        anyhow::ensure!(
+            !locks.duck || preset.duck_offset == self.original_duck,
+            "{DUCK_EDIT_LOCKED}"
+        );
+        anyhow::ensure!(
+            !locks.flash || preset.flash_offset == self.original_flash,
+            "{FLASH_EDIT_LOCKED}"
+        );
+        Ok((pulse, preset))
     }
 }
 
-/// Parse only a signed integer number of 48 kHz stereo sample pairs.
-fn parse_duck_offset(raw: &str) -> Result<Option<ImpactDuckOffset>> {
+/// Parse only a signed integer number of 48 kHz sample pairs, not milliseconds.
+fn parse_offset_samples(raw: &str, channel: &str, limit: i32) -> Result<i32> {
     let (negative, digits) =
         if let Some(digits) = raw.strip_prefix('-').or_else(|| raw.strip_prefix('−')) {
             (true, digits)
@@ -457,17 +504,28 @@ fn parse_duck_offset(raw: &str) -> Result<Option<ImpactDuckOffset>> {
         };
     anyhow::ensure!(
         (1..=4).contains(&digits.len()) && digits.bytes().all(|byte| byte.is_ascii_digit()),
-        "Введите целое смещение приглушения от -9600 до +9600 сэмплов."
+        "Введите целое смещение {channel} от -{limit} до +{limit} сэмплов."
     );
     let magnitude = digits.parse::<i32>()?;
-    let sample = if negative { -magnitude } else { magnitude };
-    if sample == 0 {
-        Ok(None)
-    } else {
-        ImpactDuckOffset::new(sample)
-            .map(Some)
-            .context("Смещение приглушения вне диапазона -9600…+9600 сэмплов.")
-    }
+    anyhow::ensure!(
+        magnitude <= limit,
+        "Смещение {channel} вне диапазона -{limit}…+{limit} сэмплов."
+    );
+    Ok(if negative { -magnitude } else { magnitude })
+}
+
+fn parse_duck_offset(raw: &str) -> Result<Option<ImpactDuckOffset>> {
+    let sample = parse_offset_samples(raw, "приглушения", MAX_IMPACT_DUCK_OFFSET_SAMPLES)?;
+    (sample != 0)
+        .then(|| ImpactDuckOffset::new(sample))
+        .transpose()
+}
+
+fn parse_flash_offset(raw: &str) -> Result<Option<ImpactFlashOffset>> {
+    let sample = parse_offset_samples(raw, "вспышки", MAX_IMPACT_FLASH_OFFSET_SAMPLES)?;
+    (sample != 0)
+        .then(|| ImpactFlashOffset::new(sample))
+        .transpose()
 }
 
 #[derive(Clone, Copy)]
@@ -546,6 +604,7 @@ impl ImpactUi {
         pulse: ImpactPulse,
         chroma: Option<ImpactChroma>,
         duck: Option<ImpactDuckOffset>,
+        flash: Option<ImpactFlashOffset>,
         stamp: Stamp,
     ) {
         self.selected = Some(pulse.id);
@@ -553,6 +612,8 @@ impl ImpactUi {
         draft.chroma = ChromaControls::from_effect(chroma);
         draft.duck_text = duck.map_or(0, ImpactDuckOffset::samples).to_string();
         draft.original_duck = duck;
+        draft.flash_text = flash.map_or(0, ImpactFlashOffset::samples).to_string();
+        draft.original_flash = flash;
         self.editing = Some(draft);
         self.manual_stamp = Some(stamp);
     }
@@ -582,15 +643,8 @@ impl Studio {
         let stamp = Stamp::of(self);
         let chroma = self.cut.impact_chroma.get(&pulse.id).copied();
         let duck = self.cut.impact_duck_offsets.get(&pulse.id).copied();
-        self.impact14.select(pulse, chroma, duck, stamp);
-    }
-
-    fn impact_duck_locked(&self) -> bool {
-        self.cut.audio_tracks.iter().any(|track| {
-            self.cut
-                .track_locks
-                .is_edit_locked(EditLane::Audio(track.id))
-        })
+        let flash = self.cut.impact_flash_offsets.get(&pulse.id).copied();
+        self.impact14.select(pulse, chroma, duck, flash, stamp);
     }
 
     pub(super) fn impact_open(&mut self, ctx: &egui::Context) {
@@ -688,7 +742,7 @@ impl Studio {
         let duration = samples_for_ms(self.len());
         let cursor = cursor_sample(self.at, self.len());
         let pulses = &self.cut.impact_pulses;
-        let audio_locked = self.impact_duck_locked();
+        let offset_locks = OffsetLocks::for_timeline(&self.cut);
         let manual_current = self
             .impact14
             .manual_stamp
@@ -724,7 +778,7 @@ impl Studio {
                     duration,
                     cursor,
                     max_body,
-                    audio_locked,
+                    offset_locks,
                     manual_current,
                 )
             });
@@ -1340,24 +1394,13 @@ impl Studio {
                 let Some(draft) = &self.impact14.editing else {
                     return;
                 };
-                let pulse = match draft.checked() {
-                    Ok(pulse) => pulse,
+                let (pulse, preset) = match draft.checked(OffsetLocks::for_timeline(&self.cut)) {
+                    Ok(edit) => edit,
                     Err(error) => {
                         self.impact14.error(format!("{error:#}"));
                         return;
                     }
                 };
-                let duck = match parse_duck_offset(&draft.duck_text) {
-                    Ok(duck) => duck,
-                    Err(error) => {
-                        self.impact14.error(format!("{error:#}"));
-                        return;
-                    }
-                };
-                if self.impact_duck_locked() && duck != draft.original_duck {
-                    self.impact14.error("Снимите блокировку редактирования с аудиодорожек, чтобы сдвинуть приглушение.");
-                    return;
-                }
                 let mut next = self.cut.impact_pulses.clone();
                 if draft.existing {
                     if let Some(slot) = next.iter_mut().find(|slot| slot.id == pulse.id) {
@@ -1369,22 +1412,27 @@ impl Studio {
                 } else {
                     next.push(pulse);
                 }
-                let effect = draft.chroma.effect();
                 let mut chroma = self.cut.impact_chroma.clone();
-                if let Some(effect) = effect {
+                if let Some(effect) = preset.fx.chroma {
                     chroma.insert(pulse.id, effect);
                 } else {
                     chroma.remove(&pulse.id);
                 }
-                let mut offsets = self.cut.impact_duck_offsets.clone();
-                if let Some(duck) = duck {
-                    offsets.insert(pulse.id, duck);
+                let mut duck_offsets = self.cut.impact_duck_offsets.clone();
+                if let Some(duck) = preset.duck_offset {
+                    duck_offsets.insert(pulse.id, duck);
                 } else {
-                    offsets.remove(&pulse.id);
+                    duck_offsets.remove(&pulse.id);
+                }
+                let mut flash_offsets = self.cut.impact_flash_offsets.clone();
+                if let Some(flash) = preset.flash_offset {
+                    flash_offsets.insert(pulse.id, flash);
+                } else {
+                    flash_offsets.remove(&pulse.id);
                 }
                 if self
                     .mutate(move |cut| {
-                        cut.set_impact_state_with_duck_offsets(next, chroma, offsets)
+                        cut.set_impact_state_with_offsets(next, chroma, duck_offsets, flash_offsets)
                     })
                     .is_some()
                 {
@@ -1397,6 +1445,29 @@ impl Studio {
                 }
             }
             Action::Remove(id) => {
+                if !self
+                    .impact14
+                    .manual_stamp
+                    .as_ref()
+                    .is_some_and(|stamp| stamp.matches(self))
+                    || !self
+                        .impact14
+                        .editing
+                        .as_ref()
+                        .is_some_and(|draft| draft.existing && draft.pulse.id == id)
+                {
+                    self.impact14
+                        .error("Монтаж изменился. Снова выберите маркер.");
+                    return;
+                }
+                if !OffsetLocks::for_timeline(&self.cut).permits_removal(
+                    self.cut.impact_duck_offsets.get(&id).copied(),
+                    self.cut.impact_flash_offsets.get(&id).copied(),
+                ) {
+                    self.impact14
+                        .error("Снимите блокировку дорожек, связанных со смещениями маркера.");
+                    return;
+                }
                 let linked_brush = self
                     .cut
                     .temporal_impacts
@@ -1521,7 +1592,7 @@ fn show_impact(
     duration: u64,
     cursor: u64,
     max_body: f32,
-    audio_locked: bool,
+    offset_locks: OffsetLocks,
     manual_current: bool,
 ) -> Option<Action> {
     let mut action = None;
@@ -1562,7 +1633,7 @@ fn show_impact(
         }
         Mode::Manual => {}
     }
-    ui.weak("Один пик: вспышка, приглушение и сдвиг цветности. Клип и исходник не меняются.");
+    ui.weak("Исходный пик маркера остаётся на месте. Смещения вспышки, приглушения и цветности независимы.");
     egui::ScrollArea::vertical()
         .id_salt("kadrs.impact.body")
         .max_height(max_body)
@@ -1614,7 +1685,7 @@ fn show_impact(
             });
             ui.separator();
             if let Some(draft) = &mut state.editing {
-                let effect = show_draft(ui, draft, duration, cursor, audio_locked);
+                let effect = show_draft(ui, draft, duration, cursor, offset_locks);
                 if effect.is_some() {
                     action = effect;
                 }
@@ -1632,7 +1703,7 @@ fn show_impact(
                             for (label, preset) in BUILTIN_IMPACT_PRESETS {
                                 if ui
                                     .selectable_label(draft.pulse.preset() == preset, label)
-                                    .on_hover_text("Меняет форму импульса; ваше смещение приглушения сохраняется.")
+                                    .on_hover_text("Меняет форму импульса; ваши смещения вспышки и приглушения сохраняются.")
                                     .clicked()
                                 {
                                     draft.apply_preset(preset);
@@ -1672,14 +1743,7 @@ fn show_impact(
     if let Some(draft) = &state.editing {
         if !manual_current {
             ui.label(Rich::new("Монтаж изменился. Снова выберите маркер.").color(C::LIGHT_RED));
-        } else if audio_locked
-            && parse_duck_offset(&draft.duck_text).is_ok_and(|duck| duck != draft.original_duck)
-        {
-            ui.label(
-                Rich::new("Снимите блокировку редактирования аудио перед изменением смещения.")
-                    .color(C::LIGHT_RED),
-            );
-        } else if let Err(error) = draft.checked() {
+        } else if let Err(error) = draft.checked(offset_locks) {
             ui.label(Rich::new(format!("Проверьте параметры: {error:#}")).color(C::LIGHT_RED));
         }
     }
@@ -1697,8 +1761,7 @@ fn show_impact(
             } else {
                 "Добавить маркер"
             };
-            let valid = manual_current && draft.checked().is_ok() && (!audio_locked ||
-                parse_duck_offset(&draft.duck_text).is_ok_and(|duck| duck == draft.original_duck));
+            let valid = manual_current && draft.checked(offset_locks).is_ok();
             let button = if valid {
                 egui::Button::new(Rich::new(text).strong().color(design::BACKGROUND))
                     .fill(design::MINT)
@@ -1710,9 +1773,9 @@ fn show_impact(
             }
             if draft.existing
                 && ui
-                    .add_enabled(manual_current && (!audio_locked || draft.original_duck.is_none()), egui::Button::new("Удалить маркер"))
-                    .on_hover_text("Удаляет маркер, его сдвиг приглушения и связи с Temporal Brush. Можно отменить.")
-                    .on_disabled_hover_text("Обновите выбранный маркер или снимите блокировку его аудиосмещения.")
+                    .add_enabled(manual_current && offset_locks.permits_removal(draft.original_duck, draft.original_flash), egui::Button::new("Удалить маркер"))
+                    .on_hover_text("Удаляет маркер, его смещения и связи с Temporal Brush. Можно отменить.")
+                    .on_disabled_hover_text("Обновите выбранный маркер или снимите блокировку дорожек, связанных со смещениями.")
                     .clicked()
             {
                 action = Some(Action::Remove(draft.pulse.id));
@@ -2344,7 +2407,7 @@ fn show_draft(
     draft: &mut Draft,
     duration: u64,
     cursor: u64,
-    audio_locked: bool,
+    offset_locks: OffsetLocks,
 ) -> Option<Action> {
     let mut action = None;
     section(
@@ -2425,7 +2488,12 @@ fn show_draft(
     let duck_hint = parse_duck_offset(&draft.duck_text)
         .ok()
         .map(|offset| offset.map_or(0, ImpactDuckOffset::samples));
-    draw_envelope(ui, &draft.pulse, duration, duck_hint);
+    let peak_valid = draft.parsed_peak().is_some() && draft.pulse.validate().is_ok();
+    let flash_hint = peak_valid
+        .then(|| parse_flash_offset(&draft.flash_text).ok())
+        .flatten()
+        .map(|offset| offset.map_or(0, ImpactFlashOffset::samples));
+    draw_envelope(ui, &draft.pulse, duration, duck_hint, flash_hint);
     ui.horizontal_wrapped(|ui| {
         span(ui, "Атака", &mut draft.pulse.attack_samples, 0);
         span(ui, "Удержание", &mut draft.pulse.hold_samples, 0);
@@ -2439,12 +2507,20 @@ fn show_draft(
         channel(ui, "Вспышка", &mut draft.pulse.flash);
         channel(ui, "Приглушение", &mut draft.pulse.duck);
     });
+    flash_offset_form(
+        ui,
+        &mut draft.flash_text,
+        &draft.pulse,
+        duration,
+        peak_valid,
+        offset_locks.flash,
+    );
     duck_offset_form(
         ui,
         &mut draft.duck_text,
         &draft.pulse,
         duration,
-        audio_locked,
+        offset_locks.duck,
     );
     ui.separator();
     section(ui, "ЦВЕТНОСТЬ Cb/Cr", design::MINT);
@@ -2458,6 +2534,75 @@ fn show_draft(
         "Кривые показывают один маркер. При наложении берётся максимум отдельно для видео и звука.",
     );
     action
+}
+
+fn flash_offset_form(
+    ui: &mut egui::Ui,
+    raw: &mut String,
+    pulse: &ImpactPulse,
+    duration: u64,
+    peak_valid: bool,
+    locked: bool,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Смещение вспышки");
+        let size = egui::vec2(104.0, ui.spacing().interact_size.y);
+        ui.add_enabled_ui(!locked, |ui| {
+            ui.add_sized(
+                size,
+                egui::TextEdit::singleline(raw)
+                    .id_salt("kadrs.impact.flash_offset")
+                    .font(egui::TextStyle::Monospace)
+                    .min_size(size)
+                    .char_limit(16),
+            )
+            .on_hover_text("Целое число сэмплов 48 кГц. Плюс позже, минус раньше.");
+            ui.weak("сэмпл.");
+            if ui
+                .small_button("Обнулить")
+                .on_hover_text("Обнулить только смещение вспышки.")
+                .clicked()
+            {
+                raw.clear();
+                raw.push('0');
+            }
+        })
+        .response
+        .on_disabled_hover_text(FLASH_EDIT_LOCKED);
+    });
+    ui.weak(format!(
+        "-{0}…+{0} · плюс позже, минус раньше. Смещение не меняет маркер или звук.",
+        MAX_IMPACT_FLASH_OFFSET_SAMPLES
+    ));
+    match parse_flash_offset(raw) {
+        Ok(None) => {
+            ui.weak("0: вспышка без смещения.");
+        }
+        Ok(Some(_)) if !peak_valid => {
+            ui.weak("Сначала укажите корректный исходный пик маркера.");
+        }
+        Ok(Some(offset)) => {
+            let peak = offset.shifted_peak(pulse.peak_sample);
+            ui.label(
+                Rich::new(format!(
+                    "Пик вспышки: {peak} сэмпл. · смещение {:+.3} мс",
+                    f64::from(offset.samples()) / SAMPLES_PER_MS as f64,
+                ))
+                .small()
+                .color(FLASH_COLOR),
+            );
+            if pulse.peak_sample >= duration {
+                ui.weak("Исходный пик вне проекта: сдвиг не включает вспышку.");
+            } else if pulse.flash == 0.0 || pulse.intensity == 0.0 {
+                ui.weak("Смещение можно сохранить, но сейчас вспышка выключена.");
+            } else if peak < 0 || peak >= i128::from(duration) {
+                ui.weak("Пик вне монтажного окна. Видна только часть огибающей, попавшая в него.");
+            }
+        }
+        Err(error) => {
+            ui.label(Rich::new(format!("{error:#}")).small().color(C::LIGHT_RED));
+        }
+    }
 }
 
 fn duck_offset_form(
@@ -2601,7 +2746,13 @@ fn pulse_label(pulse: &ImpactPulse, duration: u64) -> String {
 
 /// Visual guidance only. Shift the curve, then intersect it with Program;
 /// don't clip the legacy *local* attack first (it may move into Program).
-fn shifted_duck_hint(pulse: &ImpactPulse, program_sample: f64, duration: u64, shift: i32) -> f32 {
+fn shifted_channel_hint(
+    pulse: &ImpactPulse,
+    program_sample: f64,
+    duration: u64,
+    shift: i32,
+    channel: f32,
+) -> f32 {
     if pulse.peak_sample >= duration || program_sample < 0.0 || program_sample >= duration as f64 {
         return 0.0;
     }
@@ -2622,10 +2773,19 @@ fn shifted_duck_hint(pulse: &ImpactPulse, program_sample: f64, duration: u64, sh
     } else {
         (hold + decay - local) / decay
     };
-    (shape * f64::from(pulse.intensity) * f64::from(pulse.duck)) as f32
+    (shape * f64::from(pulse.intensity) * f64::from(channel)) as f32
 }
 
-fn draw_envelope(ui: &mut egui::Ui, pulse: &ImpactPulse, duration: u64, offset: Option<i32>) {
+fn draw_envelope(
+    ui: &mut egui::Ui,
+    pulse: &ImpactPulse,
+    duration: u64,
+    duck_offset: Option<i32>,
+    flash_offset: Option<i32>,
+) {
+    let active_flash = flash_offset.filter(|offset| {
+        *offset != 0 && pulse.peak_sample < duration && pulse.flash > 0.0 && pulse.intensity > 0.0
+    });
     ui.horizontal_wrapped(|ui| {
         ui.label(
             Rich::new("ОГИБАЮЩАЯ ЧЕРНОВИКА")
@@ -2636,7 +2796,10 @@ fn draw_envelope(ui: &mut egui::Ui, pulse: &ImpactPulse, duration: u64, offset: 
         ui.label(Rich::new("Сила").small().color(design::MINT));
         ui.label(Rich::new("Вспышка").small().color(FLASH_COLOR));
         ui.label(Rich::new("Приглушение").small().color(DUCK_COLOR));
-        if offset.is_some_and(|offset| offset != 0) {
+        if active_flash.is_some() {
+            ui.weak("Оранжевый штрих: пик вспышки в пределах проекта");
+        }
+        if duck_offset.is_some_and(|offset| offset != 0) {
             ui.weak("Синий штрих: пик приглушения");
         }
     });
@@ -2651,14 +2814,18 @@ fn draw_envelope(ui: &mut egui::Ui, pulse: &ImpactPulse, duration: u64, offset: 
     let attack_start = (peak - f64::from(pulse.attack_samples)).max(0.0);
     let hold_end = peak + f64::from(pulse.hold_samples);
     let decay_end = hold_end + f64::from(pulse.decay_samples);
-    let shifted = offset
+    let shifted_duck = duck_offset
         .filter(|offset| *offset != 0)
         .map(|offset| peak + f64::from(offset));
-    let audio_start = shifted.map(|at| (at - f64::from(pulse.attack_samples)).max(0.0));
-    let audio_end =
-        shifted.map(|at| at + f64::from(pulse.hold_samples) + f64::from(pulse.decay_samples));
-    let union_start = audio_start.map_or(attack_start, |v| v.min(attack_start));
-    let union_end = audio_end.map_or(decay_end, |v| v.max(decay_end));
+    let shifted_flash = active_flash.map(|offset| peak + f64::from(offset));
+    let (union_start, union_end) = [shifted_duck, shifted_flash].into_iter().flatten().fold(
+        (attack_start, decay_end),
+        |(start, end), at| {
+            let next_start = (at - f64::from(pulse.attack_samples)).max(0.0);
+            let next_end = at + f64::from(pulse.hold_samples) + f64::from(pulse.decay_samples);
+            (start.min(next_start), end.max(next_end))
+        },
+    );
     let pad = ((union_end - union_start) * 0.06).max(SAMPLES_PER_MS as f64 * 8.0);
     let start = (union_start - pad).max(0.0);
     let end = union_end + pad;
@@ -2691,14 +2858,26 @@ fn draw_envelope(ui: &mut egui::Ui, pulse: &ImpactPulse, duration: u64, offset: 
         ],
         egui::Stroke::new(1.0_f32, design::MUTED),
     );
-    if let Some(audio_peak) = shifted.filter(|at| (start..=end).contains(at)) {
-        let px = x(audio_peak);
-        for row in (0..17).step_by(2) {
+    // Alternate the stroke rows so simultaneous independent peaks remain
+    // distinguishable even if their x-coordinates coincide.
+    for (shifted, color, first_row) in [
+        (shifted_duck, DUCK_COLOR, 0),
+        (
+            shifted_flash.filter(|at| (0.0..duration as f64).contains(at)),
+            SHIFTED_FLASH_PLOT_COLOR,
+            1,
+        ),
+    ] {
+        let Some(at) = shifted.filter(|at| (start..=end).contains(at)) else {
+            continue;
+        };
+        let px = x(at);
+        for row in (first_row..17).step_by(2) {
             let top = rect.top() + rect.height() * row as f32 / 17.0;
             let bottom = rect.top() + rect.height() * (row + 1) as f32 / 17.0;
             painter.line_segment(
                 [egui::pos2(px, top), egui::pos2(px, bottom)],
-                egui::Stroke::new(1.0_f32, DUCK_COLOR),
+                egui::Stroke::new(1.0_f32, color),
             );
         }
     }
@@ -2734,7 +2913,7 @@ fn draw_envelope(ui: &mut egui::Ui, pulse: &ImpactPulse, duration: u64, offset: 
         hold_end,
         decay_end,
     ]);
-    if let Some(ap) = shifted {
+    for ap in [shifted_duck, shifted_flash].into_iter().flatten() {
         samples.extend([
             (ap - f64::from(pulse.attack_samples)).max(start),
             (ap - 0.001).max(start),
@@ -2754,14 +2933,21 @@ fn draw_envelope(ui: &mut egui::Ui, pulse: &ImpactPulse, duration: u64, offset: 
     for sample in samples {
         let at_x = x(sample);
         let strength = pulse.weight_at_sample(sample) as f32 * pulse.intensity;
-        let (flash_at, plain_duck) = pulse.effect_at_sample(sample);
+        let (plain_flash, plain_duck) = pulse.effect_at_sample(sample);
         envelope.push(egui::pos2(at_x, y(strength)));
-        flash.push(egui::pos2(at_x, y(flash_at)));
-        if let Some(offset) = offset {
+        if let Some(offset) = flash_offset {
+            let level = if offset == 0 {
+                plain_flash
+            } else {
+                shifted_channel_hint(pulse, sample, duration, offset, pulse.flash)
+            };
+            flash.push(egui::pos2(at_x, y(level)));
+        }
+        if let Some(offset) = duck_offset {
             let level = if offset == 0 {
                 plain_duck
             } else {
-                shifted_duck_hint(pulse, sample, duration, offset)
+                shifted_channel_hint(pulse, sample, duration, offset, pulse.duck)
             };
             duck.push(egui::pos2(at_x, y(level)));
         }
@@ -2770,10 +2956,17 @@ fn draw_envelope(ui: &mut egui::Ui, pulse: &ImpactPulse, duration: u64, offset: 
         envelope,
         egui::Stroke::new(2.0_f32, design::MINT),
     ));
-    painter.add(egui::Shape::line(
-        flash,
-        egui::Stroke::new(1.6_f32, FLASH_COLOR),
-    ));
+    if !flash.is_empty() {
+        let plot_color = if active_flash.is_some() {
+            SHIFTED_FLASH_PLOT_COLOR
+        } else {
+            FLASH_COLOR
+        };
+        painter.add(egui::Shape::line(
+            flash,
+            egui::Stroke::new(1.6_f32, plot_color),
+        ));
+    }
     if !duck.is_empty() {
         painter.add(egui::Shape::line(
             duck,
@@ -2837,13 +3030,19 @@ mod tests {
             true,
         );
         assert_eq!(ms_text(24_001), "500.021");
-        assert_eq!(draft.checked().unwrap().peak_sample, 24_001);
+        assert_eq!(
+            draft.checked(OffsetLocks::default()).unwrap().0.peak_sample,
+            24_001
+        );
         assert_eq!(ms_to_samples(500.021), 24_001);
         assert_eq!(cursor_sample(500, 500), 23_999);
         draft.peak_text = "24002".into();
-        assert_eq!(draft.checked().unwrap().peak_sample, 24_002);
+        assert_eq!(
+            draft.checked(OffsetLocks::default()).unwrap().0.peak_sample,
+            24_002
+        );
         draft.peak_text = "oops".into();
-        assert!(draft.checked().is_err());
+        assert!(draft.checked(OffsetLocks::default()).is_err());
     }
 
     #[test]
@@ -2903,12 +3102,12 @@ mod tests {
                 offset_samples: -48,
             }),
         });
-        assert_eq!(draft.checked()?.peak_sample, 24_001);
+        assert_eq!(draft.checked(OffsetLocks::default())?.0.peak_sample, 24_001);
         assert_eq!(draft.preset_fx().chroma.unwrap().offset_samples, -48);
         draft.chroma.amount = 0;
         assert!(draft.preset_fx().chroma.is_none());
         draft.chroma.amount = 13;
-        assert!(draft.checked().is_err());
+        assert!(draft.checked(OffsetLocks::default()).is_err());
         Ok(())
     }
 
@@ -2937,31 +3136,139 @@ mod tests {
         draft.duck_text = "-1".into();
         let stored = draft.manual_preset()?;
         assert_eq!(stored.duck_offset.unwrap().samples(), -1);
-        assert_eq!(draft.checked()?, original);
+        assert_eq!(draft.checked(OffsetLocks::default())?.0, original);
         draft.apply_preset(BUILTIN_IMPACT_PRESETS[0].1);
         assert_eq!(parse_duck_offset(&draft.duck_text)?.unwrap().samples(), -1);
         draft.set_manual_preset(ImpactManualPreset {
             fx: stored.fx,
             duck_offset: None,
+            flash_offset: None,
         });
         assert_eq!(draft.manual_preset()?.duck_offset, None);
-        assert_eq!(draft.checked()?, original);
+        assert_eq!(draft.checked(OffsetLocks::default())?.0, original);
         Ok(())
     }
 
     #[test]
-    fn guide_moves_only_duck_and_clips_after_signed_shift() -> Result<()> {
+    fn manual_flash_signed_samples_compose_with_duck_and_old_presets() -> Result<()> {
+        assert_eq!(parse_flash_offset("+19")?.unwrap().samples(), 19);
+        assert_eq!(parse_flash_offset("−9600")?.unwrap().samples(), -9600);
+        assert_eq!(parse_flash_offset("+9600")?.unwrap().samples(), 9600);
+        for zero in ["0", "-0", "−0", "+0"] {
+            assert_eq!(parse_flash_offset(zero)?, None);
+        }
+        for bad in [
+            "", "+", "−", "-9601", "9601", "1.25", "2e2", " 3", "00000", "−+1",
+        ] {
+            assert!(parse_flash_offset(bad).is_err(), "{bad}");
+        }
+        let pulse = ImpactPulse::from_preset(47, 26_993, ImpactPreset::default())?;
+        let mut draft = Draft::new(pulse, true);
+        draft.duck_text = "-3187".into();
+        draft.flash_text = "+19".into();
+        draft.chroma.offset_samples = -941;
+        draft.chroma.amount = 5;
+        let (unchanged, preset) = draft.checked(OffsetLocks::default())?;
+        assert_eq!(unchanged, pulse);
+        assert_eq!(
+            preset.flash_offset.unwrap().shifted_peak(pulse.peak_sample),
+            27_012
+        );
+        assert_eq!(preset.duck_offset.unwrap().samples(), -3187);
+        assert_eq!(preset.fx.chroma.unwrap().offset_samples, -941);
+        draft.apply_preset(BUILTIN_IMPACT_PRESETS[0].1);
+        assert_eq!(draft.manual_preset()?.flash_offset, preset.flash_offset);
+        draft.set_manual_preset(preset);
+        assert_eq!(draft.checked(OffsetLocks::default())?, (pulse, preset));
+        draft.set_manual_preset(ImpactManualPreset {
+            flash_offset: None,
+            ..preset
+        });
+        assert_eq!(draft.flash_text, "0");
+        let (unchanged, old) = draft.checked(OffsetLocks::default())?;
+        assert_eq!(unchanged, pulse);
+        assert_eq!(old.flash_offset, None);
+        assert_eq!(old.duck_offset, preset.duck_offset);
+        Ok(())
+    }
+
+    #[test]
+    fn manual_offset_locks_gate_only_their_own_change_or_owner_removal() -> Result<()> {
+        let pulse = ImpactPulse::from_preset(7, 26_993, ImpactPreset::default())?;
+        let mut state = ImpactUi::default();
+        let duck = Some(ImpactDuckOffset::new(19)?);
+        let flash = Some(ImpactFlashOffset::new(-3187)?);
+        state.select(pulse, None, duck, flash, Stamp { rev: 9, file: None });
+        let draft = state.editing.as_mut().unwrap();
+        assert_eq!(&draft.duck_text, "19");
+        assert_eq!(&draft.flash_text, "-3187");
+        let audio_lock = OffsetLocks {
+            duck: true,
+            flash: false,
+        };
+        let video_lock = OffsetLocks {
+            duck: false,
+            flash: true,
+        };
+        let both = OffsetLocks {
+            duck: true,
+            flash: true,
+        };
+        let original = draft.manual_preset()?;
+        draft.checked(both)?;
+        draft.flash_text = "+6271".into();
+        assert!(draft.checked(audio_lock).is_ok());
+        assert!(draft.checked(video_lock).is_err());
+        // A whole-preset import cannot clear a locked Flash offset.
+        draft.set_manual_preset(ImpactManualPreset {
+            flash_offset: None,
+            ..original
+        });
+        assert!(draft.checked(video_lock).is_err());
+        draft.set_manual_preset(original);
+        draft.duck_text = "0".into();
+        assert!(draft.checked(audio_lock).is_err());
+        assert!(draft.checked(video_lock).is_ok());
+        assert!(audio_lock.permits_removal(None, flash));
+        assert!(video_lock.permits_removal(duck, None));
+        assert!(!audio_lock.permits_removal(duck, flash));
+        assert!(!video_lock.permits_removal(duck, flash));
+        Ok(())
+    }
+
+    #[test]
+    fn draft_guides_translate_each_channel_without_moving_the_marker() -> Result<()> {
         let mut pulse = ImpactPulse::from_preset(1, 10, ImpactPreset::default())?;
         pulse.attack_samples = 20;
         pulse.hold_samples = 20;
         pulse.decay_samples = 40;
         pulse.intensity = 1.0;
         pulse.duck = 0.5;
-        assert_eq!(shifted_duck_hint(&pulse, 15.0, 100, 20), 0.125);
-        assert_eq!(shifted_duck_hint(&pulse, 30.0, 100, 20), 0.5);
-        assert_eq!(shifted_duck_hint(&pulse, 0.0, 100, -20), 0.5);
-        assert_eq!(shifted_duck_hint(&pulse, 100.0, 100, 20), 0.0);
-        assert_eq!(shifted_duck_hint(&pulse, 0.0, 10, -20), 0.0);
+        pulse.flash = 0.75;
+        assert_eq!(
+            shifted_channel_hint(&pulse, 15.0, 100, 20, pulse.duck),
+            0.125
+        );
+        assert_eq!(shifted_channel_hint(&pulse, 30.0, 100, 20, pulse.duck), 0.5);
+        assert_eq!(shifted_channel_hint(&pulse, 0.0, 100, -20, pulse.duck), 0.5);
+        assert_eq!(
+            shifted_channel_hint(&pulse, 100.0, 100, 20, pulse.duck),
+            0.0
+        );
+        assert_eq!(shifted_channel_hint(&pulse, 0.0, 10, -20, pulse.duck), 0.0);
+        assert_eq!(
+            shifted_channel_hint(&pulse, 0.0, 100, -20, pulse.flash),
+            0.75
+        );
+        assert_eq!(shifted_channel_hint(&pulse, 0.0, 100, 20, pulse.flash), 0.0);
+        assert_eq!(
+            shifted_channel_hint(&pulse, 80.0, 100, 20, pulse.flash),
+            0.1875
+        );
+        assert_eq!(
+            shifted_channel_hint(&pulse, 90.0, 100, 20, pulse.flash),
+            0.0
+        );
         assert_eq!(pulse.peak_sample, 10);
         Ok(())
     }
@@ -2990,7 +3297,7 @@ mod tests {
         let pulse = ImpactPulse::from_preset(3, 45_009, ImpactPreset::default()).unwrap();
         let mut draft = Draft::new(pulse, true);
         draft.apply_preset(BUILTIN_IMPACT_PRESETS[2].1);
-        let edited = draft.checked().unwrap();
+        let edited = draft.checked(OffsetLocks::default()).unwrap().0;
         assert_eq!((edited.id, edited.peak_sample), (3, 45_009));
         assert_eq!(edited.preset(), BUILTIN_IMPACT_PRESETS[2].1);
         assert_ne!(pulse.preset(), edited.preset());

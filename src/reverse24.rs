@@ -138,6 +138,7 @@ fn eligible_window(timeline: &Timeline, clip: &Clip, request: Request) -> Option
         || !timeline.impact_pulses.is_empty()
         || !timeline.impact_chroma.is_empty()
         || !timeline.impact_duck_offsets.is_empty()
+        || !timeline.impact_flash_offsets.is_empty()
         || !timeline.temporal_strokes.is_empty()
         || !timeline.temporal_follows.is_empty()
         || !timeline.temporal_impacts.is_empty()

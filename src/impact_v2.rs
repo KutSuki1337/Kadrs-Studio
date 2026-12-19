@@ -8,6 +8,7 @@ use crate::{
         MAX_IMPACT_PULSES, MAX_IMPACT_SAMPLE,
     },
     impact_duck_offset::ImpactDuckOffset,
+    impact_flash_offset::ImpactFlashOffset,
     motion_impact::{motion_acceleration_peaks, visible_motion_span, MotionPeak},
     timeline::{Timeline, TrackKind},
     track_locks::Lane,
@@ -24,6 +25,7 @@ const PRESET_FORMAT: &str = "kadrs.impact";
 const MAX_PRESET_BYTES: usize = 4 * 1024;
 const PRESET_FX_VERSION: u32 = 2;
 const PRESET_MANUAL_DUCK_VERSION: u32 = 3;
+const PRESET_MANUAL_FLASH_VERSION: u32 = 4;
 const MAX_BEAT_STRIDE: u8 = 16;
 pub const MAX_CHROMA_AMOUNT: u8 = 12;
 pub const MAX_CHROMA_OFFSET_SAMPLES: i32 = 9_600;
@@ -77,19 +79,23 @@ impl ImpactPresetFx {
     }
 }
 
-/// Manual presets can additionally carry an exact Duck timing. Keeping this
-/// separate from ImpactPresetFx prevents unattended Beat/Motion/Catalog
-/// workflows from quietly discarding a channel they do not author.
+/// Manual presets can additionally carry exact Duck and Flash offsets.
+/// Keeping this separate from ImpactPresetFx prevents automatic plans from
+/// quietly discarding an offset they do not author.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct ImpactManualPreset {
     pub fx: ImpactPresetFx,
     pub duck_offset: Option<ImpactDuckOffset>,
+    pub flash_offset: Option<ImpactFlashOffset>,
 }
 
 impl ImpactManualPreset {
     pub fn validate(&self) -> Result<()> {
         self.fx.validate()?;
         if let Some(offset) = self.duck_offset {
+            offset.validate()?;
+        }
+        if let Some(offset) = self.flash_offset {
             offset.validate()?;
         }
         Ok(())
@@ -100,6 +106,12 @@ fn present_duck_offset<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<ImpactDuckOffset>, D::Error> {
     ImpactDuckOffset::deserialize(deserializer).map(Some)
+}
+
+fn present_flash_offset<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<ImpactFlashOffset>, D::Error> {
+    ImpactFlashOffset::deserialize(deserializer).map(Some)
 }
 
 fn present_chroma<'de, D: Deserializer<'de>>(
@@ -118,6 +130,8 @@ struct ReadPreset {
     chroma: Option<ImpactChroma>,
     #[serde(default, deserialize_with = "present_duck_offset")]
     duck_offset_samples: Option<ImpactDuckOffset>,
+    #[serde(default, deserialize_with = "present_flash_offset")]
+    flash_offset_samples: Option<ImpactFlashOffset>,
 }
 
 #[derive(Serialize)]
@@ -136,6 +150,18 @@ struct WriteManualPreset<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     chroma: Option<&'a ImpactChroma>,
     duck_offset_samples: ImpactDuckOffset,
+}
+
+#[derive(Serialize)]
+struct WriteManualFlashPreset<'a> {
+    format: &'static str,
+    version: u32,
+    shape: &'a ImpactPreset,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chroma: Option<&'a ImpactChroma>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    duck_offset_samples: Option<ImpactDuckOffset>,
+    flash_offset_samples: ImpactFlashOffset,
 }
 
 fn check_extension(path: &Path) -> Result<()> {
@@ -169,14 +195,18 @@ fn check_input(metadata: &Metadata) -> Result<()> {
 pub fn read_impact_preset_fx(path: &Path) -> Result<ImpactPresetFx> {
     let preset = read_impact_manual_preset(path)?;
     ensure!(
+        preset.flash_offset.is_none(),
+        ".kimpact v4 требует ручной редактор Impact; автоматический план не импортирует смещение вспышки"
+    );
+    ensure!(
         preset.duck_offset.is_none(),
         ".kimpact v3 требует ручной редактор Impact; автоматический план не импортирует сдвиг приглушения"
     );
     Ok(preset.fx)
 }
 
-/// Read the strict manual v1/v2/v3 format. v3 requires a bounded nonzero
-/// offset in integer 48 kHz sample pairs; chroma remains separately optional.
+/// Read the bounded manual format. v3 requires a nonzero Duck offset;
+/// v4 requires nonzero Flash and may also carry Duck and/or Chroma.
 pub fn read_impact_manual_preset(path: &Path) -> Result<ImpactManualPreset> {
     check_extension(path)?;
     check_input(&fs::symlink_metadata(path).context("Cannot inspect the .kimpact preset")?)?;
@@ -213,8 +243,13 @@ pub fn read_impact_manual_preset(path: &Path) -> Result<ImpactManualPreset> {
         shape,
         chroma,
         duck_offset_samples,
+        flash_offset_samples,
     } = serde_json::from_slice(&bytes).context("Invalid .kimpact preset JSON")?;
     ensure!(format == PRESET_FORMAT, "This is not a Kadrs Impact preset");
+    ensure!(
+        version >= PRESET_MANUAL_FLASH_VERSION || flash_offset_samples.is_none(),
+        ".kimpact v1–v3 cannot contain flash_offset_samples"
+    );
     match version {
         IMPACT_PRESET_VERSION => ensure!(
             chroma.is_none() && duck_offset_samples.is_none(),
@@ -228,14 +263,37 @@ pub fn read_impact_manual_preset(path: &Path) -> Result<ImpactManualPreset> {
             duck_offset_samples.is_some(),
             ".kimpact v3 requires nonzero duck_offset_samples"
         ),
-        _ => bail!("Unsupported .kimpact version {version}; supported versions are 1, 2 and 3"),
+        PRESET_MANUAL_FLASH_VERSION => {
+            ensure!(
+                flash_offset_samples.is_some(),
+                ".kimpact v4 requires nonzero flash_offset_samples"
+            );
+            ensure_v4_named_objects(&bytes)?;
+        }
+        _ => bail!("Unsupported .kimpact version {version}; supported versions are 1, 2, 3 and 4"),
     }
     let preset = ImpactManualPreset {
         fx: ImpactPresetFx { shape, chroma },
         duck_offset: duck_offset_samples,
+        flash_offset: flash_offset_samples,
     };
     preset.validate()?;
     Ok(preset)
+}
+
+/// Serde JSON structs can also deserialize positional arrays. v4 accepts
+/// named objects only. Inspect object shape after the strict typed reader
+/// checked unknown/duplicate fields, so no Value conversion can hide them.
+fn ensure_v4_named_objects(bytes: &[u8]) -> Result<()> {
+    let wire: serde_json::Value =
+        serde_json::from_slice(bytes).context("Invalid .kimpact v4 JSON object")?;
+    ensure!(
+        wire.is_object()
+            && wire.get("shape").is_some_and(serde_json::Value::is_object)
+            && wire.get("chroma").is_none_or(serde_json::Value::is_object),
+        ".kimpact v4 requires named preset, shape and Chroma objects"
+    );
+    Ok(())
 }
 
 /// Use exactly the existing v1 serialization when no chroma is configured.
@@ -257,9 +315,23 @@ pub fn write_impact_preset_fx_new(path: &Path, preset: &ImpactPresetFx) -> Resul
     publish_impact_preset(path, body)
 }
 
-/// A missing shift writes the exact old variant, not a v3 variant with
-/// zero. A real signed offset uses the bounded path-free v3 file.
+/// Preserve the exact old writer when Flash is absent. A signed nonzero
+/// Flash offset is represented by the path-free, manual-only v4 envelope.
 pub fn write_impact_manual_preset_new(path: &Path, preset: &ImpactManualPreset) -> Result<()> {
+    if let Some(flash_offset_samples) = preset.flash_offset {
+        check_extension(path)?;
+        preset.validate()?;
+        let body = serde_json::to_vec_pretty(&WriteManualFlashPreset {
+            format: PRESET_FORMAT,
+            version: PRESET_MANUAL_FLASH_VERSION,
+            shape: &preset.fx.shape,
+            chroma: preset.fx.chroma.as_ref(),
+            duck_offset_samples: preset.duck_offset,
+            flash_offset_samples,
+        })
+        .context("Cannot encode manual Flash Impact preset")?;
+        return publish_impact_preset(path, body);
+    }
     let Some(duck_offset_samples) = preset.duck_offset else {
         return write_impact_preset_fx_new(path, &preset.fx);
     };
@@ -772,6 +844,7 @@ mod manual_preset_tests {
             let legacy = ImpactManualPreset {
                 fx,
                 duck_offset: None,
+                flash_offset: None,
             };
             write_impact_manual_preset_new(&new_p, &legacy)?;
             assert_eq!(fs::read(&old_p)?, fs::read(&new_p)?);
@@ -784,6 +857,7 @@ mod manual_preset_tests {
                 let preset = ImpactManualPreset {
                     fx,
                     duck_offset: Some(ImpactDuckOffset::new(n)?),
+                    flash_offset: None,
                 };
                 write_impact_manual_preset_new(&p, &preset)?;
                 assert_eq!(read_impact_manual_preset(&p)?, preset);
@@ -837,6 +911,211 @@ mod manual_preset_tests {
         );
         fs::write(&p, format!("{line}{}", " ".repeat(MAX_PRESET_BYTES)))?;
         assert!(read_impact_manual_preset(&p).is_err());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod flash_manual_preset_tests {
+    use super::*;
+
+    const CHROMA: ImpactChroma = ImpactChroma {
+        amount: 3,
+        direction: ImpactChromaDirection::Left,
+        offset_samples: 79,
+    };
+
+    const SHAPE: ImpactPreset = ImpactPreset {
+        attack_samples: 19,
+        hold_samples: 2,
+        decay_samples: 300,
+        intensity: 0.5,
+        flash: 0.75,
+        duck: 0.25,
+    };
+
+    fn manual(
+        flash: Option<i32>,
+        duck_offset: Option<ImpactDuckOffset>,
+        chroma: Option<ImpactChroma>,
+    ) -> Result<ImpactManualPreset> {
+        Ok(ImpactManualPreset {
+            fx: ImpactPresetFx {
+                shape: SHAPE,
+                chroma,
+            },
+            duck_offset,
+            flash_offset: flash.map(ImpactFlashOffset::new).transpose()?,
+        })
+    }
+
+    #[test]
+    fn legacy_writer_still_emits_canonical_v1_v2_v3_bytes_with_or_without_optional_chroma(
+    ) -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let duck = ImpactDuckOffset::new(-19)?;
+        let shape_golden = concat!(
+            "  \"shape\": {\n",
+            "    \"attack_samples\": 19,\n",
+            "    \"hold_samples\": 2,\n",
+            "    \"decay_samples\": 300,\n",
+            "    \"intensity\": 0.5,\n",
+            "    \"flash\": 0.75,\n",
+            "    \"duck\": 0.25\n",
+            "  }"
+        );
+        let chroma_golden = concat!(
+            ",\n  \"chroma\": {\n",
+            "    \"amount\": 3,\n",
+            "    \"direction\": \"left\",\n",
+            "    \"offset_samples\": 79\n",
+            "  }"
+        );
+        for (i, (version, pressed_duck, chroma)) in [
+            (1, None, None),
+            (2, None, Some(CHROMA)),
+            (3, Some(duck), None),
+            (3, Some(duck), Some(CHROMA)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = dir.path().join(format!("legacy-{i}.kimpact"));
+            let preset = manual(None, pressed_duck, chroma)?;
+            write_impact_manual_preset_new(&path, &preset)?;
+            let expected = format!(
+                "{{\n  \"format\": \"kadrs.impact\",\n  \"version\": {version},\n{shape_golden}{}{}\n}}\n",
+                if chroma.is_some() { chroma_golden } else { "" },
+                if pressed_duck.is_some() { ",\n  \"duck_offset_samples\": -19" } else { "" }
+            );
+            assert_eq!(fs::read(&path)?, expected.as_bytes());
+            assert_eq!(read_impact_manual_preset(&path)?, preset);
+            if version == 3 {
+                assert!(read_impact_preset_fx(&path).is_err());
+            } else {
+                assert_eq!(read_impact_preset_fx(&path)?, preset.fx);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn v4_is_manual_only_round_trips_signed_flash_and_optional_channels_without_clobber(
+    ) -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let duck = ImpactDuckOffset::new(37)?;
+        for (i, (duck, chroma)) in [
+            (None, None),
+            (Some(duck), None),
+            (None, Some(CHROMA)),
+            (Some(duck), Some(CHROMA)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for samples in [-9600, -19, -1, 1, 19, 9600] {
+                let p = dir.path().join(format!("v4-{i}-{samples}.kimpact"));
+                let outgoing = manual(Some(samples), duck, chroma)?;
+                write_impact_manual_preset_new(&p, &outgoing)?;
+                let saved = fs::read(&p)?;
+                assert!(saved.ends_with(b"\n") && saved.len() <= MAX_PRESET_BYTES);
+                let wire: serde_json::Value = serde_json::from_slice(&saved)?;
+                let map = wire.as_object().unwrap();
+                assert_eq!(
+                    map.len(),
+                    4 + usize::from(duck.is_some()) + usize::from(chroma.is_some())
+                );
+                assert_eq!(wire["version"], 4);
+                assert_eq!(wire["flash_offset_samples"], samples);
+                assert_eq!(wire.get("chroma").is_some(), chroma.is_some());
+                assert_eq!(wire.get("duck_offset_samples").is_some(), duck.is_some());
+                assert_eq!(read_impact_manual_preset(&p)?, outgoing);
+                assert!(impact::read_preset(&p).is_err());
+                assert!(format!("{:#}", read_impact_preset_fx(&p).unwrap_err()).contains("v4"));
+                assert!(write_impact_manual_preset_new(&p, &manual(None, None, None)?).is_err());
+                assert!(write_impact_manual_preset_new(&p, &outgoing).is_err());
+                assert_eq!(fs::read(&p)?, saved);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn v4_rejects_mismatched_versions_noncanonical_values_and_unnamed_structures() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let p = dir.path().join("bad.kimpact");
+        let shape = serde_json::to_string(&SHAPE)?;
+        let chroma = serde_json::to_string(&CHROMA)?;
+        let valid = format!(
+            r#"{{"format":"kadrs.impact","version":4,"shape":{shape},"flash_offset_samples":19}}"#
+        );
+        for (version, extra) in [
+            (1, r#","flash_offset_samples":19"#),
+            (2, r#","flash_offset_samples":19"#),
+            (3, r#","duck_offset_samples":1,"flash_offset_samples":19"#),
+            (4, ""),
+            (4, r#","duck_offset_samples":1"#),
+            (4, r#","flash_offset_samples":0"#),
+            (4, r#","flash_offset_samples":null"#),
+            (4, r#","flash_offset_samples":19.0"#),
+            (4, r#","flash_offset_samples":1e0"#),
+            (4, r#","flash_offset_samples":"19""#),
+            (4, r#","flash_offset_samples":true"#),
+            (4, r#","flash_offset_samples":9601"#),
+            (4, r#","flash_offset_samples":-9601"#),
+            (
+                4,
+                r#","flash_offset_samples":19,"flash_offset_samples":-19"#,
+            ),
+            (
+                4,
+                r#","flash_offset_samples":19,"duck_offset_samples":null"#,
+            ),
+            (4, r#","flash_offset_samples":19,"chroma":null"#),
+            (4, r#","flash_offset_samples":19,"peak_sample":42"#),
+            (4, r#","flash_offset_samples":19,"id":2"#),
+            (4, r#","flash_offset_samples":19,"path":"original.mov""#),
+            (4, r#","flash_offset_samples":19,"chroma":[3,"left",79]"#),
+            (5, r#","flash_offset_samples":19"#),
+        ] {
+            let bad = format!(
+                r#"{{"format":"kadrs.impact","version":{version},"shape":{shape}{extra}}}"#
+            );
+            fs::write(&p, &bad)?;
+            assert!(read_impact_manual_preset(&p).is_err(), "{bad}");
+            assert_eq!(fs::read_to_string(&p)?, bad);
+        }
+        for bad in [
+            format!(r#"["kadrs.impact",4,{shape},{chroma},37,19]"#),
+            valid.replace(&shape, "[19,2,300,0.5,0.75,0.25]"),
+            valid.replace("\"version\":4", "\"version\":4,\"version\":4"),
+            valid.replace(
+                "\"attack_samples\":19",
+                "\"attack_samples\":19,\"attack_samples\":20",
+            ),
+            format!("{valid}{}", " ".repeat(MAX_PRESET_BYTES)),
+        ] {
+            fs::write(&p, &bad)?;
+            assert!(read_impact_manual_preset(&p).is_err(), "{bad}");
+            assert_eq!(fs::read_to_string(&p)?, bad);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn v4_refuses_symlink_inputs_and_does_not_replace_them_on_write() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let original = dir.path().join("original.kimpact");
+        let alias = dir.path().join("alias.kimpact");
+        let preset = manual(Some(19), None, None)?;
+        write_impact_manual_preset_new(&original, &preset)?;
+        let before = fs::read(&original)?;
+        std::os::unix::fs::symlink(&original, &alias)?;
+        assert!(read_impact_manual_preset(&alias).is_err());
+        assert!(write_impact_manual_preset_new(&alias, &preset).is_err());
+        assert_eq!(fs::read_link(&alias)?, original);
+        assert_eq!(fs::read(&original)?, before);
         Ok(())
     }
 }

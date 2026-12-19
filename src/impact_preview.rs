@@ -9,7 +9,7 @@ use crate::impact::{ImpactPulse, IMPACT_SAMPLE_RATE};
 use crate::impact_catalog_draft::{
     catalog_peak_end_sample, catalog_program_frames, catalog_snapshot_digest, has_enabled_channel,
 };
-use crate::impact_render::impact_chroma_changes;
+use crate::impact_render::{impact_chroma_changes, impact_flash_weight_at_frame};
 use crate::impact_v2::{ImpactPresetFx, MAX_CHROMA_AMOUNT};
 use crate::media::MediaTools;
 use crate::motion_transition::review_pair;
@@ -187,7 +187,6 @@ fn catalog_comparison(
     let settings = review_settings(before)?;
     before.validate()?;
     let frames = catalog_program_frames(before)?;
-    let samples_per_frame = u64::from(IMPACT_SAMPLE_RATE / settings.fps);
     let end_sample = catalog_peak_end_sample(before)?;
     // Bound the owned comparison snapshot before cloning it.
     catalog_snapshot_digest(before)?;
@@ -239,7 +238,7 @@ fn catalog_comparison(
         return Ok(None); // a legal duck-only draft; no media I/O
     }
 
-    let frame = catalog_visual_frame(before, &candidate, pulse, frames, samples_per_frame, cancel)?
+    let frame = catalog_visual_frame(before, &candidate, pulse, frames, cancel)?
         .context("У нового маркера Impact нет видимого действия ни на одном кадре программы")?;
     Ok(Some((candidate, settings, frame)))
 }
@@ -253,7 +252,6 @@ fn catalog_visual_frame(
     candidate: &Timeline,
     pulse: ImpactPulse,
     frames: u64,
-    samples_per_frame: u64,
     cancel: &AtomicBool,
 ) -> Result<Option<u64>> {
     let fps = before.base.fps;
@@ -266,9 +264,6 @@ fn catalog_visual_frame(
     let mut new_shift = 0i32;
     let mut best = None;
     let mut highest = 0.0f64;
-    let flash_at = |pulse: &ImpactPulse, sample: f64| {
-        f64::from(pulse.intensity) * f64::from(pulse.flash) * pulse.weight_at_sample(sample)
-    };
     for frame in 0..frames {
         if frame % 64 == 0 {
             check_cancel(cancel)?;
@@ -279,12 +274,20 @@ fn catalog_visual_frame(
         while let Some((_, shift)) = new_chroma.next_if(|(n, _)| *n <= frame) {
             new_shift = shift;
         }
-        let sample = (frame * samples_per_frame) as f64;
-        let new_flash = flash_at(&pulse, sample);
+        // Catalogue drafts never author Flash offsets. Current manual
+        // offsets remain in the candidate and can mask the new Flash.
+        let new_flash = impact_flash_weight_at_frame(&pulse, None, fps, frame);
         let previous = if new_flash > 0.0 {
             old_flash
                 .iter()
-                .map(|p| flash_at(p, sample))
+                .map(|p| {
+                    impact_flash_weight_at_frame(
+                        p,
+                        before.impact_flash_offsets.get(&p.id).copied(),
+                        fps,
+                        frame,
+                    )
+                })
                 .fold(0.0, f64::max)
         } else {
             0.0
@@ -1739,6 +1742,67 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("нет видимого"));
+    }
+
+    #[test]
+    fn catalog_scores_existing_flash_at_shifted_exact_frames_and_retains_its_manual_offset() {
+        use crate::impact_flash_offset::ImpactFlashOffset;
+
+        let cancel = AtomicBool::new(false);
+        let with_flash_offset = |mut t: Timeline, pulse: ImpactPulse, offset: i32| {
+            t.set_impact_state_with_offsets(
+                vec![pulse],
+                BTreeMap::new(),
+                BTreeMap::new(),
+                BTreeMap::from([(pulse.id, ImpactFlashOffset::new(offset).unwrap())]),
+            )
+            .unwrap();
+            t
+        };
+
+        let mut base = timeline(1_000);
+        base.base.fps = 120;
+        // Old current Flash now fully shadows the otherwise visible new
+        // pulse at frame #1, although its authored marker is at #2.
+        let before = with_flash_offset(base.clone(), catalog_pulse(1, 800), -400);
+        let after = catalog_after(&before, catalog_pulse(2, 400), None);
+        assert_eq!(before.impact_flash_offsets, after.impact_flash_offsets);
+        assert!(catalog_comparison(&before, &after, 2, &cancel)
+            .unwrap_err()
+            .to_string()
+            .contains("нет видимого"));
+
+        // An existing 0.5 decay at #1 would mask an equally strong new
+        // Flash, but it actually moved to #2 and no longer obscures #1.
+        let prior = ImpactPulse {
+            decay_samples: 2,
+            ..catalog_pulse(1, 399)
+        };
+        let before = with_flash_offset(base, prior, 401);
+        let new = ImpactPulse {
+            flash: 0.5,
+            ..catalog_pulse(2, 400)
+        };
+        let after = catalog_after(&before, new, None);
+        let (candidate, _, first) = catalog_comparison(&before, &after, 2, &cancel)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first, 1);
+        assert_eq!(candidate, after);
+        assert_eq!(candidate.impact_flash_offsets, before.impact_flash_offsets);
+
+        // Neither the catalogue nor the earlier ordinary Impact review
+        // author/rewrite a surviving marker's manual Flash offset.
+        let mut forbidden = after;
+        forbidden.impact_flash_offsets.clear();
+        assert!(catalog_comparison(&before, &forbidden, 2, &cancel).is_err());
+        let tools = MediaTools::discover().expect("FFmpeg/FFprobe for Impact review");
+        assert!(
+            render_impact_ab(&tools, &before, &forbidden, new.peak_sample, &cancel)
+                .unwrap_err()
+                .to_string()
+                .contains("только изменения Impact")
+        );
     }
 
     #[test]

@@ -18,6 +18,7 @@ use crate::hfr_pitch_audio::{
 };
 use crate::impact::{validate_pulses, ImpactPulse, IMPACT_SAMPLE_RATE, MAX_IMPACT_PULSES};
 use crate::impact_duck_offset::ImpactDuckOffset;
+use crate::impact_flash_offset::ImpactFlashOffset;
 use crate::impact_v2::ImpactChroma;
 use crate::linked_audio::{
     deserialize_detached_audio, DetachedAudioLink, MAX_DETACHED_AUDIO_LINKS, MAX_DETACHED_AUDIO_MS,
@@ -67,7 +68,12 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 
-pub(crate) const PROJECT_VERSION: u32 = TEMPORAL_FRAME_ECHO_RAMP_VERSION;
+pub(crate) const PROJECT_VERSION: u32 = IMPACT_FLASH_OFFSET_VERSION;
+const IMPACT_FLASH_OFFSET_VERSION: u32 = 55;
+const IMPACT_FLASH_OFFSET_LOCATION_ERROR: &str =
+    "Смещение вспышки должно находиться в timeline.impact_flash_offsets версии 55";
+const IMPACT_FLASH_OFFSET_EDIT_LOCK: &str =
+    "Смещение вспышки действует на кадр программы: снимите блокировки редактирования видеодорожек";
 const TEMPORAL_FRAME_ECHO_RAMP_VERSION: u32 = 54;
 const ANIMATED_CONSTANT_TRANSITION_VERSION: u32 = 53;
 const TEMPORAL_FRAME_ECHO_VERSION: u32 = 52;
@@ -504,6 +510,14 @@ pub struct Timeline {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub impact_duck_offsets: BTreeMap<u64, ImpactDuckOffset>,
+    /// Independent timing for Flash only. No value means legacy timing.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_impact_flash_offsets",
+        serialize_with = "serialize_impact_flash_offsets",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub impact_flash_offsets: BTreeMap<u64, ImpactFlashOffset>,
     /// Confirmed or manually placed edit guides. Never modify playback or rendering.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub beat_markers: Vec<BeatMarker>,
@@ -637,6 +651,7 @@ impl Default for Timeline {
             impact_pulses: Vec::new(),
             impact_chroma: BTreeMap::new(),
             impact_duck_offsets: BTreeMap::new(),
+            impact_flash_offsets: BTreeMap::new(),
             beat_markers: Vec::new(),
             temporal_strokes: BTreeMap::new(),
             temporal_follows: BTreeMap::new(),
@@ -781,6 +796,9 @@ impl<'de, A: MapAccess<'de>> MapAccess<'de> for WithoutVersionedFields<A> {
                     "impact_duck_offsets" => {
                         return Err(A::Error::custom(IMPACT_DUCK_OFFSET_LOCATION_ERROR))
                     }
+                    "impact_flash_offsets" => {
+                        return Err(A::Error::custom(IMPACT_FLASH_OFFSET_LOCATION_ERROR))
+                    }
                     "v1_sdr_lut" => return Err(A::Error::custom(LUT_LOCATION_ERROR)),
                     _ => {}
                 }
@@ -913,8 +931,16 @@ fn validate_impact_state(
     pulses: &[ImpactPulse],
     chroma: &BTreeMap<u64, ImpactChroma>,
     offsets: &BTreeMap<u64, ImpactDuckOffset>,
+    flash_offsets: &BTreeMap<u64, ImpactFlashOffset>,
 ) -> Result<()> {
     validate_pulses(pulses)?;
+    validate_impact_flash_offsets(flash_offsets)?;
+    for id in flash_offsets.keys() {
+        ensure!(
+            pulses.iter().any(|pulse| pulse.id == *id),
+            "Смещение вспышки относится к отсутствующей метке Impact #{id}"
+        );
+    }
     validate_impact_chroma(chroma)?;
     validate_impact_duck_offsets(offsets)?;
     for id in chroma.keys() {
@@ -1003,6 +1029,79 @@ fn reject_misplaced_impact_duck_offsets<'de, D: serde::Deserializer<'de>>(
     _d: D,
 ) -> Result<(), D::Error> {
     Err(D::Error::custom(IMPACT_DUCK_OFFSET_LOCATION_ERROR))
+}
+
+fn validate_impact_flash_offsets(offsets: &BTreeMap<u64, ImpactFlashOffset>) -> Result<()> {
+    ensure!(
+        offsets.len() <= MAX_IMPACT_PULSES,
+        "Допустимо не больше {MAX_IMPACT_PULSES} смещений вспышки"
+    );
+    for (&id, &offset) in offsets {
+        ensure!(id != 0, "ID метки смещения вспышки должен быть больше нуля");
+        offset.validate()?;
+    }
+    Ok(())
+}
+
+fn serialize_impact_flash_offsets<S: serde::Serializer>(
+    offsets: &BTreeMap<u64, ImpactFlashOffset>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    use serde::ser::Error as _;
+    validate_impact_flash_offsets(offsets).map_err(S::Error::custom)?;
+    offsets.serialize(serializer)
+}
+
+fn deserialize_impact_flash_offsets<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<u64, ImpactFlashOffset>, D::Error> {
+    struct Offsets;
+    impl<'de> Visitor<'de> for Offsets {
+        type Value = BTreeMap<u64, ImpactFlashOffset>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(
+                f,
+                "a nonempty map of at most {MAX_IMPACT_PULSES} distinct Impact Flash offsets"
+            )
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
+            let mut result = BTreeMap::new();
+            while let Some(key) = access.next_key::<String>()? {
+                if result.len() >= MAX_IMPACT_PULSES {
+                    return Err(A::Error::custom("Too many Impact Flash offsets"));
+                }
+                if key.len() > 20
+                    || !key
+                        .as_bytes()
+                        .first()
+                        .is_some_and(|b| matches!(b, b'1'..=b'9'))
+                    || !key.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return Err(A::Error::custom(
+                        "Expected a canonical positive Impact marker ID",
+                    ));
+                }
+                let id = key.parse::<u64>().map_err(A::Error::custom)?;
+                if result.contains_key(&id) {
+                    return Err(A::Error::custom("Duplicate Impact Flash marker ID"));
+                }
+                result.insert(id, access.next_value()?);
+            }
+            if result.is_empty() {
+                return Err(A::Error::custom("Omit impact_flash_offsets when empty"));
+            }
+            Ok(result)
+        }
+    }
+    d.deserialize_map(Offsets)
+}
+
+fn reject_misplaced_impact_flash_offsets<'de, D: serde::Deserializer<'de>>(
+    _d: D,
+) -> Result<(), D::Error> {
+    Err(D::Error::custom(IMPACT_FLASH_OFFSET_LOCATION_ERROR))
 }
 
 fn serialize_impact_chroma<S: serde::Serializer>(
@@ -1107,6 +1206,12 @@ struct ProjectEnvelope {
     _unexpected_impact_duck_offsets: (),
     #[serde(
         default,
+        rename = "impact_flash_offsets",
+        deserialize_with = "reject_misplaced_impact_flash_offsets"
+    )]
+    _unexpected_impact_flash_offsets: (),
+    #[serde(
+        default,
         rename = "temporal_strokes",
         deserialize_with = "reject_misplaced_temporal_strokes"
     )]
@@ -1192,6 +1297,12 @@ struct TypedProjectEnvelope {
         deserialize_with = "reject_misplaced_impact_duck_offsets"
     )]
     _unexpected_impact_duck_offsets: (),
+    #[serde(
+        default,
+        rename = "impact_flash_offsets",
+        deserialize_with = "reject_misplaced_impact_flash_offsets"
+    )]
+    _unexpected_impact_flash_offsets: (),
     #[serde(
         default,
         rename = "temporal_strokes",
@@ -3676,7 +3787,7 @@ impl Timeline {
         Ok(())
     }
 
-    /// Legacy V1 edit. Keep Chroma and Duck settings for surviving marker IDs,
+    /// Legacy V1 edit. Keep Chroma, Duck and Flash timing for surviving marker IDs,
     /// but never retain an orphan when an owning marker is removed.
     pub fn set_impact_pulses(&mut self, pulses: Vec<ImpactPulse>) -> Result<()> {
         let chroma = pulses
@@ -3687,7 +3798,7 @@ impl Timeline {
         self.set_impact_state(pulses, chroma)
     }
 
-    /// Replace the original Impact layers, retaining Duck timing for
+    /// Replace the original Impact layers, retaining Duck and Flash timing for
     /// surviving marker IDs. An ordinary deletion cannot leave an orphan.
     pub fn set_impact_state(
         &mut self,
@@ -3706,15 +3817,37 @@ impl Timeline {
         self.set_impact_state_with_duck_offsets(pulses, chroma, offsets)
     }
 
-    /// Replace all authored Impact layers in one transaction. An offset
-    /// changes only master Duck timing, not the marker or any visual binding.
+    /// Replace the older Impact layers while retaining Flash offsets for
+    /// marker IDs that survive the transaction.
     pub fn set_impact_state_with_duck_offsets(
+        &mut self,
+        pulses: Vec<ImpactPulse>,
+        chroma: BTreeMap<u64, ImpactChroma>,
+        offsets: BTreeMap<u64, ImpactDuckOffset>,
+    ) -> Result<()> {
+        let flash_offsets = pulses
+            .iter()
+            .take(MAX_IMPACT_PULSES)
+            .filter_map(|pulse| {
+                self.impact_flash_offsets
+                    .get(&pulse.id)
+                    .map(|&offset| (pulse.id, offset))
+            })
+            .collect();
+        self.set_impact_state_with_offsets(pulses, chroma, offsets, flash_offsets)
+    }
+
+    /// Replace all authored Impact layers atomically. The signed Flash
+    /// envelope is independent of the marker, chroma and master audio.
+    pub fn set_impact_state_with_offsets(
         &mut self,
         mut pulses: Vec<ImpactPulse>,
         chroma: BTreeMap<u64, ImpactChroma>,
         offsets: BTreeMap<u64, ImpactDuckOffset>,
+        flash_offsets: BTreeMap<u64, ImpactFlashOffset>,
     ) -> Result<()> {
-        validate_impact_state(&pulses, &chroma, &offsets)?;
+        validate_impact_state(&pulses, &chroma, &offsets, &flash_offsets)?;
+        self.authorize_impact_flash_change(&pulses, &flash_offsets)?;
         if self.impact_duck_offsets != offsets {
             ensure!(
                 self.track_locks.audio_edit.is_empty(),
@@ -3737,7 +3870,30 @@ impl Timeline {
         self.impact_pulses = pulses;
         self.impact_chroma = chroma;
         self.impact_duck_offsets = offsets;
+        self.impact_flash_offsets = flash_offsets;
         Ok(())
+    }
+
+    fn authorize_impact_flash_change(
+        &self,
+        after_pulses: &[ImpactPulse],
+        after_offsets: &BTreeMap<u64, ImpactFlashOffset>,
+    ) -> Result<()> {
+        if self.track_locks.v1_edit || !self.track_locks.video_edit.is_empty() {
+            ensure!(
+                &self.impact_flash_offsets == after_offsets
+                    && self
+                        .impact_flash_offsets
+                        .keys()
+                        .all(|id| after_pulses.iter().any(|pulse| pulse.id == *id)),
+                "{IMPACT_FLASH_OFFSET_EDIT_LOCK}"
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn authorize_impact_flash_offset_edit(&self, after: &Timeline) -> Result<()> {
+        self.authorize_impact_flash_change(&after.impact_pulses, &after.impact_flash_offsets)
     }
 
     pub(crate) fn authorize_impact_duck_offset_edit(&self, after: &Timeline) -> Result<()> {
@@ -4720,7 +4876,9 @@ impl Timeline {
     /// Keep vanilla saves readable by Kadrs 0.12/0.13; older applications
     /// refuse variant data they cannot correctly render rather than drop it.
     pub(crate) fn project_schema_version(&self) -> u32 {
-        if self.has_temporal_frame_echo_ramp() {
+        if !self.impact_flash_offsets.is_empty() {
+            IMPACT_FLASH_OFFSET_VERSION
+        } else if self.has_temporal_frame_echo_ramp() {
             TEMPORAL_FRAME_ECHO_RAMP_VERSION
         } else if self.has_animated_constant_transition() {
             ANIMATED_CONSTANT_TRANSITION_VERSION
@@ -5912,6 +6070,7 @@ impl Timeline {
             &self.impact_pulses,
             &self.impact_chroma,
             &self.impact_duck_offsets,
+            &self.impact_flash_offsets,
         )
         .context("Invalid Impact markers")?;
         validate_beat_markers(&self.beat_markers).context("Invalid edit beat markers")?;
@@ -6383,6 +6542,18 @@ impl Timeline {
             ensure!(
                 data.project
                     .as_ref()
+                    .is_none_or(|v| v.get("impact_flash_offsets").is_none())
+                    && data.timeline.as_ref().is_none_or(|v| {
+                        v.get("impact_flash_offsets").is_none()
+                            && v.get("base")
+                                .and_then(|b| b.get("impact_flash_offsets"))
+                                .is_none()
+                    }),
+                "{IMPACT_FLASH_OFFSET_LOCATION_ERROR}"
+            );
+            ensure!(
+                data.project
+                    .as_ref()
                     .is_none_or(|v| v.get("v1_sdr_lut").is_none())
                     && data.timeline.as_ref().is_none_or(|v| {
                         v.get("v1_sdr_lut").is_none()
@@ -6628,8 +6799,14 @@ impl Timeline {
 
     pub(crate) fn check_timeline_schema(&self, version: u32) -> Result<()> {
         ensure!(
-            (version == TEMPORAL_FRAME_ECHO_RAMP_VERSION) == self.has_temporal_frame_echo_ramp(),
-            "Линейная примесь Frame Echo требует версии таймлайна {TEMPORAL_FRAME_ECHO_RAMP_VERSION}, и эта версия допустима только с линейной примесью"
+            (version == IMPACT_FLASH_OFFSET_VERSION) == !self.impact_flash_offsets.is_empty(),
+            "{IMPACT_FLASH_OFFSET_LOCATION_ERROR}; поле должно быть непустым"
+        );
+        let has_echo_ramp = self.has_temporal_frame_echo_ramp();
+        ensure!(
+            (version >= TEMPORAL_FRAME_ECHO_RAMP_VERSION || !has_echo_ramp)
+                && (version != TEMPORAL_FRAME_ECHO_RAMP_VERSION || has_echo_ramp),
+            "Линейная примесь Frame Echo требует версии таймлайна {TEMPORAL_FRAME_ECHO_RAMP_VERSION} или новее; версия {TEMPORAL_FRAME_ECHO_RAMP_VERSION} допустима только с линейной примесью"
         );
         let has_mix_curve = self.has_animated_constant_transition();
         ensure!(
@@ -11362,9 +11539,11 @@ mod frame_echo_timeline_tests {
         let legacy_wire: Value = serde_json::from_slice(&old_static)?;
         let slot = target.to_string();
         assert_eq!(legacy_wire["version"], 52);
-        assert!(legacy_wire["timeline"]["temporal_strokes"][&slot][0]["mode"]["FrameEcho"]
-            .get("mix_end_permille")
-            .is_none());
+        assert!(
+            legacy_wire["timeline"]["temporal_strokes"][&slot][0]["mode"]["FrameEcho"]
+                .get("mix_end_permille")
+                .is_none()
+        );
 
         let mut ramp = legacy.clone();
         if let TemporalMode::FrameEcho {
@@ -11421,8 +11600,8 @@ mod frame_echo_timeline_tests {
         assert!(Timeline::load(&malformed).is_err());
         for endpoint in [json!(null), json!(0), json!(1001), json!(0.7)] {
             let mut bad = wire.clone();
-            bad["timeline"]["temporal_strokes"][&slot][0]["mode"]["FrameEcho"]["mix_end_permille"] =
-                endpoint;
+            bad["timeline"]["temporal_strokes"][&slot][0]["mode"]["FrameEcho"]
+                ["mix_end_permille"] = endpoint;
             fs::write(&malformed, serde_json::to_vec(&bad)?)?;
             assert!(Timeline::load(&malformed).is_err());
         }
@@ -11646,6 +11825,227 @@ mod frame_echo_timeline_tests {
         active.set_temporal_strokes(target, Vec::new())?;
         active.save(&file)?;
         assert_eq!(fs::read(&file)?, before_bytes);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod impact_flash_offset_project_tests {
+    use super::*;
+    use crate::{impact::ImpactPreset, impact_v2::ImpactChromaDirection};
+    use serde_json::json;
+
+    fn real_state(dir: &Path) -> Result<(Timeline, ImpactPulse, ImpactPulse)> {
+        let mut t = Timeline::default();
+        t.base.width = 320;
+        t.base.height = 180;
+        t.base.fps = 60;
+        t.append_video(Media {
+            path: dir.join("v1.mp4"),
+            duration_ms: 2_500,
+            has_audio: true,
+        })?;
+        let p = ImpactPulse::from_preset(41, 48_001, ImpactPreset::default())?;
+        let q = ImpactPulse::from_preset(42, 124_800, ImpactPreset::default())?;
+        t.set_impact_state_with_duck_offsets(
+            vec![p, q],
+            [(
+                p.id,
+                ImpactChroma {
+                    amount: 5,
+                    direction: ImpactChromaDirection::Right,
+                    offset_samples: -997,
+                },
+            )]
+            .into(),
+            [(p.id, ImpactDuckOffset::new(1_739)?)].into(),
+        )?;
+        Ok((t, p, q))
+    }
+
+    fn set_flash(t: &mut Timeline, offsets: BTreeMap<u64, ImpactFlashOffset>) -> Result<()> {
+        t.set_impact_state_with_offsets(
+            t.impact_pulses.clone(),
+            t.impact_chroma.clone(),
+            t.impact_duck_offsets.clone(),
+            offsets,
+        )
+    }
+
+    #[test]
+    fn only_real_offsets_raise_version_and_bare_old_file_bytes_return_on_clear() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut t, p, q) = real_state(dir.path())?;
+        let path = dir.path().join("test.kadrs");
+        t.save(&path)?;
+        let old = fs::read(&path)?;
+        assert_eq!(t.project_schema_version(), IMPACT_DUCK_OFFSET_VERSION);
+        assert!(Timeline::load(&path)?.impact_flash_offsets.is_empty());
+        let before = t.clone();
+        let offsets = [
+            (p.id, ImpactFlashOffset::new(19)?),
+            (q.id, ImpactFlashOffset::new(-9_600)?),
+        ]
+        .into();
+        set_flash(&mut t, offsets)?;
+        assert_eq!(t.active_impact_pulses(), vec![p]);
+        assert_eq!(t.project_schema_version(), 55);
+        t.save(&path)?;
+        assert_eq!(Timeline::load(&path)?, t);
+        let wire: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        assert_eq!(
+            wire["timeline"]["impact_flash_offsets"],
+            json!({"41":19,"42":-9600})
+        );
+        set_flash(&mut t, Default::default())?;
+        assert_eq!(t, before);
+        t.save(&path)?;
+        assert_eq!(fs::read(&path)?, old);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_raw_malformed_and_misplaced_maps_including_legacy_envelopes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut t, p, _) = real_state(dir.path())?;
+        let path = dir.path().join("test.kadrs");
+        set_flash(&mut t, [(p.id, ImpactFlashOffset::new(19)?)].into())?;
+        t.save(&path)?;
+        let good = fs::read_to_string(&path)?;
+        let wire: serde_json::Value = serde_json::from_str(&good)?;
+        for (ver, off) in [
+            (55, json!({})),
+            (55, json!(null)),
+            (55, json!({"41":0})),
+            (55, json!({"41":19.0})),
+            (55, json!({"41":9601})),
+            (55, json!({"041":19})),
+            (55, json!({"999":19})),
+            (55, json!({"0":19})),
+            (54, json!({"41":19})),
+            (51, json!({"41":19})),
+            (9, json!({"41":19})),
+            (1, json!({"41":19})),
+        ] {
+            let mut bad = wire.clone();
+            bad["version"] = json!(ver);
+            bad["timeline"]["impact_flash_offsets"] = off;
+            fs::write(&path, serde_json::to_vec(&bad)?)?;
+            assert!(Timeline::load(&path).is_err(), "v{ver}: {bad}");
+        }
+        let mut too_many = wire.clone();
+        too_many["timeline"]["impact_flash_offsets"] =
+            serde_json::Value::Object((1..=17).map(|id| (id.to_string(), json!(1))).collect());
+        fs::write(&path, serde_json::to_vec(&too_many)?)?;
+        assert!(Timeline::load(&path).is_err());
+        let double_key = good.replace("\"41\": 19", "\"41\": 19, \"41\": -1");
+        assert_ne!(good, double_key);
+        fs::write(&path, double_key)?;
+        assert!(Timeline::load(&path).is_err());
+        for where_ in ["root", "base", "project", "absent"] {
+            let mut bad = wire.clone();
+            bad["timeline"]
+                .as_object_mut()
+                .unwrap()
+                .remove("impact_flash_offsets");
+            match where_ {
+                "root" => bad["impact_flash_offsets"] = json!({"41":19}),
+                "base" => bad["timeline"]["base"]["impact_flash_offsets"] = json!({"41":19}),
+                "project" => bad["project"] = json!({"impact_flash_offsets":{"41":19}}),
+                _ => (),
+            }
+            fs::write(&path, serde_json::to_vec(&bad)?)?;
+            assert!(Timeline::load(&path).is_err(), "{where_}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn locked_picture_rejects_offset_changes_and_deletes_but_audio_lock_does_not() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut t, p, q) = real_state(dir.path())?;
+        t.set_edit_lock(Lane::Audio(0), true)?;
+        let before = t.clone();
+        set_flash(&mut t, [(p.id, ImpactFlashOffset::new(19)?)].into())?;
+        authorize_edit(&before, &t)?;
+        assert_eq!(before.impact_duck_offsets, t.impact_duck_offsets);
+        assert_eq!(before.impact_chroma, t.impact_chroma);
+        for lane in [Lane::V1, Lane::Video(0)] {
+            t.set_edit_lock(lane, true)?;
+            let locked = t.clone();
+            assert!(set_flash(&mut t, Default::default()).is_err());
+            assert!(set_flash(&mut t, [(p.id, ImpactFlashOffset::new(-1)?)].into()).is_err());
+            assert!(t.set_impact_pulses(vec![q]).is_err());
+            assert_eq!(t, locked);
+            let mut raw = locked.clone();
+            raw.impact_pulses.retain(|e| e.id != p.id);
+            assert!(locked
+                .authorize_impact_flash_offset_edit(&raw)
+                .unwrap_err()
+                .to_string()
+                .contains(IMPACT_FLASH_OFFSET_EDIT_LOCK));
+            let mut raw = locked.clone();
+            raw.impact_flash_offsets.clear();
+            raw.set_edit_lock(lane, false)?;
+            assert!(authorize_edit(&locked, &raw)
+                .unwrap_err()
+                .to_string()
+                .contains(IMPACT_FLASH_OFFSET_EDIT_LOCK));
+            t.set_edit_lock(lane, false)?;
+        }
+        t.set_impact_pulses(vec![p])?;
+        assert_eq!(t.impact_flash_offsets[&p.id].samples(), 19);
+        t.set_edit_lock(Lane::Audio(0), false)?;
+        t.set_impact_pulses(vec![q])?;
+        assert!(t.impact_flash_offsets.is_empty());
+        t.set_impact_pulses(vec![p, q])?;
+        assert!(t.impact_flash_offsets.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn version_55_retains_a_v54_echo_and_branch_sidecar_support() -> Result<()> {
+        use crate::temporal_brush::BrushPoint;
+        let dir = tempfile::tempdir()?;
+        let (mut t, p, _) = real_state(dir.path())?;
+        let clip = t.base.clips[0].id;
+        t.set_temporal_strokes(
+            clip,
+            vec![TemporalStroke {
+                id: 9,
+                start_ms: 0,
+                end_ms: 1000,
+                mode: TemporalMode::FrameEcho {
+                    fps: 60,
+                    start_frame: 0,
+                    end_frame: 60,
+                    delay_frames: 3,
+                    mix_permille: 100,
+                    mix_end_permille: Some(300),
+                },
+                points: vec![BrushPoint { x: 0.5, y: 0.5 }],
+                radius: 0.15,
+                feather: 0.3,
+                strength: 0.4,
+            }],
+        )?;
+        let path = dir.path().join("test.kadrs");
+        assert_eq!(t.project_schema_version(), 54);
+        t.save(&path)?;
+        let old = fs::read(&path)?;
+        let brush = t.temporal_strokes.clone();
+        set_flash(&mut t, [(p.id, ImpactFlashOffset::new(-19)?)].into())?;
+        t.save(&path)?;
+        assert_eq!(t.project_schema_version(), 55);
+        let decoded = Timeline::load(&path)?;
+        assert_eq!(decoded, t);
+        assert_eq!(decoded.temporal_strokes, brush);
+        let store = crate::branches::BranchStore::for_project(&path)?;
+        let rev = store.snapshot("Combined effects", &decoded)?;
+        assert_eq!(store.load(rev.id)?.1, decoded);
+        set_flash(&mut t, Default::default())?;
+        t.save(&path)?;
+        assert_eq!(fs::read(&path)?, old);
         Ok(())
     }
 }

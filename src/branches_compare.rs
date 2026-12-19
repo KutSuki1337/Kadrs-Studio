@@ -1185,6 +1185,7 @@ fn other_changes(a: &View<'_>, b: &View<'_>) -> Vec<&'static str> {
         impact_pulses,
         impact_chroma,
         impact_duck_offsets,
+        impact_flash_offsets,
         beat_markers,
         event_markers,
         v1_sdr_lut,
@@ -1266,6 +1267,9 @@ fn other_changes(a: &View<'_>, b: &View<'_>) -> Vec<&'static str> {
     if impact_duck_offsets != &b.t.impact_duck_offsets {
         list.push("Impact: сдвиг Duck");
     }
+    if impact_flash_offsets != &b.t.impact_flash_offsets {
+        list.push("Impact: смещение вспышки");
+    }
     if beat_markers != &b.t.beat_markers {
         list.push("Rhythm");
     }
@@ -1336,6 +1340,14 @@ fn other_summary(t: &Timeline) -> String {
     if !t.impact_duck_offsets.is_empty() {
         use std::fmt::Write as _;
         let _ = write!(impact, " (сдвиг Duck: {})", t.impact_duck_offsets.len());
+    }
+    if !t.impact_flash_offsets.is_empty() {
+        use std::fmt::Write as _;
+        let _ = write!(
+            impact,
+            " (смещение вспышки: {})",
+            t.impact_flash_offsets.len()
+        );
     }
     let matte = t.track_matte.as_ref().map_or_else(String::new, |binding| {
         format!(
