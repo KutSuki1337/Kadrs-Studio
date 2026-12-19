@@ -18,6 +18,8 @@ pub mod autocut_grid;
 pub mod autocut_render;
 pub mod branches;
 pub mod branches_compare;
+pub mod branches_echo_end;
+pub mod branches_echo_end_source;
 pub mod branches_weight_mode;
 pub mod branches_weight_mode_source;
 pub mod caption_model;

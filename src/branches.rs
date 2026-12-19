@@ -1,5 +1,7 @@
 //! Local, immutable timeline revisions. The canonical project file is never written here.
 use crate::branches_compare::{MergeChoice, MergeKey, MergePlan};
+use crate::branches_echo_end::{EchoEndChoice, EchoEndReview};
+use crate::branches_echo_end_source::EchoEndSourceWitness;
 use crate::branches_native_slip::{NativeSlipChoice, NativeSlipReview};
 use crate::branches_native_slip_source::NativeSlipSourceWitness;
 use crate::branches_weight_mode::{WeightModeChoice, WeightModeReview};
@@ -95,6 +97,32 @@ pub struct PreparedNativeSlipMerge {
 
 impl PreparedNativeSlipMerge {
     pub fn review(&self) -> &NativeSlipReview {
+        &self.state.review
+    }
+
+    pub fn base(&self) -> &Revision {
+        &self.state.base.0
+    }
+
+    pub fn current(&self) -> &Revision {
+        &self.state.current.0
+    }
+
+    pub fn incoming(&self) -> &Revision {
+        &self.state.incoming.0
+    }
+}
+
+/// Dedicated Frame Echo endpoint review bound to the canonical saved project,
+/// exact common parent and exact Current/Incoming v2 siblings. Clones share
+/// the single successful publication, not a right to repeat a Take.
+#[derive(Clone, Debug)]
+pub struct PreparedEchoEndMerge {
+    state: Arc<AnchoredSiblingState<EchoEndReview>>,
+}
+
+impl PreparedEchoEndMerge {
+    pub fn review(&self) -> &EchoEndReview {
         &self.state.review
     }
 
@@ -663,6 +691,151 @@ impl BranchStore {
                 },
             )
             .context("Current edit was not checkpointed; no Weight Combine merge was applied")?;
+        *published = true;
+        Ok(Some(Merged {
+            timeline,
+            safety_revision,
+        }))
+    }
+
+    /// Anchor an explicit child that differs from its ordinary common
+    /// snapshot by at most the selected Frame Echo ramp end key.
+    pub fn snapshot_echo_end_child(
+        &self,
+        name: &str,
+        timeline: &Timeline,
+        parent: RevisionId,
+        clip_id: u64,
+    ) -> Result<Revision> {
+        let store = StoreSeal::read(self)?;
+        let project_digest = store.project_digest(self)?;
+        let (parent_revision, base, material) = self
+            .read_merge_revision(parent)
+            .context("Cannot open the selected Frame Echo endpoint parent")?;
+        ensure!(
+            parent_revision.parent.is_none(),
+            "Frame Echo endpoint requires an ordinary snapshot as the common parent"
+        );
+        EchoEndReview::validate_child(&base, timeline, clip_id)
+            .context("Cannot anchor this edit as a Frame Echo endpoint child")?;
+        let anchor = ParentAnchor::for_material(&material);
+        self.snapshot_anchored_checked(name, timeline, false, Some(anchor), || {
+            material.verify(self)?;
+            store.verify_project_digest(self, &project_digest)
+        })
+    }
+
+    /// Review two explicit siblings without writing. Bind the review to the
+    /// exact live Current and to all three immutable local revision files.
+    pub fn prepare_echo_end_sibling(
+        &self,
+        current_id: RevisionId,
+        incoming_id: RevisionId,
+        current: &Timeline,
+        clip_id: u64,
+    ) -> Result<PreparedEchoEndMerge> {
+        let store = StoreSeal::read(self)?;
+        let project_sha256 = store.project_digest(self)?;
+        let ((base, parent, base_material), now, incoming) =
+            self.read_anchored_siblings(current_id, incoming_id, "Frame Echo endpoint")?;
+        ensure!(
+            base.parent.is_none(),
+            "Frame Echo endpoint requires an ordinary snapshot as the common parent"
+        );
+        ensure!(
+            exact_current(&now.timeline, current)?,
+            "Live timeline differs from the selected saved Current child"
+        );
+        let review = EchoEndReview::new(&parent, &now.timeline, &incoming.timeline, clip_id)?;
+        let state = AnchoredSiblingState {
+            store,
+            project_sha256,
+            base: (base, base_material),
+            current: (now.revision, now.material),
+            incoming: (incoming.revision, incoming.material),
+            review,
+            published: Mutex::new(false),
+        };
+        state.verify(self)?;
+        Ok(PreparedEchoEndMerge {
+            state: Arc::new(state),
+        })
+    }
+
+    /// Commit one reviewed endpoint. Keep, equal endpoints and an Incoming
+    /// without a delta make no new revision. Take returns the candidate only
+    /// after the exact pre-edit safety snapshot exists; the caller adopts it
+    /// as one history entry without modifying the saved canonical project.
+    pub fn commit_echo_end_sibling(
+        &self,
+        prepared: &PreparedEchoEndMerge,
+        current: &Timeline,
+        choice: EchoEndChoice,
+        witness: &EchoEndSourceWitness,
+    ) -> Result<Option<Merged>> {
+        let state = &prepared.state;
+        let mut published = state
+            .published
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Cannot resume an interrupted Frame Echo endpoint merge"))?;
+        ensure!(
+            !*published,
+            "This prepared Frame Echo endpoint merge was already committed"
+        );
+        state
+            .store
+            .verify_project_digest(self, &state.project_sha256)?;
+        let timeline = {
+            let ((base, parent, base_material), now, incoming) = self.read_anchored_siblings(
+                state.current.0.id,
+                state.incoming.0.id,
+                "Frame Echo endpoint",
+            )?;
+            ensure!(
+                base.parent.is_none()
+                    && state.base.0 == base
+                    && state.base.1 == base_material
+                    && state.current.0 == now.revision
+                    && state.current.1 == now.material
+                    && state.incoming.0 == incoming.revision
+                    && state.incoming.1 == incoming.material,
+                "A Frame Echo endpoint revision changed; prepare the merge again"
+            );
+            ensure!(
+                exact_current(&now.timeline, current)?,
+                "Live timeline differs from the reviewed Current child"
+            );
+            let fresh = EchoEndReview::new(
+                &parent,
+                &now.timeline,
+                &incoming.timeline,
+                state.review.clip_id(),
+            )?;
+            ensure!(
+                fresh == state.review,
+                "The reviewed Frame Echo endpoint edit changed; prepare the merge again"
+            );
+            fresh.stage(current, choice)?
+        };
+        let Some(timeline) = timeline else {
+            state.verify(self)?;
+            witness.revalidate(&state.review)?;
+            return Ok(None);
+        };
+        witness.revalidate(&state.review)?;
+        let safety_revision = self
+            .snapshot_checked(
+                &format!("Before merge #{}", state.incoming.0.id.get()),
+                current,
+                false,
+                || {
+                    state.verify(self)?;
+                    // This is the final check after sync of the private
+                    // stage, not a simultaneous cross-file transaction.
+                    witness.revalidate(&state.review)
+                },
+            )
+            .context("Current edit was not checkpointed; no Frame Echo endpoint merge was applied")?;
         *published = true;
         Ok(Some(Merged {
             timeline,

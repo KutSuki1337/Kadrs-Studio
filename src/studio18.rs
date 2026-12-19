@@ -4,9 +4,11 @@ use super::*;
 use kadrs::branches_compare::{MergeChoice, MergeKey, MergeRow, MergeStatus};
 use kadrs::{
     branches::{
-        BranchStore, Merged, PreparedMerge, PreparedNativeSlipMerge, PreparedWeightModeMerge,
-        Revision, RevisionId, RevisionRow,
+        BranchStore, Merged, PreparedEchoEndMerge, PreparedMerge, PreparedNativeSlipMerge,
+        PreparedWeightModeMerge, Revision, RevisionId, RevisionRow, MAX_NAME_CHARS,
     },
+    branches_echo_end::{echo_end_target, EchoEndChoice, EchoEndReview},
+    branches_echo_end_source::{verify_echo_end_source, EchoEndSourceWitness},
     branches_native_slip::{NativeSlipChoice, NativeSlipReview},
     branches_native_slip_source::{verify_native_branch_slip_source, NativeSlipSourceWitness},
     branches_weight_mode::{WeightModeChoice, WeightModeReview},
@@ -40,6 +42,7 @@ enum MergeMode {
     Siblings,
     NativeSlip,
     WeightMode,
+    EchoEnd,
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -83,6 +86,12 @@ pub(super) struct BranchMergeUi {
     weight_incoming: Option<RevisionId>,
     weight_review: Option<WeightReview>,
     weight_choice: Option<WeightModeChoice>,
+    echo_current: Option<RevisionId>,
+    echo_incoming: Option<RevisionId>,
+    echo_review: Option<EchoReview>,
+    echo_choice: Option<EchoEndChoice>,
+    echo_parent: Option<RevisionId>,
+    echo_name: String,
     selected: BTreeSet<usize>,
     decisions: BTreeMap<usize, MergeChoice>,
     confirm: bool,
@@ -101,6 +110,8 @@ impl BranchMergeUi {
         self.native_choice = None;
         self.weight_review = None;
         self.weight_choice = None;
+        self.echo_review = None;
+        self.echo_choice = None;
         self.selected.clear();
         self.decisions.clear();
         self.confirm = false;
@@ -133,6 +144,14 @@ impl BranchMergeUi {
                 .is_some_and(|(review, choice)| {
                     weight_choice_allowed(review.checked.prepared.review().can_take(), choice)
                 }),
+            MergeMode::EchoEnd => {
+                self.echo_review
+                    .as_ref()
+                    .zip(self.echo_choice)
+                    .is_some_and(|(review, choice)| {
+                        echo_choice_allowed(review.checked.prepared.review().can_take(), choice)
+                    })
+            }
         }
     }
 
@@ -180,6 +199,15 @@ impl BranchMergeUi {
         })
     }
 
+    fn echo_pair(&self, clip: Option<u64>) -> Option<EchoPair> {
+        let (clip, current, incoming) = (clip?, self.echo_current?, self.echo_incoming?);
+        (current != incoming).then_some(EchoPair {
+            clip,
+            current,
+            incoming,
+        })
+    }
+
     fn native_pair(&self, clip: Option<u64>) -> Option<NativePair> {
         let (clip, current, incoming) = (clip?, self.native_current?, self.native_incoming?);
         (current != incoming).then_some(NativePair {
@@ -221,6 +249,25 @@ fn weight_choice_allowed(can_take: bool, choice: WeightModeChoice) -> bool {
     matches!(choice, WeightModeChoice::KeepCurrent) || can_take
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EchoPair {
+    clip: u64,
+    current: RevisionId,
+    incoming: RevisionId,
+}
+struct EchoChecked {
+    prepared: PreparedEchoEndMerge,
+    witness: EchoEndSourceWitness,
+}
+struct EchoReview {
+    stamp: Arc<Stamp>,
+    pair: EchoPair,
+    checked: Arc<EchoChecked>,
+}
+fn echo_choice_allowed(can_take: bool, choice: EchoEndChoice) -> bool {
+    matches!(choice, EchoEndChoice::KeepCurrent) || can_take
+}
+
 #[derive(Clone, Copy)]
 enum Stage {
     Read,
@@ -229,6 +276,9 @@ enum Stage {
     NativeCommit,
     WeightRead,
     WeightCommit,
+    EchoRead,
+    EchoCommit,
+    EchoSave,
 }
 struct Pending {
     stage: Stage,
@@ -244,6 +294,14 @@ enum Reply {
         Arc<Stamp>,
         NativePair,
         NativeSlipChoice,
+        Result<Option<MergeAndList>>,
+    ),
+    EchoSaved(Arc<Stamp>, Result<(Revision, Result<Vec<RevisionRow>>)>),
+    EchoPrepared(Arc<Stamp>, EchoPair, Result<EchoChecked>),
+    EchoCommitted(
+        Arc<Stamp>,
+        EchoPair,
+        EchoEndChoice,
         Result<Option<MergeAndList>>,
     ),
     WeightPrepared(Arc<Stamp>, WeightPair, Result<WeightChecked>),
@@ -264,6 +322,7 @@ enum Action {
     Reject,
     Commit,
     CancelProof,
+    SaveEchoChild,
 }
 fn row_enabled(based: bool, row: &MergeRow) -> bool {
     based
@@ -345,6 +404,9 @@ impl Studio {
                         | Stage::NativeCommit
                         | Stage::WeightRead
                         | Stage::WeightCommit
+                        | Stage::EchoRead
+                        | Stage::EchoCommit
+                        | Stage::EchoSave
                 )
             })
     }
@@ -353,12 +415,14 @@ impl Studio {
         let Some(stage) = self.branch_special_pending() else {
             return;
         };
-        if matches!(stage, Stage::NativeRead | Stage::WeightRead)
-            && (self.closing
-                || self.exiting
-                || self.pending.is_some()
-                || self.recovery_blocks_editor()
-                || ctx.input(|input| input.viewport().close_requested()))
+        if matches!(
+            stage,
+            Stage::NativeRead | Stage::WeightRead | Stage::EchoRead
+        ) && (self.closing
+            || self.exiting
+            || self.pending.is_some()
+            || self.recovery_blocks_editor()
+            || ctx.input(|input| input.viewport().close_requested()))
         {
             // A completed read must not surface under an intervening recovery
             // or close request. A separately confirmed commit, in contrast, may
@@ -386,6 +450,17 @@ impl Studio {
         } else {
             Err(String::new())
         };
+        let echo_target = if self.merge18.mode == MergeMode::EchoEnd {
+            self.selected_echo_end_clip()
+                .map_err(|error| format!("{error:#}"))
+        } else {
+            Err(String::new())
+        };
+        if let Some(review) = &self.merge18.echo_review {
+            if !self.echo_context_matches(&review.stamp, review.pair) {
+                self.branch_merge_stale();
+            }
+        }
         if let Some(review) = &self.merge18.weight_review {
             if !self.weight_context_matches(&review.stamp, review.pair) {
                 self.branch_merge_stale();
@@ -408,7 +483,14 @@ impl Studio {
             .frame(frame)
             .show(ctx, |ui| {
                 ui.set_width(width);
-                show_merge(ui, &mut self.merge18, rows_h, native_target, &weight_target)
+                show_merge(
+                    ui,
+                    &mut self.merge18,
+                    rows_h,
+                    native_target,
+                    &weight_target,
+                    &echo_target,
+                )
             });
         let close = response.should_close();
         let cancelable = self
@@ -430,6 +512,14 @@ impl Studio {
                 self.branch_cancel_proof(matches!(action, Action::Close));
             }
             return;
+        }
+        if self.merge18.mode == MergeMode::EchoEnd {
+            match action {
+                Action::Prepare => return self.branch_echo_prepare(ctx),
+                Action::Commit => return self.branch_echo_commit(ctx),
+                Action::SaveEchoChild => return self.branch_echo_save_child(ctx),
+                _ => {}
+            }
         }
         if self.merge18.mode == MergeMode::WeightMode {
             match action {
@@ -465,7 +555,7 @@ impl Studio {
             }
             Action::Confirm => self.merge18.confirm = self.merge18.can_commit(),
             Action::CancelConfirm => self.merge18.confirm = false,
-            Action::CancelProof => {}
+            Action::CancelProof | Action::SaveEchoChild => {}
             Action::Reject => {
                 self.merge18.clear_review();
                 self.merge18.message(
@@ -516,7 +606,7 @@ impl Studio {
                         }
                         PrepareMode::Siblings(current, incoming)
                     }
-                    MergeMode::NativeSlip | MergeMode::WeightMode => return,
+                    MergeMode::NativeSlip | MergeMode::WeightMode | MergeMode::EchoEnd => return,
                 };
                 self.merge18.clear_review();
                 let stamp = Arc::new(Stamp {
@@ -566,7 +656,7 @@ impl Studio {
                         }
                         (SelectionPlan::Siblings(choices), summary.take)
                     }
-                    MergeMode::NativeSlip | MergeMode::WeightMode => return,
+                    MergeMode::NativeSlip | MergeMode::WeightMode | MergeMode::EchoEnd => return,
                 };
                 if !review
                     .stamp
@@ -880,6 +970,321 @@ impl Studio {
                         lang.t(
                             "Режим не перенесён. Проверьте заново",
                             "Mode not merged. Verify again",
+                        )
+                    ),
+                    true,
+                );
+                return;
+            }
+        };
+        self.merge18.clear_review();
+        self.merge18.message(message.clone(), false);
+        self.note(message);
+    }
+
+    fn selected_echo_end_clip(&self) -> Result<u64> {
+        let Some(Selection::Video(clip)) = self.choice else {
+            bail!("Выберите клип V1 с линейным эхом.");
+        };
+        // A cheap view hint, not the authoritative bounded model check.
+        // Never serialize or hash an entire timeline on the paint path.
+        let [selected] = self.cut.base.clips.as_slice() else {
+            bail!("Нужен единственный обычный клип V1.");
+        };
+        if selected.id != clip
+            || self.cut.native_v1.is_some()
+            || !matches!(self.cut.base.fps, 24 | 60 | 120)
+            || !self.cut.temporal_enabled(clip)
+        {
+            bail!("Выберите единственный обычный клип V1 1× при 24, 60 или 120 кадрах/с.");
+        }
+        if self
+            .cut
+            .track_locks
+            .is_edit_locked(kadrs::track_locks::Lane::V1)
+        {
+            bail!("Снимите блокировку V1 перед переносом конечного ключа эха.");
+        }
+        let [stroke] = self.cut.temporal_strokes_for(clip) else {
+            bail!("Нужен один установленный мазок линейного эха.");
+        };
+        if stroke.strength <= 0.0
+            || !matches!(
+                stroke.mode,
+                kadrs::temporal_brush::TemporalMode::FrameEcho {
+                    fps,
+                    mix_end_permille: Some(_),
+                    ..
+                } if fps == self.cut.base.fps
+            )
+        {
+            bail!("Нужен активный мазок линейного эха на исходной кадровой сетке.");
+        }
+        Ok(clip)
+    }
+
+    fn branch_echo_save_child(&mut self, ctx: &egui::Context) {
+        if self.closing || self.exiting || self.pending.is_some() || self.recovery_blocks_editor() {
+            return;
+        }
+        let (Some(path), Some(parent), Ok(clip)) = (
+            self.file.clone(),
+            self.merge18.echo_parent,
+            self.selected_echo_end_clip(),
+        ) else {
+            return;
+        };
+        let name = self.merge18.echo_name.trim().to_owned();
+        if name.is_empty()
+            || !self
+                .merge18
+                .revisions
+                .iter()
+                .any(|r| r.id == parent && r.parent.is_none())
+        {
+            return;
+        }
+        self.merge18.clear_review();
+        if let Err(error) = super::studio11::bounded_branch_snapshot(&self.cut) {
+            self.merge18.message(format!("{error:#}"), true);
+            return;
+        }
+        let stamp = Arc::new(Stamp {
+            path,
+            rev: self.rev,
+            cut: Arc::new(self.cut.clone()),
+        });
+        self.branch_merge_launch(ctx, Stage::EchoSave, None, move || {
+            let result = echo_end_target(&stamp.cut, clip)
+                .and_then(|_| BranchStore::for_project(&stamp.path))
+                .and_then(|store| {
+                    store
+                        .snapshot_echo_end_child(&name, &stamp.cut, parent, clip)
+                        .map(|child| (child, store.list()))
+                });
+            Reply::EchoSaved(stamp, result)
+        });
+    }
+
+    fn echo_context_matches(&self, stamp: &Stamp, pair: EchoPair) -> bool {
+        self.merge18.open
+            && self.merge18.mode == MergeMode::EchoEnd
+            && matches!(self.choice, Some(Selection::Video(clip)) if clip == pair.clip)
+            && self.merge18.echo_pair(Some(pair.clip)) == Some(pair)
+            && self.file.as_deref().map(Path::as_os_str) == Some(stamp.path.as_os_str())
+            && self.rev == stamp.rev
+    }
+
+    fn branch_echo_prepare(&mut self, ctx: &egui::Context) {
+        if self.closing || self.exiting || self.pending.is_some() || self.recovery_blocks_editor() {
+            return;
+        }
+        let Some(path) = self.file.clone() else {
+            return;
+        };
+        let tools = match self.tools() {
+            Ok(tools) => tools,
+            Err(error) => {
+                self.merge18.message(format!("{error:#}"), true);
+                return;
+            }
+        };
+        let target = self.selected_echo_end_clip();
+        let Some(pair) = self.merge18.echo_pair(target.ok()) else {
+            return;
+        };
+        let lang = self.merge18.lang;
+        self.merge18.clear_review();
+        if let Err(error) = super::studio11::bounded_branch_snapshot(&self.cut) {
+            self.merge18.message(
+                format!(
+                    "{}: {error:#}",
+                    lang.t(
+                        "Не удалось подготовить сравнение",
+                        "Could not prepare comparison"
+                    )
+                ),
+                true,
+            );
+            return;
+        }
+        let stamp = Arc::new(Stamp {
+            path,
+            rev: self.rev,
+            cut: Arc::new(self.cut.clone()),
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        let work_cancel = cancel.clone();
+        self.branch_merge_launch(ctx, Stage::EchoRead, Some(cancel), move || {
+            let result = (|| {
+                if work_cancel.load(Ordering::Relaxed) {
+                    bail!("Проверка конца эха отменена");
+                }
+                echo_end_target(&stamp.cut, pair.clip)?;
+                let store = BranchStore::for_project(&stamp.path)?;
+                let prepared = store.prepare_echo_end_sibling(
+                    pair.current,
+                    pair.incoming,
+                    &stamp.cut,
+                    pair.clip,
+                )?;
+                let witness =
+                    verify_echo_end_source(&tools, prepared.review(), &stamp.cut, &work_cancel)?;
+                Ok(EchoChecked { prepared, witness })
+            })();
+            Reply::EchoPrepared(stamp, pair, result)
+        });
+    }
+
+    fn branch_echo_reviewed(
+        &mut self,
+        stamp: Arc<Stamp>,
+        pair: EchoPair,
+        result: Result<EchoChecked>,
+    ) {
+        if !self.merge18.open {
+            return;
+        }
+        if !self.echo_context_matches(&stamp, pair) {
+            self.branch_merge_stale();
+            return;
+        }
+        match result {
+            Ok(checked) => {
+                self.merge18.echo_review = Some(EchoReview {
+                    stamp,
+                    pair,
+                    checked: Arc::new(checked),
+                });
+            }
+            Err(error) => {
+                let lang = self.merge18.lang;
+                self.merge18.message(
+                    format!(
+                        "{}: {error:#}",
+                        lang.t(
+                            "Конец эха не проверен",
+                            "Echo endpoint could not be verified"
+                        )
+                    ),
+                    true,
+                );
+            }
+        }
+    }
+
+    fn branch_echo_commit(&mut self, ctx: &egui::Context) {
+        if !self.merge18.confirm
+            || self.closing
+            || self.exiting
+            || self.pending.is_some()
+            || self.recovery_blocks_editor()
+        {
+            return;
+        }
+        let Some((review, choice)) = self
+            .merge18
+            .echo_review
+            .as_ref()
+            .zip(self.merge18.echo_choice)
+        else {
+            return;
+        };
+        if !self.echo_context_matches(&review.stamp, review.pair)
+            || !review
+                .stamp
+                .matches(self.file.as_deref(), self.rev, &self.cut)
+            || self.selected_echo_end_clip().ok() != Some(review.pair.clip)
+        {
+            self.branch_merge_stale();
+            return;
+        }
+        if !echo_choice_allowed(review.checked.prepared.review().can_take(), choice) {
+            self.merge18.confirm = false;
+            return;
+        }
+        let stamp = review.stamp.clone();
+        let pair = review.pair;
+        let checked = review.checked.clone();
+        self.merge18.confirm = false;
+        self.merge18.notice = None;
+        self.branch_merge_launch(ctx, Stage::EchoCommit, None, move || {
+            let result = BranchStore::for_project(&stamp.path).and_then(|store| {
+                store
+                    .commit_echo_end_sibling(
+                        &checked.prepared,
+                        &stamp.cut,
+                        choice,
+                        &checked.witness,
+                    )
+                    .map(|merged| merged.map(|merged| (merged, store.list())))
+            });
+            Reply::EchoCommitted(stamp, pair, choice, result)
+        });
+    }
+
+    fn branch_echo_committed(
+        &mut self,
+        stamp: Arc<Stamp>,
+        pair: EchoPair,
+        choice: EchoEndChoice,
+        result: Result<Option<MergeAndList>>,
+    ) {
+        if !self.echo_context_matches(&stamp, pair)
+            || !stamp.matches(self.file.as_deref(), self.rev, &self.cut)
+        {
+            if let Ok(Some((_, rows))) = result {
+                if self.file.as_deref().map(Path::as_os_str) == Some(stamp.path.as_os_str()) {
+                    self.branch_refresh_after_merge(rows);
+                }
+                if self.merge18.open {
+                    let lang = self.merge18.lang;
+                    self.merge18.clear_review();
+                    self.merge18.message(lang.t(
+                        "Монтаж изменился. Перенос не принят; резервный снимок уже создан.",
+                        "The edit changed. Merge not adopted; a safety revision was already created.",
+                    ), true);
+                }
+            } else if self.merge18.open {
+                self.branch_merge_stale();
+            }
+            return;
+        }
+        let lang = self.merge18.lang;
+        let message = match result {
+            Ok(Some((merged, rows))) => {
+                let safety = merged.safety_revision.id.get();
+                let before = std::mem::replace(&mut self.cut, merged.timeline);
+                push(&mut self.history, before);
+                self.redo.clear();
+                self.invalidate();
+                self.sync_edit();
+                self.branch_refresh_after_merge(rows);
+                self.merge18.revisions = self.branch_merge_revisions();
+                match lang {
+                    Language::Ru => format!("Перенесён только конечный ключ эха V1 #{}. Резервная ревизия #{safety:02}. Файл проекта не сохранён.", pair.clip),
+                    Language::En => format!("Only the Echo endpoint for V1 #{} was merged. Safety revision #{safety:02}. Project file not saved.", pair.clip),
+                }
+            }
+            Ok(None) => match choice {
+                EchoEndChoice::KeepCurrent => lang.t(
+                    "Оставлен текущий конец эха. Монтаж, Undo и снимки не изменились.",
+                    "Kept the current Echo endpoint. The edit, Undo and snapshots are unchanged.",
+                ),
+                EchoEndChoice::TakeIncoming => lang.t(
+                    "Конец эха не изменился. Монтаж, Undo и снимки не изменились.",
+                    "The Echo endpoint is unchanged. The edit, Undo and snapshots are unchanged.",
+                ),
+            }
+            .to_owned(),
+            Err(error) => {
+                self.merge18.clear_review();
+                self.merge18.message(
+                    format!(
+                        "{}: {error:#}",
+                        lang.t(
+                            "Конец эха не перенесён. Проверьте заново",
+                            "Echo endpoint not merged. Verify again",
                         )
                     ),
                     true,
@@ -1259,6 +1664,41 @@ impl Studio {
             Reply::NativeCommitted(stamp, pair, choice, result) => {
                 self.branch_native_slip_committed(stamp, pair, choice, result);
             }
+            Reply::EchoSaved(stamp, result) => {
+                let same_path =
+                    self.file.as_deref().map(Path::as_os_str) == Some(stamp.path.as_os_str());
+                match result {
+                    Ok((child, rows)) if same_path => {
+                        self.branch_refresh_after_merge(rows);
+                        self.merge18.revisions = self.branch_merge_revisions();
+                        self.merge18.echo_name.clear();
+                        self.merge18.message(
+                            match lang {
+                                Language::Ru => format!(
+                                    "Сохранён дочерний конец эха #{}. Файл проекта не изменён.",
+                                    child.id.get()
+                                ),
+                                Language::En => format!(
+                                    "Echo endpoint child #{} saved. The project file is unchanged.",
+                                    child.id.get()
+                                ),
+                            },
+                            false,
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(error) if self.merge18.open && same_path => {
+                        self.merge18.message(format!("{error:#}"), true)
+                    }
+                    Err(_) => {}
+                }
+            }
+            Reply::EchoPrepared(stamp, pair, result) => {
+                self.branch_echo_reviewed(stamp, pair, result)
+            }
+            Reply::EchoCommitted(stamp, pair, choice, result) => {
+                self.branch_echo_committed(stamp, pair, choice, result)
+            }
             Reply::WeightPrepared(stamp, pair, result) => {
                 self.branch_weight_reviewed(stamp, pair, result);
             }
@@ -1335,6 +1775,7 @@ fn show_merge(
     rows_h: f32,
     native_target: Option<u64>,
     weight_target: &Result<u64, String>,
+    echo_target: &Result<u64, String>,
 ) -> Option<Action> {
     let mut action = None;
     let busy = state.job.is_some();
@@ -1377,6 +1818,11 @@ fn show_merge(
                 MergeMode::WeightMode,
                 lang.t("Две маски (Min/Max)", "Two masks (Min/Max)"),
             );
+            ui.selectable_value(
+                &mut state.mode,
+                MergeMode::EchoEnd,
+                lang.t("Конец эха", "Echo endpoint"),
+            );
         });
     });
     if state.mode != old_mode {
@@ -1387,6 +1833,9 @@ fn show_merge(
     }
     if state.mode == MergeMode::WeightMode {
         return show_weight_mode(ui, state, weight_target);
+    }
+    if state.mode == MergeMode::EchoEnd {
+        return show_echo_end(ui, state, echo_target);
     }
     let siblings = state.mode == MergeMode::Siblings;
     ui.label(
@@ -1496,7 +1945,10 @@ fn show_merge(
                 Stage::NativeRead
                 | Stage::NativeCommit
                 | Stage::WeightRead
-                | Stage::WeightCommit => {
+                | Stage::WeightCommit
+                | Stage::EchoRead
+                | Stage::EchoCommit
+                | Stage::EchoSave => {
                     unreachable!("Specialized reviews have a separate view")
                 }
             });
@@ -2253,6 +2705,292 @@ fn show_weight_mode(
     action
 }
 
+fn echo_review_summary(review: &EchoEndReview, lang: Language) -> &'static str {
+    let [base, current, incoming] = review.values();
+    if current == incoming {
+        lang.t(
+            "Конечные ключи совпадают. Перенос не нужен.",
+            "The end keys match. No merge is needed.",
+        )
+    } else if incoming == base {
+        lang.t(
+            "Входящий ключ не изменился. Текущий ключ не откатывается.",
+            "Incoming did not change the key. Current will not be reverted.",
+        )
+    } else if review.can_take() {
+        lang.t(
+            "Входящий меняет только конечную примесь. Текущий совпадает с родителем.",
+            "Incoming changes only the final mix. Current matches the parent.",
+        )
+    } else {
+        lang.t(
+            "КОНФЛИКТ: оба конца эха изменены. Взять входящий нельзя.",
+            "CONFLICT: both Echo endpoints changed. Take incoming is disabled.",
+        )
+    }
+}
+
+fn show_echo_end(
+    ui: &mut egui::Ui,
+    state: &mut BranchMergeUi,
+    target: &Result<u64, String>,
+) -> Option<Action> {
+    let lang = state.lang;
+    let busy = state.job.is_some();
+    let mut action = None;
+    ui.weak(lang.t(
+        "Два сохранённых снимка одного родителя. Можно перенести только конечную примесь существующего линейного эха. Звук и остальные параметры не меняются.",
+        "Two saved children of one parent. Merge only the final mix of an existing linear Echo; audio and other parameters are unchanged.",
+    ));
+    match target {
+        Ok(id) => {
+            ui.label(Rich::new(format!("V1 #{id}")).strong().color(design::MINT));
+        }
+        Err(reason) => {
+            ui.label(lang.t(
+                "Закройте сравнение и выберите обычный клип V1 с линейным эхом.",
+                "Close comparison and select an ordinary V1 clip with linear Echo.",
+            ))
+            .on_hover_text(reason);
+        }
+    }
+    let mut pair_changed = false;
+    ui.add_enabled_ui(!busy && !state.confirm, |ui| {
+        egui::CollapsingHeader::new(lang.t(
+            "Сохранить дочернюю ревизию эха",
+            "Save an Echo child revision",
+        ))
+        .id_salt("branch18.echo-child")
+        .show(ui, |ui| {
+            ui.weak(lang.t(
+                "Сначала создайте обычную родительскую ревизию в Ветках.",
+                "Create an ordinary parent revision in Branches first.",
+            ));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(lang.t("Родитель", "Parent"));
+                let parents: Vec<_> = state
+                    .revisions
+                    .iter()
+                    .filter(|r| r.parent.is_none())
+                    .cloned()
+                    .collect();
+                revision_choice(
+                    ui,
+                    "echo-parent",
+                    &parents,
+                    &mut state.echo_parent,
+                    None,
+                    lang,
+                    false,
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.echo_name)
+                        .hint_text(lang.t("Название снимка", "Revision name"))
+                        .desired_width(160.0)
+                        .char_limit(MAX_NAME_CHARS),
+                );
+                if ui
+                    .add_enabled(
+                        target.is_ok()
+                            && !state.echo_name.trim().is_empty()
+                            && parents.iter().any(|r| Some(r.id) == state.echo_parent),
+                        egui::Button::new(
+                            lang.t("Сохранить дочерний конец эха", "Save Echo endpoint child"),
+                        ),
+                    )
+                    .clicked()
+                {
+                    action = Some(Action::SaveEchoChild);
+                }
+            });
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(lang.t("Текущий сохранённый", "Saved Current"));
+            pair_changed |= child_choice(
+                ui,
+                "echo-current",
+                &state.revisions,
+                &mut state.echo_current,
+                state.echo_incoming,
+                lang,
+            );
+            ui.label(lang.t("Входящий", "Incoming"));
+            pair_changed |= child_choice(
+                ui,
+                "echo-incoming",
+                &state.revisions,
+                &mut state.echo_incoming,
+                state.echo_current,
+                lang,
+            );
+            if ui
+                .add_enabled(
+                    state.echo_pair(target.as_ref().ok().copied()).is_some(),
+                    egui::Button::new(lang.t("Проверить конец эха", "Verify Echo endpoint")),
+                )
+                .clicked()
+            {
+                action = Some(Action::Prepare);
+            }
+        });
+    });
+    if pair_changed {
+        state.clear_review();
+    }
+    ui.separator();
+    if let Some(job) = &state.job {
+        ui.horizontal_wrapped(|ui| {
+            ui.spinner();
+            ui.label(match job.stage {
+                Stage::EchoRead
+                    if job
+                        .cancel
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(Ordering::Relaxed)) =>
+                {
+                    lang.t("Останавливаем проверку…", "Stopping verification…")
+                }
+                Stage::EchoRead => lang.t(
+                    "Проверяем родителя, оба снимка и оригинал…",
+                    "Verifying the parent, both snapshots and the original…",
+                ),
+                Stage::EchoCommit => lang.t(
+                    "Повторно сверяем решение, снимки и оригинал…",
+                    "Rechecking the decision, snapshots and original…",
+                ),
+                Stage::EchoSave => {
+                    lang.t("Сохраняем дочерний снимок…", "Saving the child snapshot…")
+                }
+                _ => unreachable!("Other review has a separate view"),
+            });
+        });
+    }
+    if let Some(review) = &state.echo_review {
+        let prep = &review.checked.prepared;
+        let data = prep.review();
+        ui.label(
+            Rich::new(format!(
+                "V1 #{} · {} #{} · {} fps",
+                data.clip_id(),
+                lang.t("мазок", "stroke"),
+                data.stroke_id(),
+                data.fps()
+            ))
+            .strong()
+            .color(design::MINT),
+        );
+        let [base, current, incoming] = data.values();
+        for (title, rev, value) in [
+            (lang.t("Родитель", "Parent"), prep.base(), base),
+            (lang.t("Текущий", "Current"), prep.current(), current),
+            (lang.t("Входящий", "Incoming"), prep.incoming(), incoming),
+        ] {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(Rich::new(format!("{title}: {}", revision_title(rev))).strong())
+                    .on_hover_text(&rev.name);
+                ui.monospace(format!("{} {value}‰", lang.t("конец", "end")));
+            });
+        }
+        ui.label(Rich::new(echo_review_summary(data, lang)).color(design::MINT));
+        ui.weak(lang.t("Проверен текущий оригинал, не историческая копия. Результат виден в Program после переноса.", "The current original was verified, not a historical copy. See the result in Program after merging."))
+            .on_hover_text(data.source_path().display().to_string());
+        ui.add_enabled_ui(!busy && !state.confirm, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(
+                    &mut state.echo_choice,
+                    Some(EchoEndChoice::KeepCurrent),
+                    lang.t("Оставить текущий", "Keep current"),
+                );
+                ui.add_enabled_ui(data.can_take(), |ui| {
+                    ui.selectable_value(
+                        &mut state.echo_choice,
+                        Some(EchoEndChoice::TakeIncoming),
+                        lang.t("Взять входящий", "Take incoming"),
+                    );
+                });
+            });
+        });
+    } else if !busy && state.notice.is_none() {
+        ui.weak(lang.t(
+            "Монтаж должен точно совпадать с текущим снимком.",
+            "The live edit must exactly match Saved Current.",
+        ));
+    }
+    if let Some((notice, error)) = &state.notice {
+        ui.label(
+            Rich::new(notice)
+                .small()
+                .color(if *error { C::LIGHT_RED } else { design::MINT }),
+        );
+    }
+    if state.confirm {
+        ui.label(match state.echo_choice {
+            Some(EchoEndChoice::KeepCurrent) => lang.t(
+                "Оставить текущий ключ: без записи и шага Undo.",
+                "Keep current: no write and no Undo step.",
+            ),
+            Some(EchoEndChoice::TakeIncoming) => lang.t(
+                "Один резервный снимок и один шаг Undo. Файл проекта не перезаписывается.",
+                "One safety snapshot and one Undo step. The project file is not overwritten.",
+            ),
+            None => lang.t("Выберите решение.", "Select a decision."),
+        });
+    }
+    ui.separator();
+    ui.horizontal_wrapped(|ui| {
+        if state.confirm {
+            if ui
+                .add_enabled(
+                    !busy && state.can_commit(),
+                    mint_button(lang.t("Подтвердить решение", "Confirm decision").into()),
+                )
+                .clicked()
+            {
+                action = Some(Action::Commit);
+            }
+            if ui
+                .add_enabled(!busy, egui::Button::new(lang.t("Назад", "Back")))
+                .clicked()
+            {
+                action = Some(Action::CancelConfirm);
+            }
+        } else if ui
+            .add_enabled(
+                !busy && state.can_commit(),
+                mint_button(lang.t("Продолжить", "Continue").into()),
+            )
+            .clicked()
+        {
+            action = Some(Action::Confirm);
+        }
+        if state.echo_review.is_some()
+            && ui
+                .add_enabled(!busy, egui::Button::new(lang.t("Отклонить", "Reject")))
+                .clicked()
+        {
+            action = Some(Action::Reject);
+        }
+        let cancel = state.job.as_ref().and_then(|job| job.cancel.as_ref());
+        if cancel.is_some_and(|flag| !flag.load(Ordering::Relaxed))
+            && ui
+                .button(lang.t("Отменить проверку", "Cancel verification"))
+                .clicked()
+        {
+            action = Some(Action::CancelProof);
+        }
+        if ui
+            .add_enabled(
+                !busy || cancel.is_some(),
+                egui::Button::new(lang.t("Закрыть", "Close")),
+            )
+            .clicked()
+        {
+            action = Some(Action::Close);
+        }
+    });
+    action
+}
+
 fn native_span_labels(span: NativeSpan) -> (String, String) {
     (
         format!("Program [{}, {})", span.start, span.end),
@@ -2691,6 +3429,36 @@ mod tests {
         ui.weight_choice = Some(WeightModeChoice::TakeIncoming);
         ui.clear_review();
         assert!(ui.weight_choice.is_none());
+    }
+
+    #[test]
+    fn echo_siblings_require_explicit_pair_and_refuse_conflict_take() {
+        let current = RevisionId::new(1).unwrap();
+        let incoming = RevisionId::new(2).unwrap();
+        let mut ui = BranchMergeUi {
+            mode: MergeMode::EchoEnd,
+            echo_current: Some(current),
+            echo_incoming: Some(current),
+            ..BranchMergeUi::default()
+        };
+        assert!(ui.echo_pair(Some(11)).is_none());
+        ui.echo_incoming = Some(incoming);
+        assert_eq!(
+            ui.echo_pair(Some(11)),
+            Some(EchoPair {
+                clip: 11,
+                current,
+                incoming
+            })
+        );
+        assert!(ui.echo_pair(None).is_none());
+        assert!(!ui.can_commit());
+        assert!(echo_choice_allowed(false, EchoEndChoice::KeepCurrent));
+        assert!(!echo_choice_allowed(false, EchoEndChoice::TakeIncoming));
+        assert!(echo_choice_allowed(true, EchoEndChoice::TakeIncoming));
+        ui.echo_choice = Some(EchoEndChoice::TakeIncoming);
+        ui.clear_review();
+        assert!(ui.echo_choice.is_none());
     }
 
     #[test]
