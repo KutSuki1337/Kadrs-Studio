@@ -1,11 +1,12 @@
-//! Strict source AAC admission for exact HFR lower-pitch playback.
-//! This does not tune or render audio, reconstruct pre-encode PCM, or
-//! accept AAC in general. It audits only one QuickTime priming dialect.
+//! Strict source proof of one AAC-LC priming dialect in the existing
+//! QuickTime HFR route and in flat ISO MP4 saved-branch listening. Neither
+//! route tunes audio, reconstructs pre-encode PCM or accepts general AAC.
 
 use crate::{
     catalog_assets::Sha256,
     hfr_aac_clock::{
-        prove_aac_packet_clock, AacPacket, AacSkip, AAC_BLOCK_SAMPLES, MAX_AAC_SOURCE_PACKETS,
+        prove_aac_packet_clock, prove_branch_aac_packet_clock, AacPacket, AacSkip, AacWindow,
+        AAC_BLOCK_SAMPLES, MAX_AAC_SOURCE_PACKETS, MAX_BRANCH_AAC_LOGICAL_SAMPLES,
     },
     hfr_pitch_audio_source::{remaining, HfrPitchAudioSourceProof, MOV},
     high_rate_source::HighRateSource,
@@ -15,7 +16,9 @@ use crate::{
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::Value;
 use std::{
+    fs::File,
     io::{BufRead, BufReader, Read},
+    path::Path,
     process::Stdio,
     sync::atomic::AtomicBool,
     thread,
@@ -34,6 +37,24 @@ const MAX_CLOCK_BYTES: usize = 1024 * 1024;
 const CLOCK_LABEL: &[u8] = b"[ashowinfo@kadrs_aac_pcm ";
 const STEREO_F32_BYTES: u64 = 8;
 
+const MAX_BRANCH_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const STREAM_HEADER_FIELDS: &str = "stream=index,id,codec_type,codec_name,codec_tag_string,profile,sample_fmt,channels,channel_layout,sample_rate,time_base,start_pts,duration_ts:format=format_name:format_tags=major_brand";
+const BRANCH_HEADER_FIELDS: &str = "stream=index,id,codec_type,codec_name,codec_tag_string,profile,sample_fmt,channels,channel_layout,sample_rate,time_base,start_pts,duration_ts:format=format_name,start_time:format_tags=major_brand";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dialect {
+    HfrQuickTime,
+    BranchIsoMp4,
+}
+
+struct Source<'a> {
+    path: &'a Path,
+    held: &'a File,
+    streams: (u32, u32),
+    logical: u64,
+    dialect: Dialect,
+}
+
 /// Prove the AAC logical Source [0,N) window and decoder padding on the
 /// exact original previously observed at 144/240 FPS. Render must trim
 /// at `receipt.samples()` on the presented selected stream before reproportioning.
@@ -46,14 +67,93 @@ pub fn prove_hfr_pitch_aac_source(
     let deadline = Instant::now() + TOTAL_TIMEOUT;
     remaining(deadline, cancel)?;
     let witness = HfrPitchAudioSourceProof::begin_aac(media, video)?;
+    let source = Source {
+        path: witness.source_path(),
+        held: witness.aac_file(),
+        streams: (video.video_stream(), witness.stream()),
+        logical: witness.samples(),
+        dialect: Dialect::HfrQuickTime,
+    };
+    let window = inspect_source(tools, &source, deadline, cancel, || witness.revalidate())?;
+    remaining(deadline, cancel)?;
+    witness.revalidate_for(media, video)?;
+    Ok(witness.finish_aac(window.padding))
+}
+
+/// The ordinary V1 caller supplies the same held original and verified
+/// picture/selected stream IDs. Only admit the flat isom dialect whose
+/// presented decoder is identical to the stock preseek-from-zero input.
+/// No decoded PCM is retained and N never includes priming or codec tail.
+pub(crate) fn prove_branch_mp4_aac_source(
+    tools: &MediaTools,
+    path: &Path,
+    file: &File,
+    streams: (u32, u32),
+    logical: u64,
+    cancel: &AtomicBool,
+    revalidate: impl Fn() -> Result<()>,
+) -> Result<()> {
+    let deadline = Instant::now() + TOTAL_TIMEOUT;
+    remaining(deadline, cancel)?;
+    ensure!(
+        path.is_absolute()
+            && crate::media::is_local(path)
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
+            && streams.0 != streams.1
+            && (1..=MAX_BRANCH_AAC_LOGICAL_SAMPLES).contains(&logical),
+        "Для A/B AAC нужен местный исходник MP4 и точный звуковой диапазон до 6 секунд"
+    );
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file() && (1..=MAX_BRANCH_FILE_BYTES).contains(&meta.len()),
+        "Для A/B AAC нужен обычный непустой MP4 не больше 64 МиБ"
+    );
+    let source = Source {
+        path,
+        held: file,
+        streams,
+        logical,
+        dialect: Dialect::BranchIsoMp4,
+    };
+    inspect_source(tools, &source, deadline, cancel, revalidate)
+        .context("Исходный MP4 не подтвердил точную шкалу AAC для сравнения ревизий")?;
+    Ok(())
+}
+
+fn inspect_source(
+    tools: &MediaTools,
+    source: &Source<'_>,
+    deadline: Instant,
+    cancel: &AtomicBool,
+    revalidate: impl Fn() -> Result<()>,
+) -> Result<AacWindow> {
+    let checkpoint = || -> Result<()> {
+        remaining(deadline, cancel)?;
+        revalidate()?;
+        remaining(deadline, cancel).map(drop)
+    };
+    checkpoint()?;
+    let branch = source.dialect == Dialect::BranchIsoMp4;
     let mut probe = command(tools.ffprobe());
-    probe.args(["-hide_banner", "-v", "error"])
+    probe
+        .args(["-hide_banner", "-v", "error"])
         .args(MOV)
         .args([
-            "-ignore_editlist", "0", "-show_entries",
-            "stream=index,id,codec_type,codec_name,codec_tag_string,profile,sample_fmt,channels,channel_layout,sample_rate,time_base,start_pts,duration_ts:format=format_name:format_tags=major_brand",
-            "-of", "json", "-i",
-        ]).arg(witness.source_path());
+            "-ignore_editlist",
+            "0",
+            "-show_entries",
+            if branch {
+                BRANCH_HEADER_FIELDS
+            } else {
+                STREAM_HEADER_FIELDS
+            },
+            "-of",
+            "json",
+            "-i",
+        ])
+        .arg(source.path);
     let report = checked_output_with_cancel(
         probe,
         "FFprobe: заголовок AAC HFR",
@@ -63,57 +163,89 @@ pub fn prove_hfr_pitch_aac_source(
     )?;
     let (video_id, audio_id) = check_header(
         &report,
-        video.video_stream(),
-        witness.stream(),
-        witness.samples(),
+        source.streams.0,
+        source.streams.1,
+        source.logical,
+        source.dialect,
     )?;
-    witness.revalidate()?;
-    let file = witness.aac_file();
-    let audit = atoms::audit(
-        file,
-        file.metadata()?.len(),
-        video_id,
-        audio_id,
-        witness.samples(),
-        || remaining(deadline, cancel).map(|_| ()),
-    )?;
-    witness.revalidate()?;
+    checkpoint()?;
+    let file_len = source.held.metadata()?.len();
+    let bounded = || remaining(deadline, cancel).map(drop);
+    let audit = if branch {
+        atoms::audit_branch_flat_mp4(
+            source.held,
+            file_len,
+            video_id,
+            audio_id,
+            source.logical,
+            bounded,
+        )?
+    } else {
+        atoms::audit(
+            source.held,
+            file_len,
+            video_id,
+            audio_id,
+            source.logical,
+            bounded,
+        )?
+    };
+    checkpoint()?;
 
-    let (shown, positions) = packets(tools, &witness, &audit, false, deadline, cancel)?;
-    witness.revalidate()?;
-    let (raw, raw_positions) = packets(tools, &witness, &audit, true, deadline, cancel)?;
+    let (shown, positions) = packets(tools, source, &audit, false, deadline, cancel)?;
+    checkpoint()?;
+    let (raw, raw_positions) = packets(tools, source, &audit, true, deadline, cancel)?;
+    checkpoint()?;
     ensure!(
         positions == raw_positions,
         "AAC HFR: edit list меняет физические пакеты mdat"
     );
-    let window = prove_aac_packet_clock(witness.samples(), &shown, &raw)?;
-    witness.revalidate()?;
+    let window = if branch {
+        prove_branch_aac_packet_clock(source.logical, &shown, &raw)?
+    } else {
+        prove_aac_packet_clock(source.logical, &shown, &raw)?
+    };
     let presented_audio_hash = inspect_pcm(
         tools,
-        &witness,
-        false,
+        source,
+        Decode::Presented,
         window.presented_decoded_samples,
         0,
         deadline,
         cancel,
     )?;
-    witness.revalidate()?;
+    checkpoint()?;
     let raw_audio_hash = inspect_pcm(
         tools,
-        &witness,
-        true,
+        source,
+        Decode::Raw,
         window.physical_decoded_samples,
         window.priming,
         deadline,
         cancel,
     )?;
+    checkpoint()?;
     ensure!(
         presented_audio_hash == raw_audio_hash,
         "Фактическое декодирование AAC HFR после priming не совпадает с представленным PCM"
     );
-    remaining(deadline, cancel)?;
-    witness.revalidate_for(media, video)?;
-    Ok(witness.finish_aac(window.padding))
+    if branch {
+        let stock_hash = inspect_pcm(
+            tools,
+            source,
+            Decode::StockZeroSeek,
+            window.presented_decoded_samples,
+            0,
+            deadline,
+            cancel,
+        )?;
+        checkpoint()?;
+        ensure!(
+            stock_hash == presented_audio_hash,
+            "Штатное чтение AAC с нуля не совпадает с проверенным представленным PCM"
+        );
+    }
+    Ok(window)
 }
 
 fn unsigned(value: &Value) -> Option<u64> {
@@ -157,15 +289,26 @@ fn check_header(
     video_index: u32,
     audio_index: u32,
     logical: u64,
+    dialect: Dialect,
 ) -> Result<(u32, u32)> {
     let value: Value = serde_json::from_slice(bytes).context("Неверный заголовок QuickTime AAC")?;
-    ensure!(
-        value["format"]["format_name"]
-            .as_str()
-            .is_some_and(|f| f.split(',').any(|n| n == "mov"))
-            && value["format"]["tags"]["major_brand"].as_str() == Some("qt  "),
-        "Для AAC HFR требуется настоящий QuickTime MOV (ftyp qt)"
-    );
+    let format = &value["format"];
+    let mov_family = format["format_name"]
+        .as_str()
+        .is_some_and(|f| f.split(',').any(|n| n == "mov"));
+    let brand = format["tags"]["major_brand"].as_str();
+    match dialect {
+        Dialect::HfrQuickTime => ensure!(
+            mov_family && brand == Some("qt  "),
+            "Для AAC HFR требуется настоящий QuickTime MOV (ftyp qt)"
+        ),
+        Dialect::BranchIsoMp4 => ensure!(
+            mov_family
+                && brand == Some("isom")
+                && format["start_time"].as_str() == Some("0.000000"),
+            "Для A/B AAC нужен ISO MP4 (ftyp isom) с нулевой точкой отсчёта"
+        ),
+    }
     let streams = value["streams"]
         .as_array()
         .context("В QuickTime нет таблицы дорожек AAC")?;
@@ -181,6 +324,13 @@ fn check_header(
                 && s["codec_name"].as_str() == Some("h264")
         })
         .context("Не найден подтверждённый поток H.264 HFR")?;
+    if dialect == Dialect::BranchIsoMp4 {
+        ensure!(
+            video["codec_tag_string"].as_str() == Some("avc1")
+                && unsigned(&video["start_pts"]) == Some(0),
+            "Для A/B AAC нужен выбранный поток H.264 avc1 с нулевой точкой отсчёта"
+        );
+    }
     let audio = streams
         .iter()
         .find(|s| {
@@ -249,7 +399,7 @@ fn parse_skip(packet: &Value) -> Result<Option<AacSkip>> {
 
 fn packets(
     tools: &MediaTools,
-    witness: &HfrPitchAudioSourceProof,
+    source: &Source<'_>,
     audit: &atoms::AtomProof,
     raw: bool,
     deadline: Instant,
@@ -260,11 +410,11 @@ fn packets(
         .args(MOV)
         .args([
             "-ignore_editlist", if raw { "1" } else { "0" },
-            "-select_streams", &witness.stream().to_string(),
+            "-select_streams", &source.streams.1.to_string(),
             "-show_packets", "-show_data_hash", "sha256", "-show_entries",
             "packet=stream_index,pts,dts,duration,size,pos,data_hash:packet_side_data=side_data_type,skip_samples,discard_padding,skip_reason,discard_reason",
             "-of", "json", "-i",
-        ]).arg(witness.source_path());
+        ]).arg(source.path);
     let report = checked_output_with_cancel(
         process,
         "FFprobe: карта пакетов AAC HFR",
@@ -272,7 +422,7 @@ fn packets(
         remaining(deadline, cancel)?.min(PROBE_TIMEOUT),
         Some(cancel),
     )?;
-    parse_packets(&report, witness.stream(), |pos, count| {
+    parse_packets(&report, source.streams.1, |pos, count| {
         audit.contains_packet(pos, count)
     })
 }
@@ -321,46 +471,91 @@ fn parse_packets(
     Ok((packets, offsets))
 }
 
+#[derive(Clone, Copy)]
+enum Decode {
+    Presented,
+    Raw,
+    StockZeroSeek,
+}
+
+fn pcm_command(tool: &Path, path: &Path, stream: u32, decode: Decode) -> std::process::Command {
+    let mut ffmpeg = command(tool);
+    ffmpeg.args([
+        "-hide_banner",
+        "-nostdin",
+        "-nostats",
+        "-v",
+        "info",
+        "-xerror",
+    ]);
+    match decode {
+        Decode::Presented | Decode::Raw => {
+            ffmpeg
+                .args(["-copyts", "-filter_threads", "1"])
+                .args(MOV)
+                .args([
+                    "-ignore_editlist",
+                    if matches!(decode, Decode::Raw) {
+                        "1"
+                    } else {
+                        "0"
+                    },
+                    "-i",
+                ]);
+        }
+        Decode::StockZeroSeek => {
+            // The eligible ordinary V1 SoundPlan only pre-seeks from
+            // zero. Use the incumbent default MOV edit presentation and
+            // its normal input timestamp rebasing, not the proof options.
+            ffmpeg.args([
+                "-filter_threads",
+                "1",
+                "-protocol_whitelist",
+                "file",
+                "-format_whitelist",
+                "mov",
+                "-max_streams",
+                "32",
+                "-max_alloc",
+                "67108864",
+                "-threads",
+                "1",
+                "-max_pixels",
+                "67108864",
+                "-ss",
+                "0.000",
+                "-i",
+            ]);
+        }
+    }
+    ffmpeg.arg(path).args([
+        "-map",
+        &format!("0:{stream}"),
+        "-vn",
+        "-dn",
+        "-sn",
+        "-af",
+        "ashowinfo@kadrs_aac_pcm",
+        "-c:a",
+        "pcm_f32le",
+        "-f",
+        "f32le",
+        "pipe:1",
+    ]);
+    ffmpeg
+}
+
 fn inspect_pcm(
     tools: &MediaTools,
-    witness: &HfrPitchAudioSourceProof,
-    raw: bool,
+    source: &Source<'_>,
+    decode: Decode,
     expected: u64,
     skip_hash: u64,
     deadline: Instant,
     cancel: &AtomicBool,
 ) -> Result<String> {
     remaining(deadline, cancel)?;
-    let mut ffmpeg = command(tools.ffmpeg());
-    ffmpeg
-        .args([
-            "-hide_banner",
-            "-nostdin",
-            "-nostats",
-            "-v",
-            "info",
-            "-xerror",
-            "-copyts",
-            "-filter_threads",
-            "1",
-        ])
-        .args(MOV)
-        .args(["-ignore_editlist", if raw { "1" } else { "0" }, "-i"])
-        .arg(witness.source_path())
-        .args([
-            "-map",
-            &format!("0:{}", witness.stream()),
-            "-vn",
-            "-dn",
-            "-sn",
-            "-af",
-            "ashowinfo@kadrs_aac_pcm",
-            "-c:a",
-            "pcm_f32le",
-            "-f",
-            "f32le",
-            "pipe:1",
-        ]);
+    let mut ffmpeg = pcm_command(tools.ffmpeg(), source.path, source.streams.1, decode);
     let mut child = ffmpeg
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -489,6 +684,78 @@ fn scan_pcm(mut pcm: impl Read, expected: u64, skip_hash: u64) -> Result<String>
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn strict_branch_header_is_disjoint_from_qt_and_never_admits_rounded_lengths() -> Result<()> {
+        let mut header = json!({
+            "format":{"format_name":"mov,mp4,m4a,3gp,3g2,mj2", "start_time":"0.000000", "tags":{"major_brand":"isom"}},
+            "streams":[
+                {"index":0,"id":"0x1","codec_type":"video","codec_name":"h264","codec_tag_string":"avc1","start_pts":0},
+                {"index":1,"id":"0x2","codec_type":"audio","codec_name":"aac","codec_tag_string":"mp4a",
+                 "profile":"LC","sample_fmt":"fltp","channels":2,"channel_layout":"stereo","sample_rate":"48000",
+                 "time_base":"1/48000","start_pts":0,"duration_ts":86000}
+            ]
+        });
+        let check = |value: &Value, dialect| {
+            check_header(&serde_json::to_vec(value)?, 0, 1, 86_000, dialect)
+        };
+        assert_eq!(check(&header, Dialect::BranchIsoMp4)?, (1, 2));
+        assert!(check(&header, Dialect::HfrQuickTime).is_err());
+        for (pointer, value) in [
+            ("/format/start_time", json!("0.001000")),
+            ("/format/tags/major_brand", json!("mp42")),
+            ("/streams/0/codec_tag_string", json!("avc3")),
+            ("/streams/0/start_pts", json!(1)),
+            ("/streams/1/duration_ts", json!(85968)),
+            ("/streams/1/time_base", json!("1/1000")),
+            ("/streams/1/profile", json!("HE-AAC")),
+            ("/streams/1/id", json!("0x1")),
+        ] {
+            let mut denied = header.clone();
+            *denied.pointer_mut(pointer).unwrap() = value;
+            assert!(check(&denied, Dialect::BranchIsoMp4).is_err());
+        }
+        header["format"]["tags"]["major_brand"] = json!("qt  ");
+        // Header only: the unchanged HFR packet wrapper, not stream
+        // metadata, enforces HFR's exact whole-second interval.
+        assert_eq!(check(&header, Dialect::HfrQuickTime)?, (1, 2));
+        assert!(check(&header, Dialect::BranchIsoMp4).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_stock_zero_seek_uses_default_edit_list_and_timestamp_rebasing() {
+        let args = |decode| {
+            pcm_command(
+                Path::new("ffmpeg"),
+                Path::new("/an original.mp4"),
+                1,
+                decode,
+            )
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+        };
+        let stock = args(Decode::StockZeroSeek);
+        assert!(stock
+            .windows(4)
+            .any(|w| w == ["-ss", "0.000", "-i", "/an original.mp4"]));
+        for no_option in ["-copyts", "-ignore_editlist", "-advanced_editlist"] {
+            assert!(!stock.iter().any(|arg| arg == no_option));
+        }
+        for (decode, ignore) in [(Decode::Presented, "0"), (Decode::Raw, "1")] {
+            let explicit = args(decode);
+            assert!(explicit.iter().any(|arg| arg == "-copyts"));
+            assert!(explicit
+                .windows(2)
+                .any(|w| w == ["-ignore_editlist", ignore]));
+            assert!(explicit
+                .windows(2)
+                .any(|w| w == ["-advanced_editlist", "1"]));
+            assert!(!explicit.iter().any(|arg| arg == "-ss"));
+        }
+        assert!(stock.windows(2).any(|w| w == ["-map", "0:1"]));
+    }
 
     #[test]
     fn f32_proof_never_hides_short_extra_or_nonfinite_data() {

@@ -44,6 +44,11 @@ impl RelinkWitness {
         &self.path
     }
 
+    /// Use the same readable handle that was measured, not a fresh path open.
+    pub(crate) fn held_source(&self) -> &fs::File {
+        self.held.as_file()
+    }
+
     pub fn fingerprint(&self) -> &RelinkFingerprint {
         &self.fingerprint
     }

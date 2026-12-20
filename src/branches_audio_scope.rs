@@ -3,8 +3,9 @@
 
 use crate::{
     audio_range::{AudioFrameRange, AUDIO_SAMPLE_RATE},
-    compose::canonical_program_frames,
+    compose::{canonical_program_frames, SOURCE_PREROLL_MS},
     foundation::clock::{FrameRate, TimeBase},
+    hfr_aac_source::prove_branch_mp4_aac_source,
     impact_catalog_draft::catalog_snapshot_digest,
     media::{checked_output_with_cancel, command, is_local, verify_sdr_lut_signal, MediaTools},
     media_relink_source::{measure_relink_source_limited, RelinkWitness},
@@ -31,7 +32,7 @@ const PACKET_BYTES: usize = 512 * 1024;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const HEADER_FIELDS: &str = concat!(
     "format=format_name,start_time,nb_streams:format_tags=major_brand:",
-    "stream=index,codec_type,codec_name,codec_tag_string,width,height,",
+    "stream=index,codec_type,codec_name,codec_tag_string,profile,width,height,",
     "start_pts,start_time,duration_ts,time_base,nb_frames,",
     "sample_fmt,sample_rate,channels,channel_layout,bits_per_sample,",
     "field_order,pix_fmt,bits_per_raw_sample,sample_aspect_ratio,",
@@ -46,10 +47,46 @@ const PACKET_FIELDS: &str = concat!(
 );
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum InputProfile {
+    PcmMov,
+    AacIsoMp4,
+}
+
+impl InputProfile {
+    fn current_path(path: &Path) -> Result<Self> {
+        let ext = path.extension();
+        if ext.is_some_and(|ext| ext.eq_ignore_ascii_case("mov")) {
+            Ok(Self::PcmMov)
+        } else if ext.is_some_and(|ext| ext.eq_ignore_ascii_case("mp4")) {
+            Ok(Self::AacIsoMp4)
+        } else {
+            bail!("Для A/B звука нужен проверяемый исходник PCM MOV или AAC-LC MP4")
+        }
+    }
+
+    fn raster_limit(self, fps: u32) -> (u32, u32) {
+        match (self, fps) {
+            (Self::AacIsoMp4, 60) => (1280, 720),
+            _ => (640, 360),
+        }
+    }
+
+    fn ffprobe_pixel_limit(self) -> &'static str {
+        match self {
+            Self::PcmMov => "524288",
+            // Checked again against the exact visible native raster; the
+            // decoder may round its private storage up to a coded stride.
+            Self::AacIsoMp4 => "1048576",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Shape {
     clock: ProgramClock,
     raster: (u32, u32),
     original_frames: u64,
+    profile: InputProfile,
 }
 
 #[derive(Debug)]
@@ -109,13 +146,15 @@ fn check_snapshot(cut: &Timeline) -> Result<(Timeline, Shape, f32)> {
     };
     let (w, h) = (cut.base.width, cut.base.height);
     let fps = cut.base.fps;
+    let profile = InputProfile::current_path(&clip.media.path)?;
+    let (max_w, max_h) = profile.raster_limit(fps);
     ensure!(
         matches!(fps, 24 | 60 | 120)
-            && (80..=640).contains(&w)
-            && (80..=360).contains(&h)
+            && (80..=max_w).contains(&w)
+            && (80..=max_h).contains(&h)
             && w % 2 == 0
             && h % 2 == 0,
-        "Для A/B звука нужен чётный общий растр 80×80–640×360 при 24, 60 или 120 кадрах/с"
+        "Для A/B звука нужен чётный общий растр 80×80–{max_w}×{max_h} при 24, 60 или 120 кадрах/с"
     );
     ensure!(
         clip.blur_frames == 0 && (0.0..=2.0).contains(&clip.volume),
@@ -136,13 +175,12 @@ fn check_snapshot(cut: &Timeline) -> Result<(Timeline, Shape, f32)> {
         clip.media.has_audio
             && clip.media.path.is_absolute()
             && is_local(&clip.media.path)
-            && clip
-                .media
-                .path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("mov"))
             && (1..=MAX_ORIGINAL_MS).contains(&clip.media.duration_ms),
-        "Для A/B звука нужен локальный оригинал MOV со встроенным PCM не длиннее 6 секунд"
+        "Для A/B звука нужен локальный оригинал со встроенным звуком не длиннее 6 секунд"
+    );
+    ensure!(
+        profile != InputProfile::AacIsoMp4 || clip.in_ms <= SOURCE_PREROLL_MS,
+        "Для точного A/B AAC-LC вход V1 должен быть не позже {SOURCE_PREROLL_MS} мс (штатное чтение с начала исходника)"
     );
     let rate = u64::from(fps);
     // Media retains the ceil-ms descriptor of the entire physical source;
@@ -170,6 +208,7 @@ fn check_snapshot(cut: &Timeline) -> Result<(Timeline, Shape, f32)> {
             clock: ProgramClock::new(fps, frames)?,
             raster: (w, h),
             original_frames,
+            profile,
         },
         clip.volume,
     ))
@@ -186,8 +225,9 @@ fn exact_frame(ms: u64, rate: u64) -> Result<u64> {
 
 /// Bind fully checked v1 scope to a held original, not to the app probe
 /// cache. The existing video proof checks every physically decoded PTS.
-/// Plain interleaved PCM needs no decoder-delay arithmetic: both MOV views
-/// must expose the same physical packet bytes and cover [0, samples).
+/// PCM MOV keeps the existing exact packet-path proof. AAC MP4 instead
+/// needs independent atom, packet, raw and presented decode proof; the
+/// same read-only Program baker is used only after either proof succeeds.
 pub(crate) fn prove_original(
     tools: &MediaTools,
     timeline: &Timeline,
@@ -206,10 +246,10 @@ pub(crate) fn prove_original(
     check_listening_range(scope.range, shape.clock)?;
     let media = &timeline.base.clips[0].media;
     let witness = measure_relink_source_limited(&media.path, cancel, MAX_ORIGINAL_BYTES)
-        .context("Нужен общий локальный оригинал MOV не больше 64 МиБ без ссылок")?;
+        .context("Нужен общий локальный оригинал не больше 64 МиБ без ссылок")?;
     ensure!(
         witness.path().as_os_str() == media.path.as_os_str(),
-        "Ревизии должны указывать на один прямой канонический путь оригинала MOV"
+        "Ревизии должны указывать на один прямой канонический путь оригинала"
     );
     let checkpoint = || -> Result<()> {
         check_cancel(cancel)?;
@@ -224,6 +264,7 @@ pub(crate) fn prove_original(
     let report = probe(
         tools,
         witness.path(),
+        shape.profile,
         false,
         &[
             "-show_streams",
@@ -246,11 +287,54 @@ pub(crate) fn prove_original(
                 .is_some_and(|(count, _, _)| count == shape.original_frames)
             && cfr.decoded_raster() == Some(shape.raster)
             && cfr.streams() == (source.video, Some(source.audio)),
-        "Физические кадры, растр или потоки MOV расходятся с сохранёнными ревизиями"
+        "Физические кадры, растр или потоки исходника расходятся с сохранёнными ревизиями"
     );
     cfr.revalidate_media(media)?;
     checkpoint()?;
 
+    match shape.profile {
+        InputProfile::PcmMov => {
+            prove_pcm_mov(
+                tools,
+                &witness,
+                source,
+                expected_samples,
+                bytes,
+                cancel,
+                &checkpoint,
+            )?;
+        }
+        InputProfile::AacIsoMp4 => {
+            prove_branch_mp4_aac_source(
+                tools,
+                witness.path(),
+                witness.held_source(),
+                (source.video, source.audio),
+                expected_samples,
+                cancel,
+                &checkpoint,
+            )?;
+        }
+    }
+    ensure!(
+        tools.stream_indices_cancelable(witness.path(), cancel)?
+            == (source.video, Some(source.audio)),
+        "Штатный Program выбирает другой видео- или аудиопоток оригинала"
+    );
+    cfr.revalidate_media(media)?;
+    checkpoint()?;
+    Ok(witness)
+}
+
+fn prove_pcm_mov(
+    tools: &MediaTools,
+    witness: &RelinkWitness,
+    source: SourceHeader,
+    expected_samples: u64,
+    bytes: u64,
+    cancel: &AtomicBool,
+    checkpoint: impl Fn() -> Result<()>,
+) -> Result<()> {
     let index = source.audio.to_string();
     let args = [
         "-select_streams",
@@ -265,6 +349,7 @@ pub(crate) fn prove_original(
         let report = probe(
             tools,
             witness.path(),
+            InputProfile::PcmMov,
             ignore_editlist,
             &args,
             PACKET_BYTES,
@@ -278,14 +363,7 @@ pub(crate) fn prove_original(
         ledger(false)? == ledger(true)?,
         "Встроенный PCM должен использовать одни физические пакеты с учётом и без учёта edit list"
     );
-    ensure!(
-        tools.stream_indices_cancelable(witness.path(), cancel)?
-            == (source.video, Some(source.audio)),
-        "Штатный Program выбирает другой видео- или аудиопоток оригинала"
-    );
-    cfr.revalidate_media(media)?;
-    checkpoint()?;
-    Ok(witness)
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -299,26 +377,30 @@ fn check_header(report: &[u8], shape: Shape, expected_samples: u64) -> Result<So
     let v: Value =
         serde_json::from_slice(report).context("FFprobe вернул неверный заголовок MOV")?;
     let format = &v["format"];
+    let expected_brand = match shape.profile {
+        InputProfile::PcmMov => "qt  ",
+        InputProfile::AacIsoMp4 => "isom",
+    };
     ensure!(
         format["format_name"]
             .as_str()
             .is_some_and(|s| s.split(',').any(|name| name == "mov"))
-            && format["tags"]["major_brand"].as_str() == Some("qt  ")
+            && format["tags"]["major_brand"].as_str() == Some(expected_brand)
             && number(&format["nb_streams"]) == Some(2)
             && zero_time(&format["start_time"]),
-        "Требуется исходный QuickTime MOV с двумя потоками и нулём времени"
+        "Для A/B нужен подтверждённый MOV/MP4 с двумя потоками и нулём времени"
     );
     let [first, second] = v["streams"]
         .as_array()
-        .context("Нет потоков MOV")?
+        .context("Нет потоков исходника")?
         .as_slice()
     else {
-        bail!("MOV должен содержать один видеопоток и один стереопоток PCM, без дополнительных дорожек");
+        bail!("Исходник должен содержать один видеопоток и один стереопоток, без дополнительных дорожек");
     };
     let (video, audio) = match (first["codec_type"].as_str(), second["codec_type"].as_str()) {
         (Some("video"), Some("audio")) => (first, second),
         (Some("audio"), Some("video")) => (second, first),
-        _ => bail!("MOV должен содержать один видеопоток и один стереопоток PCM"),
+        _ => bail!("Исходник должен содержать один видеопоток и один стереопоток"),
     };
     let stream_index = |s: &Value| number(&s["index"]).and_then(|n| u32::try_from(n).ok());
     let (vi, ai) = (stream_index(video), stream_index(audio));
@@ -327,7 +409,8 @@ fn check_header(report: &[u8], shape: Shape, expected_samples: u64) -> Result<So
     };
     ensure!(vi != ai, "Повторяющийся индекс потока MOV");
     verify_sdr_lut_signal(video, true)?;
-    let video_tb = parse_time_base(&video["time_base"]).context("Нет точного видеотакта MOV")?;
+    let video_tb =
+        parse_time_base(&video["time_base"]).context("Нет точного видеотакта исходника")?;
     ensure!(
         number(&video["width"]) == Some(u64::from(shape.raster.0))
             && number(&video["height"]) == Some(u64::from(shape.raster.1))
@@ -339,21 +422,40 @@ fn check_header(report: &[u8], shape: Shape, expected_samples: u64) -> Result<So
                 u64::from(shape.clock.fps())
             )) == Some(shape.original_frames)
             && number(&video["nb_frames"]).is_none_or(|count| count == shape.original_frames),
-        "Заголовок MOV не соответствует общему растру, нулю и длительности видеокадров"
+        "Заголовок исходника не соответствует общему растру, нулю и длительности видеокадров"
     );
-    let audio_tb = parse_time_base(&audio["time_base"]).context("Нет точного такта PCM 48 кГц")?;
+    let audio_tb =
+        parse_time_base(&audio["time_base"]).context("Нет точного такта звука 48 кГц")?;
+    match shape.profile {
+        InputProfile::PcmMov => ensure!(
+            audio["codec_name"].as_str() == Some("pcm_s16le")
+                && matches!(audio["codec_tag_string"].as_str(), Some("sowt" | "lpcm"))
+                && audio["sample_fmt"].as_str() == Some("s16")
+                && number(&audio["bits_per_sample"]) == Some(16),
+            "Для A/B QuickTime MOV по-прежнему нужен встроенный PCM s16le"
+        ),
+        InputProfile::AacIsoMp4 => ensure!(
+            video["codec_tag_string"].as_str() == Some("avc1")
+                && audio["codec_name"].as_str() == Some("aac")
+                && audio["codec_tag_string"].as_str() == Some("mp4a")
+                && audio["profile"].as_str() == Some("LC")
+                && audio["sample_fmt"].as_str() == Some("fltp")
+                && audio["time_base"].as_str() == Some("1/48000"),
+            "Для A/B MP4 требуется H.264 avc1 и AAC-LC mp4a с точным тактом 48 кГц"
+        ),
+    }
     ensure!(
-        audio["codec_name"].as_str() == Some("pcm_s16le")
-            && matches!(audio["codec_tag_string"].as_str(), Some("sowt" | "lpcm"))
-            && audio["sample_fmt"].as_str() == Some("s16")
-            && number(&audio["bits_per_sample"]) == Some(16)
-            && number(&audio["sample_rate"]) == Some(AUDIO_SAMPLE_RATE)
+        number(&audio["sample_rate"]) == Some(AUDIO_SAMPLE_RATE)
             && number(&audio["channels"]) == Some(2)
             && audio["channel_layout"].as_str() == Some("stereo")
             && number(&audio["start_pts"]) == Some(0)
             && zero_time(&audio["start_time"])
-            && number(&audio["duration_ts"]).and_then(|ticks| scale_ticks(ticks, audio_tb, AUDIO_SAMPLE_RATE)) == Some(expected_samples),
-        "Нужен встроенный PCM s16le stereo 48 кГц с нулевым началом и ровно такой же длительностью, как у видео"
+            && number(&audio["duration_ts"]).and_then(|ticks| scale_ticks(
+                ticks,
+                audio_tb,
+                AUDIO_SAMPLE_RATE
+            )) == Some(expected_samples),
+        "Нужен встроенный стереозвук 48 кГц с нулевым началом и точной длительностью видео"
     );
     Ok(SourceHeader {
         video: vi,
@@ -480,6 +582,7 @@ fn zero_time(value: &Value) -> bool {
 fn probe(
     tools: &MediaTools,
     path: &Path,
+    profile: InputProfile,
     ignore_editlist: bool,
     args: &[&str],
     cap: usize,
@@ -502,9 +605,7 @@ fn probe(
             "-max_alloc",
             "67108864",
             "-max_pixels",
-            // Tolerate decoder alignment; the coded and decoded visible
-            // raster itself must still exactly match the small project.
-            "524288",
+            profile.ffprobe_pixel_limit(),
             "-max_streams",
             "2",
             "-threads",
@@ -523,7 +624,7 @@ fn probe(
         .arg(path);
     checked_output_with_cancel(
         process,
-        "FFprobe: встроенный PCM исходника MOV",
+        "FFprobe: встроенный звук исходника A/B",
         cap,
         PROBE_TIMEOUT,
         Some(cancel),
@@ -640,6 +741,51 @@ mod tests {
         assert!(!accepts(&shadow_a, &shadow_b));
         assert!(check_scope([&a, &b], u64::MAX - 1, u64::MAX).is_err());
         assert!(check_scope([&cuts(30)?[0], &cuts(30)?[1]], 0, 12).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn aac_mp4_admission_keeps_legacy_trim_and_raster_limits_distinct() -> Result<()> {
+        let rename = |t: &mut Timeline, name: &str| {
+            t.base.clips[0].media.path.set_extension(name);
+        };
+        let wide = |t: &mut Timeline| {
+            t.base.width = 1280;
+            t.base.height = 720;
+        };
+        for fps in [24, 60, 120] {
+            let [mut a, mut b] = cuts(fps)?;
+            for t in [&mut a, &mut b] {
+                rename(t, "MP4");
+                t.base.clips[0].in_ms = SOURCE_PREROLL_MS;
+            }
+            assert_eq!(
+                check_scope([&a, &b], 0, 30)?.shape.profile,
+                InputProfile::AacIsoMp4
+            );
+            let [mut late_a, mut late_b] = [a.clone(), b.clone()];
+            // Exactly three/one/etc. physical frames further in at all three
+            // supported rates; rejection is from nonzero input seek, not trim lattice.
+            for t in [&mut late_a, &mut late_b] {
+                t.base.clips[0].in_ms += 250;
+            }
+            let Err(error) = check_scope([&late_a, &late_b], 0, 30) else {
+                panic!("AAC accepted an unproved nonzero input seek at {fps} fps");
+            };
+            assert!(error.to_string().contains("2000"));
+            for t in [&mut late_a, &mut late_b] {
+                rename(t, "mov");
+            }
+            assert!(check_scope([&late_a, &late_b], 0, 30).is_ok());
+            for t in [&mut a, &mut b] {
+                wide(t);
+            }
+            assert_eq!(check_scope([&a, &b], 0, 30).is_ok(), fps == 60);
+            for t in [&mut a, &mut b] {
+                rename(t, "mov");
+            }
+            assert!(check_scope([&a, &b], 0, 30).is_err());
+        }
         Ok(())
     }
 

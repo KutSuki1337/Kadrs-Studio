@@ -1,4 +1,4 @@
-//! Packet-level evidence for the narrow QuickTime AAC-LC HFR source path.
+//! Shared packet-level evidence for two narrow AAC-LC source paths.
 //! All timestamps/durations here must already use the verified 1/48,000
 //! time base. A valid window is only a prerequisite: the source verifier
 //! separately checks the edit atom, stream headers and decoded PCM.
@@ -9,6 +9,7 @@ use anyhow::{ensure, Result};
 pub const AAC_BLOCK_SAMPLES: u64 = 1024;
 const SAMPLE_RATE: u64 = HFR_PITCH_SAMPLE_RATE as u64;
 const MAX_LOGICAL_SAMPLES: u64 = SAMPLE_RATE * MAX_HFR_PITCH_SOURCE_SECONDS;
+pub(crate) const MAX_BRANCH_AAC_LOGICAL_SAMPLES: u64 = SAMPLE_RATE * 6;
 pub const MAX_AAC_SOURCE_PACKETS: usize =
     (1 + MAX_LOGICAL_SAMPLES.div_ceil(AAC_BLOCK_SAMPLES)) as usize;
 
@@ -65,6 +66,28 @@ pub fn prove_aac_packet_clock(
             && logical_samples % SAMPLE_RATE == 0,
         "Звук AAC HFR требует 1–{MAX_HFR_PITCH_SOURCE_SECONDS} целых секунд при 48 кГц"
     );
+    prove_validated_packet_clock(logical_samples, shown, raw)
+}
+
+/// The flat ordinary-CFR branch proof derives N from real video ordinals,
+/// not a whole-second shadow. It retains the same single priming dialect.
+pub(crate) fn prove_branch_aac_packet_clock(
+    logical_samples: u64,
+    shown: &[AacPacket],
+    raw: &[AacPacket],
+) -> Result<AacWindow> {
+    ensure!(
+        (1..=MAX_BRANCH_AAC_LOGICAL_SAMPLES).contains(&logical_samples),
+        "Звук AAC для A/B ограничен шестью секундами исходника при 48 кГц"
+    );
+    prove_validated_packet_clock(logical_samples, shown, raw)
+}
+
+fn prove_validated_packet_clock(
+    logical_samples: u64,
+    shown: &[AacPacket],
+    raw: &[AacPacket],
+) -> Result<AacWindow> {
     let blocks = logical_samples.div_ceil(AAC_BLOCK_SAMPLES);
     let packet_count = (1 + blocks) as usize;
     ensure!(
@@ -123,11 +146,15 @@ mod tests {
     use super::*;
 
     fn probe_packets(seconds: u64) -> (Vec<AacPacket>, Vec<AacPacket>) {
+        packets_for_samples(seconds * 48_000)
+    }
+
+    fn packets_for_samples(logical: u64) -> (Vec<AacPacket>, Vec<AacPacket>) {
         // Construct the test input as two packet windows from a logical
         // interval, not by calling any policy implementation helper.
         let mut raw = Vec::new();
         let mut pts = 0i64;
-        let end = seconds as i64 * 48_000 + 1_024;
+        let end = logical as i64 + 1_024;
         while pts < end {
             let mut sha256 = [0x39; 32];
             sha256[..8].copy_from_slice(&pts.to_be_bytes());
@@ -192,6 +219,39 @@ mod tests {
                 assert_eq!(raw.len(), 564);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_frame_extents_do_not_relax_legacy_hfr_or_infer_zero_from_padding() -> Result<()> {
+        for (logical, padded, tail) in [
+            (86_000, 86_016, 16),
+            (87_200, 88_064, 864),
+            (86_800, 87_040, 240),
+            (288_000, 288_768, 768),
+        ] {
+            let (shown, raw) = packets_for_samples(logical);
+            let proved = prove_branch_aac_packet_clock(logical, &shown, &raw)?;
+            assert_eq!(
+                proved,
+                AacWindow {
+                    logical_samples: logical,
+                    priming: 1_024,
+                    presented_decoded_samples: padded,
+                    physical_decoded_samples: padded + 1_024,
+                    padding: tail,
+                }
+            );
+            assert_eq!(raw.last().unwrap().duration, 1_024 - tail as u32);
+            if logical != 288_000 {
+                assert!(prove_aac_packet_clock(logical, &shown, &raw).is_err());
+            }
+            // Rounded movie/edit ends are not inferred from the decoded tail.
+            assert!(prove_branch_aac_packet_clock(logical - 1, &shown, &raw).is_err());
+        }
+        let (shown, raw) = packets_for_samples(288_001);
+        assert!(prove_branch_aac_packet_clock(288_001, &shown, &raw).is_err());
+        assert!(prove_branch_aac_packet_clock(0, &[], &[]).is_err());
         Ok(())
     }
 

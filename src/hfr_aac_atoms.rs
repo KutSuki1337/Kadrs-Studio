@@ -1,4 +1,4 @@
-//! Narrow QuickTime timing and packet-location witness for source AAC.
+//! Narrow timing and packet-location witnesses for QuickTime HFR and flat ISO AAC.
 //! Every offset is under the held regular-file extent. Only box headers
 //! and short fixed timing fields are read, never atom-sized payloads.
 
@@ -11,7 +11,31 @@ use std::{
 const MAX_BOXES: usize = 1024;
 const MAX_MDATS: usize = 32;
 const MAX_FILE: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_BRANCH_FILE: u64 = 64 * 1024 * 1024;
+const MAX_BRANCH_CHUNK_ROWS: u32 = 2048;
 const RATE: u64 = 48_000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Profile {
+    HfrQuickTime,
+    BranchIso,
+}
+
+impl Profile {
+    fn brand(self) -> [u8; 4] {
+        match self {
+            Self::HfrQuickTime => *b"qt  ",
+            Self::BranchIso => *b"isom",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::HfrQuickTime => "HFR AAC",
+            Self::BranchIso => "MP4 AAC",
+        }
+    }
+}
 
 pub(super) struct AtomProof {
     media_data: Vec<Range<u64>>,
@@ -147,15 +171,20 @@ impl<R: Read + Seek, F: FnMut() -> Result<()>> Reader<R, F> {
         Ok((id, duration))
     }
 
-    fn check_decode_table(&mut self, stbl: Atom, logical: u64) -> Result<()> {
-        let children = self.children(stbl.range())?;
+    fn check_decode_table(
+        &mut self,
+        children: &[Atom],
+        logical: u64,
+        profile: Profile,
+    ) -> Result<()> {
+        let label = profile.label();
         ensure!(
             !children
                 .iter()
                 .any(|a| matches!(&a.kind, b"ctts" | b"cslg")),
-            "В AAC HFR не допускается отдельная шкала композиции ctts/cslg"
+            "В {label} не допускается отдельная шкала композиции ctts/cslg"
         );
-        let stts = unique(&children, b"stts")?;
+        let stts = unique(children, b"stts")?;
         let (whole, tail) = (1 + logical / 1024, logical % 1024);
         let rows: u32 = if tail == 0 { 1 } else { 2 };
         ensure!(
@@ -164,7 +193,7 @@ impl<R: Read + Seek, F: FnMut() -> Result<()>> Reader<R, F> {
                 && u32::from_be_bytes(self.field(stts, 4)?) == rows
                 && u64::from(u32::from_be_bytes(self.field(stts, 8)?)) == whole
                 && u32::from_be_bytes(self.field(stts, 12)?) == 1024,
-            "Неверный физический stts AAC HFR: нужны полные блоки по 1024"
+            "Неверный физический stts {label}: нужны полные блоки по 1024"
         );
         if tail != 0 {
             ensure!(
@@ -176,11 +205,17 @@ impl<R: Read + Seek, F: FnMut() -> Result<()>> Reader<R, F> {
         Ok(())
     }
 
-    fn check_edit(&mut self, elst: Atom, assessed_movie_ticks: u64) -> Result<()> {
+    fn check_edit(
+        &mut self,
+        elst: Atom,
+        assessed_movie_ticks: u64,
+        profile: Profile,
+    ) -> Result<()> {
+        let label = profile.label();
         let [version, a, b, c, n0, n1, n2, n3] = self.field::<8>(elst, 0)?;
         ensure!(
             [a, b, c] == [0, 0, 0] && [n0, n1, n2, n3] == [0, 0, 0, 1],
-            "Звуку HFR AAC нужен ровно один edit list без пустого сегмента"
+            "Звуку {label} нужен ровно один edit list без пустого сегмента"
         );
         let (duration, start, rate) = match (version, elst.size()) {
             (0, 20) => (
@@ -193,11 +228,106 @@ impl<R: Read + Seek, F: FnMut() -> Result<()>> Reader<R, F> {
                 i64::from_be_bytes(self.field(elst, 16)?),
                 self.field::<4>(elst, 24)?,
             ),
-            _ => bail!("Некорректный размер или версия edit list звука HFR AAC"),
+            _ => bail!("Некорректный размер или версия edit list звука {label}"),
         };
         ensure!(
             duration == assessed_movie_ticks && start == 1024 && rate == [0,1,0,0],
-            "Edit list HFR AAC обязан начинаться с 1024, иметь скорость 1 и точную полную длительность"
+            "Edit list {label} обязан начинаться с 1024, иметь скорость 1 и точную полную длительность"
+        );
+        Ok(())
+    }
+
+    fn single_full_box_entry(&mut self, parent: Atom) -> Result<Atom> {
+        let prefix = self.field::<8>(parent, 0)?;
+        ensure!(
+            prefix == [0, 0, 0, 0, 0, 0, 0, 1],
+            "Для MP4 AAC нужно ровно одно описание и одна локальная ссылка данных"
+        );
+        let entries = self.children(parent.data + 8..parent.end)?;
+        let [entry] = entries.as_slice() else {
+            bail!("Физическое число записей stsd/dref MP4 AAC расходится с заголовком");
+        };
+        Ok(*entry)
+    }
+
+    fn check_single_iso_chunk_description(&mut self, stsc: Atom) -> Result<()> {
+        let count = u32::from_be_bytes(self.field(stsc, 4)?);
+        ensure!(
+            self.field::<4>(stsc, 0)? == [0; 4]
+                && (1..=MAX_BRANCH_CHUNK_ROWS).contains(&count)
+                && stsc.size() == 8 + u64::from(count) * 12,
+            "Некорректная или превышающая предел таблица stsc MP4 AAC"
+        );
+        let mut last_chunk = 0;
+        for i in 0..u64::from(count) {
+            let row = self.field::<12>(stsc, 8 + 12 * i)?;
+            let chunk = u32::from_be_bytes(row[0..4].try_into().unwrap());
+            let count = u32::from_be_bytes(row[4..8].try_into().unwrap());
+            ensure!(
+                chunk > last_chunk
+                    && (i != 0 || chunk == 1)
+                    && count != 0
+                    && row[8..12] == [0, 0, 0, 1],
+                "Таблица stsc MP4 AAC не использует единственное локальное описание отсчётов"
+            );
+            last_chunk = chunk;
+        }
+        Ok(())
+    }
+
+    /// Both selected tracks must reference the sole self-contained ISO
+    /// data entry. A local-looking URL or a second alternate is not proof.
+    fn check_iso_track_data(&mut self, minf: &[Atom], samples: &[Atom], video: bool) -> Result<()> {
+        let data = self.children(unique(minf, b"dinf")?.range())?;
+        let entry = self.single_full_box_entry(unique(&data, b"dref")?)?;
+        ensure!(
+            entry.kind == *b"url "
+                && entry.size() == 4
+                && self.field::<4>(entry, 0)? == [0, 0, 0, 1],
+            "MP4 AAC не поддерживает внешний или неоднозначный источник данных дорожки"
+        );
+        ensure!(
+            !samples
+                .iter()
+                .any(|a| matches!(&a.kind, b"senc" | b"saio" | b"saiz" | b"pssh")),
+            "MP4 AAC не поддерживает шифрование или вспомогательные таблицы защищённых отсчётов"
+        );
+        for group in samples
+            .iter()
+            .filter(|a| matches!(&a.kind, b"sbgp" | b"sgpd"))
+        {
+            ensure!(
+                self.field::<4>(*group, 4)? != *b"seig",
+                "MP4 AAC не поддерживает группы шифрования отсчётов"
+            );
+        }
+        self.check_single_iso_chunk_description(unique(samples, b"stsc")?)?;
+        let entry = self.single_full_box_entry(unique(samples, b"stsd")?)?;
+        let (kind, fields, config) = if video {
+            (*b"avc1", 78, b"avcC")
+        } else {
+            (*b"mp4a", 28, b"esds")
+        };
+        ensure!(
+            entry.kind == kind
+                && entry.size() >= fields
+                && self.field::<8>(entry, 0)? == [0, 0, 0, 0, 0, 0, 0, 1],
+            "В MP4 AAC нужна одна дорожка avc1 и одна mp4a с локальной ссылкой №1"
+        );
+        if !video {
+            // Plain ISO AudioSampleEntry, not the longer QuickTime variants.
+            ensure!(
+                self.field::<2>(entry, 8)? == [0, 0],
+                "MP4 AAC требует обычное описание звуковых отсчётов ISO"
+            );
+        }
+        let children = self.children(entry.data + fields..entry.end)?;
+        ensure!(
+            !children
+                .iter()
+                .any(|a| matches!(&a.kind, b"sinf" | b"schm" | b"schi" | b"tenc" | b"pssh"))
+                && unique(&children, config)?.size() > 0,
+            "MP4 AAC не поддерживает защищённый или пустой формат отсчётов"
         );
         Ok(())
     }
@@ -224,9 +354,55 @@ pub(super) fn audit(
     logical: u64,
     check: impl FnMut() -> Result<()>,
 ) -> Result<AtomProof> {
+    audit_profile(
+        original,
+        file_len,
+        video_id,
+        audio_id,
+        logical,
+        check,
+        Profile::HfrQuickTime,
+    )
+}
+
+/// Separate physical-ISO admission for short ordinary video. The legacy
+/// QuickTime entry point retains its own brand and HFR caller preconditions.
+pub(super) fn audit_branch_flat_mp4(
+    file: impl Read + Seek,
+    file_len: u64,
+    video_id: u32,
+    audio_id: u32,
+    logical: u64,
+    check: impl FnMut() -> Result<()>,
+) -> Result<AtomProof> {
+    ensure!(
+        (8..=MAX_BRANCH_FILE).contains(&file_len) && (1..=6 * RATE).contains(&logical),
+        "MP4 AAC требует короткий оригинал до 6 секунд и 64 МиБ"
+    );
+    audit_profile(
+        file,
+        file_len,
+        video_id,
+        audio_id,
+        logical,
+        check,
+        Profile::BranchIso,
+    )
+}
+
+fn audit_profile(
+    original: impl Read + Seek,
+    file_len: u64,
+    video_id: u32,
+    audio_id: u32,
+    logical: u64,
+    check: impl FnMut() -> Result<()>,
+    profile: Profile,
+) -> Result<AtomProof> {
+    let label = profile.label();
     ensure!(
         (8..=MAX_FILE).contains(&file_len) && video_id > 0 && audio_id > 0 && video_id != audio_id,
-        "Неподтверждённый файл или номера дорожек MOV AAC"
+        "Неподтверждённый файл или номера дорожек {label}"
     );
     let mut r = Reader {
         read: original,
@@ -238,15 +414,19 @@ pub(super) fn audit(
     ensure!(
         !top.iter()
             .any(|a| matches!(&a.kind, b"moof" | b"mfra" | b"styp" | b"sidx" | b"cmov")),
-        "Фрагментированный или сжатый QuickTime AAC не поддерживается"
+        "Фрагментированный или сжатый контейнер {label} не поддерживается"
     );
     let ftyp = unique(&top, b"ftyp")?;
     ensure!(
         top.first().is_some_and(|a| a.data == ftyp.data)
             && (8..=4096).contains(&ftyp.size())
             && ftyp.size() % 4 == 0
-            && r.field::<4>(ftyp, 0)? == *b"qt  ",
-        "Требуется настоящий QuickTime MOV: ftyp major brand qt"
+            && r.field::<4>(ftyp, 0)? == profile.brand(),
+        "{}",
+        match profile {
+            Profile::HfrQuickTime => "Требуется настоящий QuickTime MOV: ftyp major brand qt",
+            Profile::BranchIso => "Требуется плоский ISO MP4: ftyp major brand isom",
+        }
     );
     let media_data: Vec<_> = top
         .iter()
@@ -255,7 +435,7 @@ pub(super) fn audit(
         .collect();
     ensure!(
         (1..=MAX_MDATS).contains(&media_data.len()),
-        "QuickTime AAC без ограниченной области mdat"
+        "Нет ограниченной области mdat для {label}"
     );
 
     let movie = unique(&top, b"moov")?;
@@ -264,13 +444,21 @@ pub(super) fn audit(
         !movie_children
             .iter()
             .any(|a| matches!(&a.kind, b"mvex" | b"cmov" | b"moof")),
-        "Фрагментированный или сжатый QuickTime AAC не поддерживается"
+        "Фрагментированный или сжатый контейнер {label} не поддерживается"
     );
+    if profile == Profile::BranchIso {
+        ensure!(
+            !top.iter()
+                .chain(&movie_children)
+                .any(|a| &a.kind == b"pssh"),
+            "MP4 AAC не поддерживает защищённый контейнер"
+        );
+    }
     let (scale, movie_duration) = r.time(unique(&movie_children, b"mvhd")?)?;
     let exact = u128::from(logical) * u128::from(scale);
     ensure!(
         scale != 0 && movie_duration > 0 && exact == u128::from(movie_duration) * u128::from(RATE),
-        "Часы mvhd QuickTime не соответствуют точной длительности HFR AAC"
+        "Часы mvhd не соответствуют точной длительности {label}"
     );
     let tracks: Vec<_> = movie_children
         .iter()
@@ -279,7 +467,7 @@ pub(super) fn audit(
         .collect();
     ensure!(
         tracks.len() == 2,
-        "QuickTime HFR AAC должен содержать ровно две дорожки"
+        "Контейнер {label} должен содержать ровно две дорожки"
     );
     let mut audio_seen = false;
     let mut video_seen = false;
@@ -290,6 +478,15 @@ pub(super) fn audit(
         let handler = r.field::<4>(unique(&mdia, b"hdlr")?, 8)?;
         let media_header = unique(&mdia, b"mdhd")?;
         if id == video_id && handler == *b"vide" && !video_seen {
+            if profile == Profile::BranchIso {
+                ensure!(
+                    duration == movie_duration,
+                    "Часы tkhd видеодорожки MP4 не совпадают с длительностью фильма"
+                );
+                let minf = r.children(unique(&mdia, b"minf")?.range())?;
+                let samples = r.children(unique(&minf, b"stbl")?.range())?;
+                r.check_iso_track_data(&minf, &samples, true)?;
+            }
             video_seen = true;
             continue;
         }
@@ -306,10 +503,14 @@ pub(super) fn audit(
             "Звуковые часы mdhd/tkhd не соответствуют точному AAC с priming 1024"
         );
         let minf = r.children(unique(&mdia, b"minf")?.range())?;
-        r.check_decode_table(unique(&minf, b"stbl")?, logical)?;
+        let samples = r.children(unique(&minf, b"stbl")?.range())?;
+        if profile == Profile::BranchIso {
+            r.check_iso_track_data(&minf, &samples, false)?;
+        }
+        r.check_decode_table(&samples, logical, profile)?;
         let edts = r.children(unique(&fields, b"edts")?.range())?;
         ensure!(edts.len() == 1, "У дорожки AAC должен быть один атом elst");
-        r.check_edit(unique(&edts, b"elst")?, movie_duration)?;
+        r.check_edit(unique(&edts, b"elst")?, movie_duration, profile)?;
     }
     ensure!(
         audio_seen && video_seen,
@@ -414,6 +615,240 @@ mod tests {
             48000,
             || Ok(()),
         )
+    }
+
+    // Minimal atom witnesses, not playable substitutes for integration
+    // fixtures: the calling proof still needs stock FFmpeg packet+PCM reads.
+    fn iso_track(wide: bool, video: bool, logical: u64) -> Vec<u8> {
+        let id: u32 = if video { 7 } else { 13 };
+        let mut header = vec![0; if wide { 36 } else { 24 }];
+        header[0] = u8::from(wide);
+        if wide {
+            header[20..24].copy_from_slice(&id.to_be_bytes());
+            header[28..36].copy_from_slice(&logical.to_be_bytes());
+        } else {
+            header[12..16].copy_from_slice(&id.to_be_bytes());
+            header[20..24].copy_from_slice(&(logical as u32).to_be_bytes());
+        }
+        let mut track = vec![atom(b"tkhd", &header)];
+        let (kind, config, slots, timescale, media_count) = if video {
+            (b"avc1", b"avcC", 78, 24, logical / 2_000)
+        } else {
+            (b"mp4a", b"esds", 28, 48_000, logical + 1_024)
+        };
+        let mut sample = vec![0; slots];
+        sample[7] = 1;
+        sample.extend(atom(config, &[1, 0, 1]));
+        let prefix: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 1];
+        let single =
+            |wrapper, kind, entry| atom(wrapper, &[prefix.to_vec(), atom(kind, entry)].concat());
+        let desc = single(b"stsd", kind, &sample);
+        let refs = single(b"dref", b"url ", &[0, 0, 0, 1]);
+        let mut stsc = prefix.to_vec();
+        stsc.extend([1_u32, 1, 1].into_iter().flat_map(u32::to_be_bytes));
+        let mut sample_tables = vec![desc, atom(b"stsc", &stsc)];
+        if !video {
+            let tail = logical % 1024;
+            let mut rows = vec![
+                0,
+                if tail == 0 { 1 } else { 2 },
+                (1 + logical / 1024) as u32,
+                1024,
+            ];
+            if tail != 0 {
+                rows.extend([1, tail as u32]);
+            }
+            let timing = rows
+                .into_iter()
+                .flat_map(u32::to_be_bytes)
+                .collect::<Vec<_>>();
+            sample_tables.push(atom(b"stts", &timing));
+            // Actual AAC sample groups may describe preroll, not encryption.
+            sample_tables.push(atom(b"sgpd", b"\0\0\0\0roll"));
+            let mut edit = vec![u8::from(wide), 0, 0, 0, 0, 0, 0, 1];
+            if wide {
+                edit.extend(logical.to_be_bytes());
+                edit.extend(1024_i64.to_be_bytes());
+            } else {
+                edit.extend((logical as u32).to_be_bytes());
+                edit.extend(1024_i32.to_be_bytes());
+            }
+            edit.extend([0, 1, 0, 0]);
+            track.push(combine(b"edts", &[atom(b"elst", &edit)]));
+        }
+        let mut handler = [0; 12];
+        handler[8..12].copy_from_slice(if video { b"vide" } else { b"soun" });
+        let mdia = combine(
+            b"mdia",
+            &[
+                clock(b"mdhd", timescale, media_count, wide),
+                atom(b"hdlr", &handler),
+                combine(
+                    b"minf",
+                    &[combine(b"dinf", &[refs]), combine(b"stbl", &sample_tables)],
+                ),
+            ],
+        );
+        track.push(mdia);
+        combine(b"trak", &track)
+    }
+
+    fn iso_fixture(wide: bool, logical: u64, fast_start: bool) -> Vec<u8> {
+        let ftyp = atom(b"ftyp", b"isom\0\0\0\0isomiso2avc1mp41");
+        let mdat = atom(b"mdat", &[0x35; 80]);
+        let moov = combine(
+            b"moov",
+            &[
+                clock(b"mvhd", 48_000, logical, wide),
+                iso_track(wide, true, logical),
+                iso_track(wide, false, logical),
+            ],
+        );
+        if fast_start {
+            [ftyp, moov, mdat].concat()
+        } else {
+            [ftyp, mdat, moov].concat()
+        }
+    }
+
+    fn approve_iso(bytes: &[u8], logical: u64) -> Result<AtomProof> {
+        audit_branch_flat_mp4(
+            Cursor::new(bytes),
+            bytes.len() as u64,
+            7,
+            13,
+            logical,
+            || Ok(()),
+        )
+    }
+
+    fn type_at(bytes: &[u8], kind: &[u8; 4], occurrence: usize) -> usize {
+        bytes
+            .windows(4)
+            .enumerate()
+            .filter(|(_, x)| *x == kind.as_slice())
+            .nth(occurrence)
+            .unwrap()
+            .0
+    }
+
+    #[test]
+    fn flat_iso_checks_fractional_source_seconds_without_widening_hfr() -> Result<()> {
+        for (wide, n, fast) in [
+            (false, 72_000, false),
+            (true, 204_000, true),
+            (true, 128_000, true),
+        ] {
+            let bytes = iso_fixture(wide, n, fast);
+            let proof = approve_iso(&bytes, n)?;
+            let mdat = (type_at(&bytes, b"mdat", 0) + 4) as u64;
+            assert!(proof.contains_packet(mdat, 80));
+            assert!(!proof.contains_packet(mdat - 1, 2));
+            assert!(!proof.contains_packet(mdat + 79, 2));
+            assert!(audit(Cursor::new(&bytes), bytes.len() as u64, 7, 13, n, || Ok(())).is_err());
+            assert!(approve_iso(&bytes, n + 1).is_err());
+            assert!(approve_iso(&bytes[..bytes.len() - 1], n).is_err());
+        }
+        let mov = fixture(false, 49_024, 1_024, 1);
+        assert!(approve(&mov, 13).is_ok());
+        assert!(approve_iso(&mov, 48_000).is_err());
+        assert!(audit_branch_flat_mp4(
+            Cursor::new(&mov),
+            MAX_BRANCH_FILE + 1,
+            7,
+            13,
+            48_000,
+            || Ok(())
+        )
+        .is_err());
+        assert!(
+            audit_branch_flat_mp4(Cursor::new(&mov), mov.len() as u64, 7, 13, 0, || Ok(()))
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn flat_iso_refuses_external_alternate_encrypted_and_fragmented_tracks() {
+        let n = 72_000;
+        let original = iso_fixture(false, n, true);
+        for (kind, occurrence, offset, bad) in [
+            // ftyp still has compatible isom; major brand is authoritative.
+            (b"ftyp", 0, 4, *b"mp42"),
+            (b"url ", 0, 4, [0; 4]), // no self-contained flag, even with no path
+            (b"url ", 1, 4, [0; 4]),
+            (b"dref", 1, 8, 2_u32.to_be_bytes()), // advertised alternate dref
+            (b"dref", 0, 0, *b"free"),
+            (b"stsd", 1, 8, 2_u32.to_be_bytes()), // advertised alternate description
+            (b"avc1", 1, 8, [0, 0, 0, 2]),        // movie video sample data_reference_index
+            (b"mp4a", 0, 0, *b"enca"),
+            (b"avcC", 0, 0, *b"sinf"),
+            (b"stsc", 1, 20, 2_u32.to_be_bytes()), // actual chunk uses nonexistent stsd index
+            (b"sgpd", 0, 8, *b"seig"),
+            (b"sgpd", 0, 0, *b"pssh"),
+            (b"sgpd", 0, 0, *b"ctts"),
+        ] {
+            let mut bytes = original.clone();
+            let at = type_at(&bytes, kind, occurrence) + offset;
+            bytes[at..at + 4].copy_from_slice(&bad);
+            assert!(
+                approve_iso(&bytes, n).is_err(),
+                "allowed {:?}/{occurrence} changed at {offset}",
+                kind
+            );
+        }
+        let bytes = [original, atom(b"moof", &[])].concat();
+        assert!(approve_iso(&bytes, n).is_err());
+    }
+
+    #[test]
+    fn flat_iso_rejects_mismatched_movie_scale_ids_media_clock_edits_and_tail() {
+        let n = 72_000;
+        let original = iso_fixture(false, n, false);
+        for (kind, occurrence, offset, bad) in [
+            (b"mvhd", 0, 20, 71_999_u32),
+            (b"tkhd", 0, 24, 71_999),
+            (b"tkhd", 1, 16, 7), // duplicate selected physical track ID
+            (b"mdhd", 1, 20, 73_023),
+            (b"elst", 0, 8, 2),
+            (b"elst", 0, 16, 512),
+            (b"elst", 0, 20, 65_535),
+            (b"stts", 0, 24, 2),
+            (b"stts", 0, 28, 319),
+        ] {
+            let mut bytes = original.clone();
+            let at = type_at(&bytes, kind, occurrence) + offset;
+            bytes[at..at + 4].copy_from_slice(&bad.to_be_bytes());
+            assert!(
+                approve_iso(&bytes, n).is_err(),
+                "allowed {:?}/{occurrence} changed at {offset}",
+                kind
+            );
+        }
+        assert!(audit_branch_flat_mp4(
+            Cursor::new(&original),
+            original.len() as u64,
+            7,
+            2,
+            n,
+            || Ok(())
+        )
+        .is_err());
+        let mut reads = 0;
+        assert!(audit_branch_flat_mp4(
+            Cursor::new(&original),
+            original.len() as u64,
+            7,
+            13,
+            n,
+            || {
+                reads += 1;
+                ensure!(reads < 12, "cancel");
+                Ok(())
+            }
+        )
+        .is_err());
+        assert_eq!(reads, 12);
     }
 
     #[test]

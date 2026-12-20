@@ -77,7 +77,7 @@ mod transition_hold_render;
 mod transition_lab_render;
 
 const RATE: u64 = 48_000;
-const SOURCE_PREROLL_MS: u64 = 2_000;
+pub(crate) const SOURCE_PREROLL_MS: u64 = 2_000;
 const MAX_INPUTS: usize = 40;
 const MAX_MATTE_DIMENSION: u32 = 3_840;
 const MAX_MATTE_PIXELS: u64 = 8_294_400;

@@ -490,8 +490,8 @@ pub(super) fn panel(
     let mut changed = false;
     let mut action = None;
     ui.label(lang.t(
-        "Один диапазон Program из двух сохранённых дочерних снимков одного родителя. Текущий монтаж и его курсор не меняются.",
-        "One Program range from two saved children of one parent. The live edit and its playhead stay unchanged.",
+        "Два сохранённых снимка одного родителя используют общий исходник, доступный сейчас. В снимках нет копий звука. Монтаж и курсор не меняются.",
+        "Two saved children of one parent use the shared source available now. Snapshots contain no audio copies. The live edit and playhead stay unchanged.",
     ));
     ui.horizontal_wrapped(|ui| {
         ui.label(lang.t("Снимок A", "Snapshot A"));
@@ -547,8 +547,8 @@ pub(super) fn panel(
             .changed();
     });
     ui.weak(lang.t(
-        "0,25–3 с · конец может совпадать с концом Program. Один обычный клип V1 с исходным стерео; меняется только его громкость.",
-        "0.25–3 s · the end may be Program EOF. One ordinary V1 clip with original stereo; only its gain differs.",
+        "0,25–3 с · конец Program допустим. Один короткий клип V1, различается только громкость. Только проверенные PCM в MOV или AAC-LC в MP4, стерео 48 кГц.",
+        "0.25–3 s · Program EOF allowed. One short V1 clip; only gain differs. Verified inputs only: PCM in MOV or AAC-LC in MP4, stereo at 48 kHz.",
     ));
     if changed {
         if state.audio.ready.is_some() || state.audio.running.is_some() {
@@ -649,8 +649,8 @@ pub(super) fn panel(
                 }
             });
         ui.weak(lang.t(
-            "Уровни dBFS по отсчётам после AAC, без нормализации. Оба запуска начинают с одного отсчёта; звук на устройстве не проверяется.",
-            "Sample dBFS after AAC, without normalization. Both plays start on the same sample; physical output is not verified.",
+            "Уровни dBFS по отсчётам штатного MP4 после декодирования AAC, без нормализации. A и B начинают с одного отсчёта; звук на устройстве не проверяется.",
+            "Sample dBFS from the standard MP4 after AAC decoding, without normalization. A and B start at the same sample; physical output is not verified.",
         ));
         if !playable {
             ui.weak(lang.t(
