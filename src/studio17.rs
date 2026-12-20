@@ -27,6 +27,8 @@ mod block_ui;
 mod wire_ui;
 #[path = "studio_transition_inspect.rs"]
 mod inspect_ui;
+#[path = "studio_transition_beat.rs"]
+mod beat_ui;
 use kadrs::transition_graph_wire::WireTarget;
 use wire_ui::{CanvasEvent, WireGate, WirePaint, WireUi};
 
@@ -66,6 +68,7 @@ pub(super) struct TransitionLabUi {
     hold: HoldUi,
     wires: WireUi,
     inspect: inspect_ui::InspectUi,
+    beat: beat_ui::BeatUi,
 }
 impl TransitionLabUi {
     pub(super) fn is_open(&self) -> bool {
@@ -79,9 +82,11 @@ impl TransitionLabUi {
             || self.hold.job.is_some()
             || self.wires.busy()
             || self.inspect.busy()
+            || self.beat.busy()
     }
 
     fn set_draft(&mut self, draft: Draft) {
+        self.beat.retire();
         self.inspect.discard();
         self.quick.discard();
         self.catalog.discard();
@@ -109,6 +114,7 @@ enum LabView {
     #[default]
     Graph,
     Quick,
+    Beat,
     Twin,
     Catalog,
     Hold,
@@ -832,6 +838,12 @@ enum Action {
     DismissNodeInspection,
     CopyBlock(NodeId),
     PasteBlock,
+    OpenBeat,
+    LeaveBeat,
+    SelectBeatMarker(kadrs::rhythm::BeatMarker),
+    ReviewBeat,
+    CancelBeat,
+    ApplyBeat,
 }
 
 impl Studio {
@@ -992,6 +1004,9 @@ impl Studio {
         let wire_gate = self.transition_wire_gate();
         let inspection_available = self.transition_node_inspection_available()
             && !self.transition17.motion_preview_busy();
+        let was_beat = self.transition17.view == LabView::Beat;
+        let beat_escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let beat_available = self.beat_ui_available(ctx);
         if self.transition17.view == LabView::Graph
             && self.transition17.wires.has_arm()
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
@@ -1036,12 +1051,21 @@ impl Studio {
                     &hold,
                     &wire_gate,
                     inspection_available,
+                    &self.cut.beat_markers,
+                    beat_available,
                     #[cfg(debug_assertions)]
                     self.qa.is_some(),
                 )
             });
         let should_close = response.should_close();
-        let action = if should_close
+        let is_beat = self.transition17.view == LabView::Beat
+            || matches!(response.inner, Some(Action::OpenBeat));
+        let action = if beat_ui::dismiss_action(was_beat, is_beat, beat_escape, should_close) {
+            Some(Action::Close)
+        } else if (was_beat || is_beat) && !response.is_top_modal {
+            self.transition17.beat.retire();
+            None
+        } else if should_close
             && (paired_authoring
                 || matches!(self.transition17.view, LabView::Catalog | LabView::Hold)
                 || block_ui::close_wins(self.transition17.wires.block_pending(), response.inner)
@@ -1081,6 +1105,17 @@ impl Studio {
             return;
         }
         match action {
+            Action::OpenBeat => self.open_beat_phase(ctx),
+            Action::LeaveBeat => {
+                if self.transition17.view == LabView::Beat {
+                    self.transition17.beat.retire();
+                    self.transition17.view = LabView::Quick;
+                }
+            }
+            Action::SelectBeatMarker(marker) => self.choose_beat_phase(ctx, marker),
+            Action::ReviewBeat => self.start_beat_phase_review(ctx),
+            Action::CancelBeat => self.cancel_beat_phase(),
+            Action::ApplyBeat => self.apply_beat_phase(ctx),
             Action::CopyBlock(id) => self.copy_transition_block(ctx, id),
             Action::PasteBlock => self.paste_transition_block(ctx),
             Action::InspectNode(node) => self.start_transition_node_inspection(ctx, node),
@@ -1145,6 +1180,7 @@ impl Studio {
             }
             Action::CancelTwin => self.transition17.twin.cancel(),
             Action::Close => {
+                self.transition17.beat.retire();
                 self.transition17.inspect.discard();
                 self.transition17.twin.discard();
                 self.transition17.quick.discard();
@@ -1932,14 +1968,16 @@ impl Studio {
             || self.transition17.hold.job.is_some()
             || self.transition17.wires.busy()
             || self.transition17.inspect.busy()
+            || self.transition17.beat.busy()
     }
 
     pub(super) fn transition_catalog_abort(&mut self) {
         if self.transition_catalog_busy()
             || self.transition17.wires.active()
             || self.transition17.inspect.active()
-            || matches!(self.transition17.view, LabView::Catalog | LabView::Hold)
+            || matches!(self.transition17.view, LabView::Catalog | LabView::Hold | LabView::Beat)
         {
+            self.transition17.beat.retire();
             self.transition17.inspect.discard();
             self.transition17.catalog.discard();
             self.transition17.hold.invalidate();
@@ -1953,6 +1991,7 @@ impl Studio {
         self.tick_transition_hold(ctx);
         self.tick_transition_wire_review(ctx);
         self.tick_transition_node_inspection(ctx);
+        self.tick_beat_phase(ctx);
         if self.transition17.catalog.job.is_none() && self.transition17.catalog.review.is_none() {
             return;
         }
@@ -3355,6 +3394,8 @@ fn form(
     hold: &HoldGate,
     wire_gate: &WireGate,
     inspection_available: bool,
+    beat_markers: &[kadrs::rhythm::BeatMarker],
+    beat_available: bool,
     #[cfg(debug_assertions)] qa: bool,
 ) -> Option<Action> {
     let mut action = None;
@@ -3414,11 +3455,15 @@ fn form(
             lang.t("Граф перехода", "Transition graph"),
         );
         ui.add_enabled_ui(!state.wires.engaged(), |ui| {
-            ui.selectable_value(
-                &mut state.view,
-                LabView::Quick,
-                lang.t("Быстрые параметры", "Quick parameters"),
-            );
+            if ui
+                .selectable_label(
+                    matches!(state.view, LabView::Quick | LabView::Beat),
+                    lang.t("Быстрые параметры", "Quick parameters"),
+                )
+                .clicked()
+            {
+                state.view = LabView::Quick;
+            }
             ui.selectable_value(
                 &mut state.view,
                 LabView::Twin,
@@ -3443,6 +3488,9 @@ fn form(
     if previous_view == LabView::Quick && state.view != LabView::Quick {
         state.quick.discard();
     }
+    if previous_view == LabView::Beat && state.view != LabView::Beat {
+        state.beat.retire();
+    }
     if previous_view == LabView::Catalog && state.view != LabView::Catalog {
         state.catalog.discard();
     }
@@ -3456,6 +3504,7 @@ fn form(
     match state.view {
         LabView::Twin => return twin_panel(ui, state, twin_available, lang, body),
         LabView::Quick => return quick_panel(ui, state, quick, lang, body, texture, at),
+        LabView::Beat => return beat_ui::panel(ui, state, beat_markers, body, beat_available),
         LabView::Catalog => {
             return transition_catalog_panel(ui, &mut state.catalog, catalog, lang, body)
         }
@@ -4181,6 +4230,30 @@ fn quick_panel(
                 MAX_PUBLISHED_PARAMETERS,
                 draft.preset.version
             ));
+        }
+        if beat_ui::visible(state.draft.as_ref()) {
+            let rename_pending = state.quick.rename.is_some();
+            let draft_ready = beat_ui::quick_draft_ready(state.draft.as_ref(), rename_pending);
+            let button = ui.add_enabled(
+                draft_ready && !state.motion_preview_busy(),
+                egui::Button::new(lang.t("Mix по метке…", "Mix by marker…")),
+            );
+            let button = if rename_pending {
+                button.on_disabled_hover_text(lang.t(
+                    "Сначала завершите редактирование имени.",
+                    "Finish editing the parameter name first.",
+                ))
+            } else if !draft_ready {
+                button.on_disabled_hover_text(lang.t(
+                    "Сначала примените или отклоните черновик перехода.",
+                    "Apply or discard the transition draft first.",
+                ))
+            } else {
+                button
+            };
+            if button.clicked() {
+                action = Some(Action::OpenBeat);
+            }
         }
     });
     ui.weak(lang.t(

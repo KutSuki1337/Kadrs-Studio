@@ -141,6 +141,8 @@ pub mod catalog_portable;
 pub mod catalog_synth;
 pub mod catalog_templates;
 
+pub mod transition_beat_phase;
+pub mod transition_beat_review;
 pub mod transition_catalog;
 pub mod transition_catalog_draft;
 pub mod transition_graph_block;

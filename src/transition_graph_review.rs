@@ -1,4 +1,4 @@
-//! Detached witness for the narrow, static Transition Lab topology review.
+//! Detached physical stills for Transition Lab topology and beat-phase review.
 //! The compositor alone produces the A/B pictures. Nothing here edits a
 //! live timeline, changes a legacy operation, or persists proof state.
 
@@ -14,17 +14,20 @@ use crate::{
     },
     impact_catalog_draft::catalog_snapshot_digest,
     impact_preview::{render_graph_topology_stills, ImpactAbFrame},
-    media::MediaTools,
+    media::{checked_output_with_cancel, command, is_local, MediaTools},
     media_relink_source::{measure_relink_source_limited, RelinkWitness},
     model::Clip,
     precision_probe::authenticate_sdr_lut,
-    timeline::{Timeline, TransitionKind},
+    timeline::{AudioClip, Timeline, TrackKind, TransitionKind},
     track_locks::authorize_edit,
     transition_graph_inspect::detached_blend_preset,
     transition_graph_wire::reachable_topology_differs,
 };
 use anyhow::{bail, ensure, Context, Result};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_SOURCE_MS: u64 = 6_000;
@@ -282,7 +285,317 @@ pub fn prepare_graph_topology_review(
     Ok(review)
 }
 
+/// Physical bounds shared with the marker planner. `start` and `overlap`
+/// are absolute start and length on the ordinary, authored Program grid.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct BeatPhasePhysicalScope {
+    pub(crate) frames: u64,
+    pub(crate) start: u64,
+    pub(crate) overlap: u64,
+}
+
+/// The renderer receipt is detached from the edit; the beat planner also
+/// checks its exact snapshots and authored marker before a possible Apply.
+pub(crate) struct BeatPhaseFrameProof {
+    pub(crate) frame: ImpactAbFrame,
+    sources: [RelinkWitness; 2],
+    a1: Option<RelinkWitness>,
+}
+
+impl BeatPhaseFrameProof {
+    /// Cheap held-file checks; no repeated hash, probe, or decode on Apply.
+    pub(crate) fn revalidate_sources(&self) -> Result<()> {
+        revalidate_beat_phase_sources(&self.sources, self.a1.as_ref())
+    }
+}
+
+pub(crate) fn beat_phase_physical_scope(
+    t: &Timeline,
+    seam: u64,
+    duration_ms: u64,
+) -> Result<BeatPhasePhysicalScope> {
+    let (scope, _) = beat_phase_scope(t, seam, duration_ms)?;
+    Ok(BeatPhasePhysicalScope {
+        frames: scope.frames,
+        start: scope.start,
+        overlap: scope.overlap,
+    })
+}
+
+/// Compare the authorized before/candidate pairs via the same two stock
+/// configured bakes as Wire Review, at the exact requested Program ordinal.
+pub(crate) fn prove_beat_phase_frames(
+    tools: &MediaTools,
+    before: &Timeline,
+    after: &Timeline,
+    seam: u64,
+    duration_ms: u64,
+    frame: u64,
+    cancel: &AtomicBool,
+) -> Result<BeatPhaseFrameProof> {
+    check_cancel(cancel)?;
+    let (scope, a1) = beat_phase_scope(before, seam, duration_ms)?;
+    let (after_scope, after_a1) = beat_phase_scope(after, seam, duration_ms)?;
+    ensure!(
+        scope == after_scope
+            && (scope.start + 1..scope.start + scope.overlap).contains(&frame)
+            && before.base == after.base
+            && a1 == after_a1
+            && a1.zip(after_a1).is_none_or(|(a, b)| {
+                a.path.as_os_str() == b.path.as_os_str() && a.gain.to_bits() == b.gain.to_bits()
+            })
+            && before.audio_tracks == after.audio_tracks,
+        "Сравнение ритма требует тот же физический кадр, клипы A/B и неизменный A1"
+    );
+    before.validate()?;
+    after.validate()?;
+
+    let [a, b] = before.base.clips.as_slice() else {
+        bail!("Нет двух исходников A/B для ритмического стыка");
+    };
+    ensure!(
+        before
+            .base
+            .clips
+            .iter()
+            .zip(&after.base.clips)
+            .all(
+                |(a, b)| a.media.path.as_os_str() == b.media.path.as_os_str()
+                    && a.volume.to_bits() == b.volume.to_bits()
+            ),
+        "Исходники или звук A/B изменились в черновике"
+    );
+    let rate = FrameRate::new(before.base.fps, 1)?;
+    let dimensions = (before.base.width, before.base.height);
+    // Use a private stock A1 selection cache. A pre-existing path cache
+    // is not evidence that the checked WAV is the one the bake will read.
+    let isolated;
+    let tools = if a1.is_some() {
+        isolated = tools.isolated_audio_probe_cache();
+        &isolated
+    } else {
+        tools
+    };
+    let a1 = a1
+        .map(|clip| prove_beat_phase_a1(tools, clip, cancel))
+        .transpose()?;
+    let sources = [
+        prove_original_with_selection(
+            tools,
+            a,
+            rate,
+            scope.source_frames[0],
+            dimensions,
+            cancel,
+            true,
+        )
+        .context("Не удалось подтвердить физический оригинал A")?,
+        prove_original_with_selection(
+            tools,
+            b,
+            rate,
+            scope.source_frames[1],
+            dimensions,
+            cancel,
+            true,
+        )
+        .context("Не удалось подтвердить физический оригинал B")?,
+    ];
+    let check = || revalidate_beat_phase_sources(&sources, a1.as_ref());
+    check()?;
+    require_distinct(&sources)?;
+    check()?;
+    let still =
+        render_graph_topology_stills(tools, before, after, frame, scope.frames, cancel, check)
+            .context("Не удалось сравнить фазу Mix A/B на выбранном кадре Program")?;
+    let bytes = 4 * (dimensions.0 * dimensions.1) as usize;
+    ensure!(
+        (still.width, still.height) == dimensions
+            && still.fps == before.base.fps
+            && still.frame == frame
+            && still.before.len() == bytes
+            && still.after.len() == bytes,
+        "Ритмическое сравнение не совпало с растром и физическим кадром Program"
+    );
+    let proof = BeatPhaseFrameProof {
+        frame: still,
+        sources,
+        a1,
+    };
+    proof.revalidate_sources()?;
+    check_cancel(cancel)?;
+    Ok(proof)
+}
+
+fn revalidate_beat_phase_sources(
+    sources: &[RelinkWitness; 2],
+    a1: Option<&RelinkWitness>,
+) -> Result<()> {
+    for (source, side) in sources.iter().zip(["A", "B"]) {
+        source
+            .revalidate()
+            .with_context(|| format!("Оригинал {side} изменился после сравнения фазы"))?;
+    }
+    if let Some(a1) = a1 {
+        a1.revalidate()
+            .context("Оригинал A1 изменился после сравнения фазы")?;
+    }
+    Ok(())
+}
+
+fn beat_phase_scope(
+    t: &Timeline,
+    seam: u64,
+    duration_ms: u64,
+) -> Result<(Scope, Option<&AudioClip>)> {
+    ensure!(
+        t.angle_alignment.is_none() && t.motion_source_paced.is_empty(),
+        "Сравнение фазы требует два обычных клипа V1 без привязок к исходникам"
+    );
+    let a1 = match t.audio.as_slice() {
+        [] => None,
+        [clip] => {
+            let is_wav = clip
+                .path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"));
+            ensure!(
+                clip.id != 0
+                    && clip.track == 0
+                    && t.is_track_enabled(TrackKind::Audio, 0)
+                    && clip.path.is_absolute()
+                    && is_local(&clip.path)
+                    && is_wav
+                    && clip.in_ms < clip.out_ms
+                    && clip.out_ms <= clip.source_duration_ms
+                    && (0.0..=2.0).contains(&clip.gain),
+                "Сравнение фазы поддерживает один обычный локальный WAV на включённой дорожке A1"
+            );
+            Some(clip)
+        }
+        _ => bail!("Сравнение фазы поддерживает не больше одного независимого клипа A1"),
+    };
+    // `check_scope_with_audio` requires the total authored and physical
+    // duration to be the two V1 clips minus the overlap. Since Timeline
+    // includes audio tails in both, this excludes an A1 past Program OUT.
+    let scope = check_scope_with_audio(t, seam, duration_ms, true)?;
+    Ok((scope, a1))
+}
+
+fn prove_beat_phase_a1(
+    tools: &MediaTools,
+    clip: &AudioClip,
+    cancel: &AtomicBool,
+) -> Result<RelinkWitness> {
+    check_cancel(cancel)?;
+    let witness = measure_relink_source_limited(&clip.path, cancel, MAX_SOURCE_BYTES)
+        .context("Нужен обычный локальный WAV A1 до 64 МиБ без ссылок")?;
+    ensure!(
+        witness.path().as_os_str() == clip.path.as_os_str(),
+        "Укажите прямой канонический путь к оригиналу A1"
+    );
+    witness.revalidate()?;
+    let mut ffprobe = command(tools.ffprobe());
+    ffprobe
+        .args([
+            "-hide_banner",
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-format_whitelist",
+            "wav",
+            "-max_alloc",
+            "8388608",
+            "-probesize",
+            "65536",
+            "-analyzeduration",
+            "1000000",
+            "-show_entries",
+            concat!(
+                "stream=index,codec_type,codec_name,sample_fmt,sample_rate,",
+                "channels,channel_layout,bits_per_sample,time_base,start_pts,duration_ts:",
+                "format=format_name,start_time"
+            ),
+            "-of",
+            "json",
+            "-i",
+        ])
+        .arg(witness.path());
+    let header = checked_output_with_cancel(
+        ffprobe,
+        "FFprobe WAV A1 для сравнения фазы",
+        16 * 1024,
+        Duration::from_secs(8),
+        Some(cancel),
+    )?;
+    let (stream, samples) = beat_phase_wav_header(&header, witness.fingerprint().bytes)?;
+    ensure!(
+        clip.out_ms
+            .checked_mul(48)
+            .is_some_and(|end| end <= samples),
+        "Обрезка A1 выходит за пределы фактических семплов WAV"
+    );
+    witness.revalidate()?;
+    // Prewarm the same private cache and compare actual selection+duration,
+    // so the normal renderer neither chooses another stream nor re-probes.
+    let (path, selected, duration_ms) = tools.audio_index_cancelable(witness.path(), cancel)?;
+    ensure!(
+        path.as_os_str() == witness.path().as_os_str()
+            && stream == selected
+            && duration_ms == clip.source_duration_ms,
+        "Фактические поток или длительность A1 не совпали с обычной дорожкой Program"
+    );
+    witness.revalidate()?;
+    check_cancel(cancel)?;
+    Ok(witness)
+}
+
+fn beat_phase_wav_header(bytes: &[u8], file_len: u64) -> Result<(u32, u64)> {
+    let data: serde_json::Value =
+        serde_json::from_slice(bytes).context("Некорректный отчёт WAV A1")?;
+    let one = data["streams"]
+        .as_array()
+        .filter(|streams| streams.len() == 1)
+        .and_then(|streams| streams.first())
+        .context("WAV A1 должен содержать один звуковой поток")?;
+    let format = &data["format"];
+    ensure!(
+        format["format_name"].as_str() == Some("wav")
+            && format
+                .get("start_time")
+                .is_none_or(|v| v.as_str() == Some("0.000000"))
+            && one["index"].as_u64() == Some(0)
+            && one["codec_type"].as_str() == Some("audio")
+            && one["codec_name"].as_str() == Some("pcm_s16le")
+            && one["sample_fmt"].as_str() == Some("s16")
+            && one["sample_rate"].as_str() == Some("48000")
+            && one["channels"].as_u64() == Some(2)
+            && one
+                .get("channel_layout")
+                .is_none_or(|v| v.as_str() == Some("stereo"))
+            && one["bits_per_sample"].as_u64() == Some(16)
+            && one["time_base"].as_str() == Some("1/48000")
+            && one.get("start_pts").is_none_or(|v| v.as_u64() == Some(0)),
+        "Для A1 нужен WAV PCM16, стерео 48 кГц без сдвига исходного такта"
+    );
+    let samples = one["duration_ts"]
+        .as_u64()
+        .filter(|n| *n > 0 && *n <= file_len / 4)
+        .context("Ожидаемая длина PCM16 A1 не подтверждена оригиналом")?;
+    Ok((0, samples))
+}
+
 fn check_scope(t: &Timeline, seam_id: u64, duration_ms: u64) -> Result<Scope> {
+    check_scope_with_audio(t, seam_id, duration_ms, false)
+}
+
+fn check_scope_with_audio(
+    t: &Timeline,
+    seam_id: u64,
+    duration_ms: u64,
+    beat_phase: bool,
+) -> Result<Scope> {
     let fps = t.base.fps;
     ensure!(
         matches!(fps, 24 | 60 | 120)
@@ -318,12 +631,17 @@ fn check_scope(t: &Timeline, seam_id: u64, duration_ms: u64) -> Result<Scope> {
             && t.speed_curves.is_empty()
             && t.transition_projections.is_empty()
             && t.motion_transitions.is_empty()
-            && t.audio.is_empty()
+            && (beat_phase || t.audio.is_empty())
             && t.detached_audio.is_empty()
             && t.a1_gain_envelope.is_none()
             && t.a1_bell_eq.is_none()
             && t.a1_compressor.is_none(),
-        "Для сравнения проводов нужны обычные клипы V1 1× без промежутков, Twin Drift и без отдельных звуковых дорожек"
+        "{}",
+        if beat_phase {
+            "Для сравнения фазы нужны обычные V1 1× без промежутков, Twin Drift и эффектов A1"
+        } else {
+            "Для сравнения проводов нужны обычные клипы V1 1× без промежутков, Twin Drift и без отдельных звуковых дорожек"
+        }
     );
     ensure!(
         a.blur_frames == 0
@@ -506,6 +824,18 @@ fn prove_original(
     cancel: &AtomicBool,
 ) -> Result<RelinkWitness> {
     check_cancel(cancel)?;
+    prove_original_with_selection(tools, clip, fps, count, dimensions, cancel, false)
+}
+
+fn prove_original_with_selection(
+    tools: &MediaTools,
+    clip: &Clip,
+    fps: FrameRate,
+    count: u64,
+    dimensions: (u32, u32),
+    cancel: &AtomicBool,
+    compare_selection: bool,
+) -> Result<RelinkWitness> {
     let whole = measure_relink_source_limited(&clip.media.path, cancel, MAX_SOURCE_BYTES)
         .context("Нужен обычный локальный оригинал до 64 МиБ без ссылок")?;
     ensure!(
@@ -528,6 +858,13 @@ fn prove_original(
     // Recheck that named file after the physical proof before discarding
     // its decoder receipt. All later checks use the safe held witness.
     whole.revalidate()?;
+    if compare_selection {
+        ensure!(
+            tools.stream_indices_cancelable(whole.path(), cancel)? == cfr.streams(),
+            "Реальные потоки исходника A/B не совпали с выбранными потоками Program"
+        );
+        whole.revalidate()?;
+    }
     check_cancel(cancel)?;
     Ok(whole)
 }
@@ -782,6 +1119,114 @@ mod tests {
         *feather = -0.0;
         assert_eq!(draft, different);
         assert_ne!(preset_bytes(&draft)?, preset_bytes(&different)?);
+        Ok(())
+    }
+
+    #[test]
+    fn beat_phase_geometry_reuses_the_three_program_grids_but_not_wire_audio_policy() -> Result<()>
+    {
+        for (fps, frames, start, overlap) in
+            [(24, 84, 36, 12), (60, 210, 90, 30), (120, 420, 180, 60)]
+        {
+            let mut t = original(fps)?;
+            let scope = BeatPhasePhysicalScope {
+                frames,
+                start,
+                overlap,
+            };
+            assert_eq!(beat_phase_physical_scope(&t, 1, 500)?, scope);
+            let old_empty_scope = check_scope(&t, 1, 500)?;
+            // Subframe millisecond A1 timing is legal on the audio-only
+            // grid; no quantization or changes to its Program placement.
+            t.audio.push(AudioClip {
+                id: 8,
+                path: std::env::temp_dir().join("unopened-beat-phase.wav"),
+                source_duration_ms: 4_000,
+                in_ms: 201,
+                out_ms: 3_701,
+                start_ms: 0,
+                gain: 0.75,
+                track: 0,
+            });
+            let digest = snapshot_digest(&t)?;
+            assert_eq!(beat_phase_physical_scope(&t, 1, 500)?, scope);
+            assert_eq!(beat_phase_scope(&t, 1, 500)?.0, old_empty_scope);
+            assert!(validate_graph_topology_authoring_scope(&t, 1, 500).is_err());
+            assert!(validate_graph_topology_review_scope(&t, 1, 500, &rewired(&t)?).is_err());
+            assert!(beat_phase_physical_scope(&t, 1, 501).is_err());
+            assert!(beat_phase_physical_scope(&t, 2, 500).is_err());
+            assert_eq!(snapshot_digest(&t)?, digest);
+
+            let mut tail = t.clone();
+            tail.audio[0].start_ms = 1;
+            assert!(beat_phase_physical_scope(&tail, 1, 500).is_err());
+            let mut wrong_lane = t.clone();
+            wrong_lane.audio[0].track = 1;
+            assert!(beat_phase_physical_scope(&wrong_lane, 1, 500).is_err());
+            let mut muted = t.clone();
+            muted.set_track_enabled(TrackKind::Audio, 0, false)?;
+            assert!(beat_phase_physical_scope(&muted, 1, 500).is_err());
+            let mut locked = t.clone();
+            locked.set_edit_lock(Lane::Audio(0), true)?;
+            assert!(beat_phase_physical_scope(&locked, 1, 500).is_err());
+            let mut forged = t.clone();
+            forged.audio[0].path = "relative.wav".into();
+            assert!(beat_phase_physical_scope(&forged, 1, 500).is_err());
+            let mut two = t.clone();
+            two.audio.push(t.audio[0].clone());
+            assert!(beat_phase_physical_scope(&two, 1, 500).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn beat_phase_wav_requires_one_real_profile_and_bounded_exact_pcm_extent() -> Result<()> {
+        use serde_json::json;
+        let ok = json!({
+            "streams": [{
+                "index": 0, "codec_type": "audio", "codec_name": "pcm_s16le", "sample_fmt": "s16",
+                "sample_rate": "48000", "channels": 2, "bits_per_sample": 16,
+                "time_base": "1/48000", "duration_ts": 144_077,
+            }],
+            "format": {"format_name": "wav"},
+        });
+        let len = 44 + 4 * 144_077;
+        let parse =
+            |value: &serde_json::Value| beat_phase_wav_header(&serde_json::to_vec(value)?, len);
+        assert_eq!(parse(&ok)?, (0, 144_077));
+        let mut explicit = ok.clone();
+        explicit["format"]["start_time"] = json!("0.000000");
+        explicit["streams"][0]["start_pts"] = json!(0);
+        explicit["streams"][0]["channel_layout"] = json!("stereo");
+        assert_eq!(parse(&explicit)?, (0, 144_077));
+        for (field, invalid) in [
+            ("index", json!(1)),
+            ("codec_type", json!("video")),
+            ("codec_name", json!("pcm_f32le")),
+            ("sample_fmt", json!("flt")),
+            ("sample_rate", json!("44100")),
+            ("channels", json!(1)),
+            ("channel_layout", json!("downmix")),
+            ("bits_per_sample", json!(24)),
+            ("time_base", json!("1/1000")),
+            ("start_pts", json!(-1)),
+            ("duration_ts", json!(0)),
+            ("duration_ts", json!(144_089)),
+        ] {
+            let mut bad = explicit.clone();
+            bad["streams"][0][field] = invalid;
+            assert!(parse(&bad).is_err(), "accepted invalid {field}");
+        }
+        let mut duplicate = ok.clone();
+        duplicate["streams"]
+            .as_array_mut()
+            .unwrap()
+            .push(ok["streams"][0].clone());
+        assert!(parse(&duplicate).is_err());
+        let mut displaced = explicit.clone();
+        displaced["format"]["start_time"] = json!("0.001000");
+        assert!(parse(&displaced).is_err());
+        assert!(beat_phase_wav_header(&serde_json::to_vec(&ok)?, 4 * 144_077 - 1).is_err());
         Ok(())
     }
 }
