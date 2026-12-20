@@ -519,6 +519,104 @@ struct Paint {
     impact: Option<ResolvedTemporalImpact>,
 }
 
+/// Read-only observation of the ordinary Freeze prepass, before final video encoding.
+/// Pixel bytes are row-major in the actual normalized canvas; ordinal fields are
+/// clip-local, not absolute source frame numbers or timestamps.
+pub(crate) struct FreezeCoverage {
+    pub alpha: Vec<u8>,
+    pub active_local: Option<(u64, u64)>,
+    pub donor_local: Option<u64>,
+    pub weighted_pixels: u32,
+}
+
+pub(crate) fn freeze_frame_coverage(
+    plan: Option<&BrushRenderPlan>,
+    width: u32,
+    height: u32,
+    frames: u64,
+    local: u64,
+    cancel: &AtomicBool,
+) -> Result<FreezeCoverage> {
+    canceled(cancel)?;
+    ensure!(
+        (80..=640).contains(&width)
+            && (80..=360).contains(&height)
+            && width % 2 == 0
+            && height % 2 == 0
+            && (1..=720).contains(&frames)
+            && local < frames,
+        "Карта Freeze: недопустимый холст или номер кадра"
+    );
+    let (width, height) = (width as usize, height as usize);
+    let freeze = if let Some(plan) = plan {
+        ensure!(
+            (plan.width, plan.height, plan.frames) == (width, height, frames)
+                && matches!(plan.fps, 24 | 60 | 120)
+                && frames <= 6 * u64::from(plan.fps),
+            "Карта Freeze: план не совпадает с холстом или кадровым окном"
+        );
+        let [paint] = plan.strokes.as_slice() else {
+            bail!("Карта Freeze требует один запланированный мазок");
+        };
+        let Donor::Freeze(donor) = paint.donor else {
+            bail!("Карта Freeze не поддерживает другой режим донора");
+        };
+        ensure!(
+            paint.follow.is_none()
+                && paint.impact.is_none()
+                && paint.first < paint.end
+                && paint.end <= frames
+                && donor < frames
+                && plan.anchors.as_slice() == [donor]
+                && plan.delay_capacity == 0,
+            "Карта Freeze: неподдерживаемый мазок или некорректное окно донора"
+        );
+        let rect = paint.rect;
+        ensure!(
+            rect.x0 < rect.x1 && rect.x1 <= width && rect.y0 < rect.y1 && rect.y1 <= height,
+            "Карта Freeze: область маски выходит за холст"
+        );
+        ensure!(
+            paint.alpha.len() == rect.area(),
+            "Карта Freeze: размер байтов маски не совпадает с её областью"
+        );
+        Some((paint, donor))
+    } else {
+        None
+    };
+
+    let active = freeze.filter(|(paint, _)| (paint.first..paint.end).contains(&local));
+    canceled(cancel)?;
+    let mut alpha = Vec::new();
+    alpha
+        .try_reserve_exact(width * height)
+        .context("Cannot allocate the bounded Freeze coverage plane")?;
+    let mut weighted_pixels = 0;
+    for y in 0..height {
+        canceled(cancel)?;
+        let row = y * width;
+        alpha.resize(row + width, 0);
+        if let Some((paint, _)) = active {
+            let rect = paint.rect;
+            if (rect.y0..rect.y1).contains(&y) {
+                let start = (y - rect.y0) * rect.width();
+                let next = &paint.alpha[start..start + rect.width()];
+                alpha[row + rect.x0..row + rect.x1].copy_from_slice(next);
+                weighted_pixels += next.iter().filter(|&&code| code != 0).count() as u32;
+            }
+        }
+    }
+    canceled(cancel)?;
+    Ok(FreezeCoverage {
+        alpha,
+        active_local: freeze.map(|(paint, _)| (paint.first, paint.end)),
+        donor_local: active
+            .filter(|_| weighted_pixels != 0)
+            .map(|(_, donor)| donor),
+        weighted_pixels,
+    })
+}
+
 #[cfg(test)]
 fn plan(
     width: u32,
@@ -1685,6 +1783,296 @@ mod tests {
             data.fill(value + c as u8 * 12);
         }
         frame
+    }
+
+    const MAP_W: u32 = 160;
+    const MAP_H: u32 = 128;
+
+    fn coverage_mark(anchor_ms: u64) -> TemporalStroke {
+        // An L with exact source-f32 coordinates maps to pixel centres at
+        // (39.5, 64), (79.5, 64), (79.5, 96); radius is exactly 16 pixels.
+        TemporalStroke {
+            id: 1,
+            start_ms: 501,
+            end_ms: 1000,
+            mode: TemporalMode::Freeze { anchor_ms },
+            points: vec![
+                BrushPoint {
+                    x: 0.25,
+                    y: 129.0 / 256.0,
+                },
+                BrushPoint {
+                    x: 0.5,
+                    y: 129.0 / 256.0,
+                },
+                BrushPoint {
+                    x: 0.5,
+                    y: 193.0 / 256.0,
+                },
+            ],
+            radius: 0.125,
+            feather: 0.5,
+            strength: 0.75,
+        }
+    }
+
+    fn assert_coverage_empty(map: &FreezeCoverage, active: Option<(u64, u64)>) {
+        assert_eq!(map.alpha.len(), (MAP_W * MAP_H) as usize);
+        assert!(map.alpha.iter().all(|&value| value == 0));
+        assert_eq!(map.active_local, active);
+        assert_eq!(map.donor_local, None);
+        assert_eq!(map.weighted_pixels, 0);
+    }
+
+    #[test]
+    fn freeze_coverage_reports_actual_half_open_plan_and_floored_donor() {
+        let stop = AtomicBool::new(false);
+        for (fps, bounds, donor) in [(24, (7, 18), 5), (60, (16, 45), 13), (120, (31, 90), 27)] {
+            let local = coverage_mark(477).trimmed_local(250, 1250).unwrap();
+            let found = plan(MAP_W, MAP_H, fps, u64::from(fps), &[local], &stop)
+                .unwrap()
+                .unwrap();
+            let freeze =
+                |n| freeze_frame_coverage(Some(&found), MAP_W, MAP_H, u64::from(fps), n, &stop);
+            for n in [0, bounds.0 - 1, bounds.1, u64::from(fps) - 1] {
+                assert_coverage_empty(&freeze(n).unwrap(), Some(bounds));
+            }
+            for n in [bounds.0, bounds.1 - 1] {
+                let map = freeze(n).unwrap();
+                assert_eq!(map.active_local, Some(bounds));
+                assert_eq!(map.donor_local, Some(donor));
+                assert_eq!(map.alpha[64 * MAP_W as usize + 60], 191);
+                assert!(map.weighted_pixels > 0);
+            }
+            assert!(freeze(u64::from(fps)).is_err());
+
+            let clamped = coverage_mark(1550).trimmed_local(250, 1250).unwrap();
+            let clamped = plan(MAP_W, MAP_H, fps, u64::from(fps), &[clamped], &stop)
+                .unwrap()
+                .unwrap();
+            let map = freeze_frame_coverage(
+                Some(&clamped),
+                MAP_W,
+                MAP_H,
+                u64::from(fps),
+                bounds.0,
+                &stop,
+            )
+            .unwrap();
+            assert_eq!(map.donor_local, Some(u64::from(fps) - 1));
+        }
+    }
+
+    #[test]
+    fn freeze_coverage_exact_full_feather_mask_and_same_prepass_codes() {
+        let stop = AtomicBool::new(false);
+        let local = coverage_mark(477).trimmed_local(250, 1250).unwrap();
+        let found = plan(MAP_W, MAP_H, 24, 24, &[local], &stop)
+            .unwrap()
+            .unwrap();
+        let map = freeze_frame_coverage(Some(&found), MAP_W, MAP_H, 24, 7, &stop).unwrap();
+        let (w, h) = (MAP_W as usize, MAP_H as usize);
+        assert_eq!(map.alpha.len(), w * h);
+        let at = |x, y| map.alpha[y * w + x];
+        assert_eq!(
+            [at(60, 64), at(60, 72), at(60, 76), at(60, 80), at(60, 81)],
+            [191, 191, 96, 0, 0]
+        );
+
+        // Closed-form distances to two perpendicular segments, independent
+        // of production geometry/bounds/max rasterizer and Paint storage.
+        let mut weighted = 0u32;
+        for y in 0..h {
+            for x in 0..w {
+                let (xf, yf) = (x as f64, y as f64);
+                let d_h = (xf - xf.clamp(39.5, 79.5)).hypot(yf - 64.0);
+                let d_v = (xf - 79.5).hypot(yf - yf.clamp(64.0, 96.0));
+                let t = ((d_h.min(d_v) - 8.0) / 8.0).clamp(0.0, 1.0);
+                let expected = (191.25 * (1.0 - t * t * (3.0 - 2.0 * t))).round() as u8;
+                assert_eq!(at(x, y), expected, "alpha at ({x},{y})");
+                weighted += u32::from(expected != 0);
+            }
+        }
+        assert_eq!(map.weighted_pixels, weighted);
+        let anchor = flat(164, w, h);
+        let current = flat(32, w, h);
+        let mut kernel =
+            Kernel::new(&found, 42, vec![(5, anchor.clone().into_boxed_slice())]).unwrap();
+        let mut out = vec![0; found.layout.byte_len()];
+        kernel.frame(7, &current, &mut out, &stop).unwrap();
+        for p in 0..w * h {
+            for lane in 0..3 {
+                let i = p + lane * w * h;
+                let weight = u32::from(map.alpha[p]);
+                let c = u32::from(current[i]);
+                let d = u32::from(anchor[i]);
+                assert_eq!(
+                    u32::from(out[i]),
+                    (c * (255 - weight) + d * weight + 127) / 255
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn freeze_coverage_hard_canvas_edge_and_self_donor() {
+        let stop = AtomicBool::new(false);
+        let mut authored = coverage_mark(560);
+        authored.points = vec![BrushPoint { x: 0.0, y: 0.0 }];
+        authored.feather = 0.0;
+        let found = plan(
+            MAP_W,
+            MAP_H,
+            24,
+            24,
+            &[authored.trimmed_local(250, 1250).unwrap()],
+            &stop,
+        )
+        .unwrap()
+        .unwrap();
+        let map = freeze_frame_coverage(Some(&found), MAP_W, MAP_H, 24, 7, &stop).unwrap();
+        assert_eq!(map.donor_local, Some(7));
+        assert_eq!(map.alpha[15 * MAP_W as usize], 191);
+        assert_eq!(map.alpha[16 * MAP_W as usize], 0);
+        assert_eq!(map.alpha[MAP_W as usize - 1], 0);
+        let mut hard = coverage_mark(560);
+        hard.feather = 0.0;
+        let hard = plan(
+            MAP_W,
+            MAP_H,
+            24,
+            24,
+            &[hard.trimmed_local(250, 1250).unwrap()],
+            &stop,
+        )
+        .unwrap()
+        .unwrap();
+        let hard = freeze_frame_coverage(Some(&hard), MAP_W, MAP_H, 24, 7, &stop).unwrap();
+        assert_eq!(hard.alpha[80 * MAP_W as usize + 60], 191);
+        assert_eq!(hard.alpha[81 * MAP_W as usize + 60], 0);
+    }
+
+    #[test]
+    fn freeze_coverage_distinguishes_dormant_quantized_and_invalid() {
+        let stop = AtomicBool::new(false);
+        let mut mark = coverage_mark(400);
+        mark.strength = 0.0;
+        assert!(mark.trimmed_local(250, 1250).is_none());
+        assert!(coverage_mark(400).trimmed_local(0, 250).is_none());
+        let none = freeze_frame_coverage(None, MAP_W, MAP_H, 24, 7, &stop).unwrap();
+        assert_coverage_empty(&none, None);
+
+        mark.strength = 0.0001;
+        let found = plan(
+            MAP_W,
+            MAP_H,
+            24,
+            24,
+            &[mark.trimmed_local(250, 1250).unwrap()],
+            &stop,
+        )
+        .unwrap()
+        .unwrap();
+        let blank = freeze_frame_coverage(Some(&found), MAP_W, MAP_H, 24, 7, &stop).unwrap();
+        assert_coverage_empty(&blank, Some((7, 18)));
+        for (w, h, frames, n) in [
+            (0, MAP_H, 24, 0),
+            (641, MAP_H, 24, 0),
+            (80, 361, 24, 0),
+            (91, MAP_H, 24, 0),
+            (MAP_W, MAP_H, 0, 0),
+            (MAP_W, MAP_H, 24, 24),
+            (MAP_W, MAP_H, 721, 0),
+            (u32::MAX, u32::MAX, u64::MAX, u64::MAX),
+        ] {
+            assert!(freeze_frame_coverage(None, w, h, frames, n, &stop).is_err());
+        }
+        let max = freeze_frame_coverage(None, 640, 360, 720, 719, &stop).unwrap();
+        assert_eq!(max.alpha.len(), 230_400);
+        stop.store(true, Ordering::Relaxed);
+        assert!(freeze_frame_coverage(None, MAP_W, MAP_H, 24, 7, &stop).is_err());
+        assert!(freeze_frame_coverage(Some(&found), MAP_W, MAP_H, 24, 7, &stop).is_err());
+    }
+
+    #[test]
+    fn freeze_coverage_rejects_nonfreezes_combined_and_corrupt_plans_even_inactive() {
+        use crate::impact::ImpactPulse;
+        use crate::temporal_impact::TemporalImpactBinding;
+
+        let stop = AtomicBool::new(false);
+        let base = coverage_mark(477).trimmed_local(250, 1250).unwrap();
+        let one = || {
+            plan(MAP_W, MAP_H, 24, 24, std::slice::from_ref(&base), &stop)
+                .unwrap()
+                .unwrap()
+        };
+        let rejects = |value: &BrushRenderPlan| {
+            assert!(freeze_frame_coverage(Some(value), MAP_W, MAP_H, 24, 0, &stop).is_err());
+        };
+        let correct = one();
+        assert!(freeze_frame_coverage(Some(&correct), MAP_W - 2, MAP_H, 24, 0, &stop).is_err());
+        assert!(freeze_frame_coverage(Some(&correct), MAP_W, MAP_H, 25, 0, &stop).is_err());
+
+        let mut delay = base.clone();
+        delay.mode = TemporalMode::Delay { delay_ms: 40 };
+        let planned_delay = plan(MAP_W, MAP_H, 24, 24, &[delay.clone()], &stop)
+            .unwrap()
+            .unwrap();
+        rejects(&planned_delay);
+        delay.id = 2;
+        let multi = plan(MAP_W, MAP_H, 24, 24, &[base.clone(), delay], &stop)
+            .unwrap()
+            .unwrap();
+        rejects(&multi);
+        let mut modified = one();
+        modified.strokes[0].follow = Some(FollowSchedule {
+            first: 7,
+            placements: vec![
+                Placement {
+                    current: [0, 0],
+                    donor: [0, 0]
+                };
+                11
+            ],
+        });
+        rejects(&modified);
+        let mut modified = one();
+        modified.strokes[0].impact = Some(
+            ResolvedTemporalImpact::new(
+                ImpactPulse {
+                    id: 1,
+                    peak_sample: 15_000,
+                    attack_samples: 4_000,
+                    hold_samples: 0,
+                    decay_samples: 4_000,
+                    intensity: 1.0,
+                    flash: 0.2,
+                    duck: 0.2,
+                },
+                TemporalImpactBinding {
+                    pulse_id: 1,
+                    amount_permille: 500,
+                },
+                48_000,
+            )
+            .unwrap(),
+        );
+        rejects(&modified);
+        for corrupt in [
+            (|p: &mut BrushRenderPlan| p.strokes[0].rect.x0 = usize::MAX)
+                as fn(&mut BrushRenderPlan),
+            |p| p.strokes[0].rect.y1 = usize::MAX,
+            |p| {
+                p.strokes[0].alpha.pop();
+            },
+            |p| p.strokes[0].end = p.frames + 1,
+            |p| p.strokes[0].donor = Donor::Freeze(p.frames),
+            |p| p.anchors.clear(),
+        ] {
+            let mut modified = one();
+            corrupt(&mut modified);
+            rejects(&modified);
+        }
     }
 
     #[test]

@@ -23,6 +23,9 @@ use kadrs::temporal_follow::{request_for, TemporalFollow};
 use kadrs::temporal_follow_fit::analyze_temporal_follow;
 use kadrs::temporal_impact::TemporalImpactBinding;
 
+#[path = "studio_temporal_freeze_map.rs"]
+mod freeze_map;
+
 #[path = "studio_temporal_points.rs"]
 mod points_math;
 #[cfg(test)]
@@ -47,6 +50,7 @@ pub(super) struct TemporalUi {
     follow: FollowUi,
     impact: BrushImpactUi,
     reverse: ReverseUi,
+    freeze_map: freeze_map::FreezeMapUi,
 }
 
 impl Default for TemporalUi {
@@ -64,6 +68,7 @@ impl Default for TemporalUi {
             follow: FollowUi::default(),
             impact: BrushImpactUi::default(),
             reverse: ReverseUi::default(),
+            freeze_map: freeze_map::FreezeMapUi::default(),
         }
     }
 }
@@ -852,6 +857,8 @@ enum Action {
     VerifyReverse,
     CancelReverse,
     BeginPoints,
+    InspectFreezeMap,
+    CancelFreezeMap,
 }
 
 impl TemporalUi {
@@ -860,10 +867,14 @@ impl TemporalUi {
     }
 
     pub(super) fn follow_busy(&self) -> bool {
-        self.follow.job.is_some() || self.impact.job.is_some() || self.reverse.job.is_some()
+        self.follow.job.is_some()
+            || self.impact.job.is_some()
+            || self.reverse.job.is_some()
+            || self.freeze_map.busy()
     }
 
     fn close(&mut self) {
+        self.freeze_map.hide();
         self.follow.discard();
         self.impact.discard();
         self.open = false;
@@ -875,6 +886,7 @@ impl TemporalUi {
     }
 
     fn set_draft(&mut self, draft: Option<DraftStroke>) {
+        self.freeze_map.hide();
         self.follow.discard();
         self.impact.discard();
         self.reverse
@@ -1160,6 +1172,7 @@ impl Studio {
     pub(super) fn temporal_window(&mut self, ctx: &egui::Context) {
         self.poll_temporal_follow();
         self.poll_brush_impact(ctx);
+        self.guard_freeze_map_ui();
         if !self.temporal16.open {
             return;
         }
@@ -1249,6 +1262,7 @@ impl Studio {
                 .as_ref()
                 .is_some_and(|stamp| stamp.matches(self)),
             points_locked: self.cut.track_locks.is_edit_locked(EditLane::V1),
+            freeze_map_available: self.freeze_map_available(),
         };
         let frame = egui::Frame::popup(&ctx.style())
             .fill(design::PANEL)
@@ -1265,7 +1279,8 @@ impl Studio {
         let prefer_close = self.temporal16.exact_brush_selected()
             || self.temporal16.points.active
             || self.temporal16.points.edited
-            || self.temporal16.points.stale_file;
+            || self.temporal16.points.stale_file
+            || self.temporal16.freeze_map.engaged();
         let should_close = response.should_close();
         let action = settle_temporal_modal_action(
             response.inner,
@@ -1280,11 +1295,14 @@ impl Studio {
     }
 
     pub(super) fn temporal_reverse_busy(&self) -> bool {
-        self.temporal16.reverse.job.is_some()
+        self.temporal16.reverse.job.is_some() || self.temporal16.freeze_map.busy()
     }
 
     pub(super) fn temporal_reverse_abort(&mut self) {
-        if self.temporal16.exact_brush_selected() || self.temporal_reverse_busy() {
+        if self.temporal16.exact_brush_selected()
+            || self.temporal16.freeze_map.engaged()
+            || self.temporal_reverse_busy()
+        {
             self.temporal16.close();
         }
     }
@@ -1432,6 +1450,7 @@ impl Studio {
     }
 
     pub(super) fn temporal_reverse_tick(&mut self, ctx: &egui::Context) {
+        self.tick_freeze_map(ctx);
         let rev = &self.temporal16.reverse;
         if rev.job.is_none() && rev.checked.is_none() {
             return;
@@ -2149,6 +2168,18 @@ impl Studio {
     }
 
     fn temporal_action(&mut self, ctx: &egui::Context, action: Action) {
+        match action {
+            Action::InspectFreezeMap => return self.start_freeze_map(ctx),
+            Action::CancelFreezeMap => {
+                self.temporal16.freeze_map.cancel();
+                return;
+            }
+            Action::Apply | Action::Remove if self.temporal16.freeze_map.busy() => {
+                // Covers an Apply/Remove coalesced with cancellation/editing.
+                return;
+            }
+            _ => {}
+        }
         if matches!(
             action,
             Action::VerifyReverse | Action::Apply | Action::Remove
@@ -2467,6 +2498,7 @@ struct View<'a> {
     points_idle: bool,
     points_current: bool,
     points_locked: bool,
+    freeze_map_available: bool,
 }
 
 fn show_editor(ui: &mut egui::Ui, state: &mut TemporalUi, view: View<'_>) -> Option<Action> {
@@ -2533,6 +2565,7 @@ fn show_editor(ui: &mut egui::Ui, state: &mut TemporalUi, view: View<'_>) -> Opt
         }
     });
     if state.section != previous {
+        state.freeze_map.hide();
         state.points.draw_mode();
         if previous == Section::Brush {
             state.reverse.invalidate();
@@ -2590,6 +2623,11 @@ fn show_editor(ui: &mut egui::Ui, state: &mut TemporalUi, view: View<'_>) -> Opt
                 ui.add_space(4.0);
                 if let Some(a) = stroke_list(ui, state, view.strokes, target) {
                     action = Some(a);
+                }
+                if let Some(a) = freeze_map::panel(ui, state, &view, target, action.is_some()) {
+                    if action.is_none() {
+                        action = Some(a);
+                    }
                 }
             } else {
                 ui.label(Rich::new("Выберите обычный клип V1 на скорости 1×. Кисть не применяется к V2+, титрам или звуку.").color(MUTE));
@@ -2784,6 +2822,14 @@ fn canvas_panel(
                 Sense::click_and_drag(),
             )
             .on_hover_cursor(egui::CursorIcon::Crosshair);
+        if state.freeze_map.engaged()
+            && (response.is_pointer_button_down_on()
+                || response.drag_started()
+                || response.drag_stopped()
+                || response.clicked())
+        {
+            state.freeze_map.authoring_gesture();
+        }
         take_pointer(ui, &response, canvas, state);
         response.hover_pos()
     } else {
@@ -4459,6 +4505,7 @@ fn control_panel(
         }
     }
     let can_apply = target.eligible
+        && !state.freeze_map.busy()
         && !points_block
         && stroke.start_ms < stroke.end_ms
         && !stroke.points.is_empty()
@@ -4472,7 +4519,7 @@ fn control_panel(
     }
     if original.is_some()
         && ui
-            .add_enabled(!points_block, egui::Button::new("Удалить мазок"))
+            .add_enabled(!points_block && !state.freeze_map.busy(), egui::Button::new("Удалить мазок"))
             .clicked()
     {
         action = Some(Action::Remove);
