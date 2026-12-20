@@ -21,6 +21,8 @@ use std::collections::{BTreeMap, BTreeSet};
 mod block_ui;
 #[path = "studio_transition_wires.rs"]
 mod wire_ui;
+#[path = "studio_transition_inspect.rs"]
+mod inspect_ui;
 use kadrs::transition_graph_wire::WireTarget;
 use wire_ui::{CanvasEvent, WireGate, WirePaint, WireUi};
 
@@ -59,6 +61,7 @@ pub(super) struct TransitionLabUi {
     catalog: TransitionCatalogUi,
     hold: HoldUi,
     wires: WireUi,
+    inspect: inspect_ui::InspectUi,
 }
 impl TransitionLabUi {
     pub(super) fn is_open(&self) -> bool {
@@ -71,9 +74,11 @@ impl TransitionLabUi {
             || self.catalog.job.is_some()
             || self.hold.job.is_some()
             || self.wires.busy()
+            || self.inspect.busy()
     }
 
     fn set_draft(&mut self, draft: Draft) {
+        self.inspect.discard();
         self.quick.discard();
         self.catalog.discard();
         self.wires.discard();
@@ -795,6 +800,8 @@ enum Action {
     ReviewWires,
     CancelWires,
     RejectWires,
+    InspectNode(NodeId),
+    DismissNodeInspection,
     CopyBlock(NodeId),
     PasteBlock,
 }
@@ -946,6 +953,8 @@ impl Studio {
         let catalog = self.transition_catalog_gate(current);
         let hold = self.transition_hold_gate(current);
         let wire_gate = self.transition_wire_gate();
+        let inspection_available = self.transition_node_inspection_available()
+            && !self.transition17.motion_preview_busy();
         if self.transition17.view == LabView::Graph
             && self.transition17.wires.has_arm()
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
@@ -989,6 +998,7 @@ impl Studio {
                     &catalog,
                     &hold,
                     &wire_gate,
+                    inspection_available,
                     #[cfg(debug_assertions)]
                     self.qa.is_some(),
                 )
@@ -996,7 +1006,9 @@ impl Studio {
         let should_close = response.should_close();
         let action = if should_close
             && (matches!(self.transition17.view, LabView::Catalog | LabView::Hold)
-                || block_ui::close_wins(self.transition17.wires.block_pending(), response.inner))
+                || block_ui::close_wins(self.transition17.wires.block_pending(), response.inner)
+                || self.transition17.inspect.active()
+                || matches!(response.inner, Some(Action::InspectNode(_) | Action::DismissNodeInspection)))
         {
             Some(Action::Close)
         } else {
@@ -1028,6 +1040,8 @@ impl Studio {
         match action {
             Action::CopyBlock(id) => self.copy_transition_block(ctx, id),
             Action::PasteBlock => self.paste_transition_block(ctx),
+            Action::InspectNode(node) => self.start_transition_node_inspection(ctx, node),
+            Action::DismissNodeInspection => self.dismiss_transition_node_inspection(),
             Action::ReviewWires => self.start_transition_wire_review(ctx),
             Action::CancelWires => self.cancel_transition_wire_review(),
             Action::RejectWires => {
@@ -1088,6 +1102,7 @@ impl Studio {
             }
             Action::CancelTwin => self.transition17.twin.cancel(),
             Action::Close => {
+                self.transition17.inspect.discard();
                 self.transition17.twin.discard();
                 self.transition17.quick.discard();
                 self.transition17.catalog.discard();
@@ -1842,13 +1857,16 @@ impl Studio {
         self.transition17.catalog.job.is_some()
             || self.transition17.hold.job.is_some()
             || self.transition17.wires.busy()
+            || self.transition17.inspect.busy()
     }
 
     pub(super) fn transition_catalog_abort(&mut self) {
         if self.transition_catalog_busy()
             || self.transition17.wires.active()
+            || self.transition17.inspect.active()
             || matches!(self.transition17.view, LabView::Catalog | LabView::Hold)
         {
+            self.transition17.inspect.discard();
             self.transition17.catalog.discard();
             self.transition17.hold.invalidate();
             self.transition17.wires.discard();
@@ -1860,6 +1878,7 @@ impl Studio {
     pub(super) fn transition_catalog_tick(&mut self, ctx: &egui::Context) {
         self.tick_transition_hold(ctx);
         self.tick_transition_wire_review(ctx);
+        self.tick_transition_node_inspection(ctx);
         if self.transition17.catalog.job.is_none() && self.transition17.catalog.review.is_none() {
             return;
         }
@@ -2609,6 +2628,7 @@ impl Studio {
         let lang = self.transition17.lang;
         match TransitionPreset::load(path) {
             Ok(preset) => {
+                self.transition17.inspect.discard();
                 self.transition17.wires.discard();
                 self.transition17.quick.discard();
                 if let Some(draft) = &mut self.transition17.draft {
@@ -3146,6 +3166,7 @@ fn form(
     catalog: &CatalogGate,
     hold: &HoldGate,
     wire_gate: &WireGate,
+    inspection_available: bool,
     #[cfg(debug_assertions)] qa: bool,
 ) -> Option<Action> {
     let mut action = None;
@@ -3228,6 +3249,7 @@ fn form(
         });
     });
     if previous_view == LabView::Graph && state.view != LabView::Graph {
+        state.inspect.discard();
         state.wires.discard();
     }
     if previous_view == LabView::Quick && state.view != LabView::Quick {
@@ -3267,9 +3289,17 @@ fn form(
                 );
                 return;
             };
-            let before = state.wires.active().then(|| {
+            let wires_active = state.wires.active();
+            let inspect_input = state.inspect.watching() && ui.input(|input| !input.events.is_empty());
+            let before = (wires_active || inspect_input).then(|| {
                 (draft.duration_ms, serde_json::to_vec(&draft.preset).ok())
             });
+            let mut observed_pick = state.selected;
+            let mut picked_again = false;
+            let mut note_pick = |now| {
+                picked_again |= now != observed_pick;
+                observed_pick = now;
+            };
             ui.horizontal_wrapped(|ui| {
                 ui.label(lang.t("Пресеты", "Presets"));
                 ui.add_enabled_ui(!state.wires.engaged(), |ui| {
@@ -3405,8 +3435,10 @@ fn form(
                         let (_, canvas_event) = graph_canvas(
                             ui, &draft.preset.graph, &mut state.selected, lang, 214.0, paint,
                         );
+                        note_pick(state.selected);
                         if let Some(clicked) = canvas_event {
                             state.wires.canvas_click(clicked, &mut draft.preset, &mut state.selected, lang);
+                            note_pick(state.selected);
                         }
                         program_panel(ui, texture, at, draft.is_saved(), lang, program_height);
                     });
@@ -3421,19 +3453,32 @@ fn form(
                 let paint = wire_gate.canvas_allowed().then(|| state.wires.paint_state());
                 let (_, clicked) =
                     graph_canvas(ui, &draft.preset.graph, &mut state.selected, lang, 194.0, paint);
+                note_pick(state.selected);
                 if let Some(clicked) = clicked {
                     state.wires.canvas_click(clicked, &mut draft.preset, &mut state.selected, lang);
+                    note_pick(state.selected);
                 }
                 if let Some(next) = property_panel(ui, &mut draft.preset, &mut state.selected, lang, &mut state.status) {
                     action = Some(next);
                 }
                 program_panel(ui, texture, at, draft.is_saved(), lang, program_height);
             }
-            if before.is_some_and(|(duration, preset)| {
+            note_pick(state.selected);
+            let edited = before.is_some_and(|(duration, preset)| {
                 duration != draft.duration_ms || preset.is_none()
                     || serde_json::to_vec(&draft.preset).ok() != preset
-            }) {
+            });
+            if wires_active && edited {
                 state.wires.edited(lang);
+            }
+            if edited || picked_again || state.wires.active() {
+                // Retire before painting a stale texture in this same input pass,
+                // including a canvas selection followed by a property selection.
+                state.inspect.retire_changed(lang);
+            }
+            if !state.wires.active() {
+                inspect_ui::panel(ui, &state.inspect, draft, state.selected,
+                    inspection_available, lang, &mut action);
             }
             wire_ui::wire_review_panel(ui, &state.wires, wire_gate, lang);
             if let Err(error) = draft.preset.validate() {
@@ -3559,13 +3604,27 @@ fn transition_ab_picture(ui: &mut egui::Ui, frame: &CatalogFrame, lang: Language
         .strong()
         .monospace(),
     );
+    transition_still_tiles(ui, frame, [lang.t("До: сохранённый переход", "Before: saved transition"), after]);
+    if frame.same_pixels {
+        ui.weak(lang.t(
+            "На этом материале проверенные кадры совпали.",
+            "The compared frames match on this material.",
+        ));
+    }
+    ui.weak(lang.t(
+        "Один и тот же точный кадр. Звук здесь не воспроизводится.",
+        "The same exact frame on both sides. Audio is not played here.",
+    ));
+}
+
+fn transition_still_tiles(ui: &mut egui::Ui, frame: &CatalogFrame, captions: [&str; 2]) {
     let tile = |ui: &mut egui::Ui, label, texture: &egui::TextureHandle, width: f32| {
         ui.weak(label);
         let native = texture.size_vec2();
         let factor = (width / native.x).min(172.0 / native.y).min(1.0);
         ui.add(egui::Image::new((texture.id(), native * factor)));
     };
-    let before = lang.t("До: сохранённый переход", "Before: saved transition");
+    let [before, after] = captions;
     let width = ui.available_width();
     if width >= 406.0 {
         let half = (width - ui.spacing().item_spacing.x) * 0.5;
@@ -3577,16 +3636,6 @@ fn transition_ab_picture(ui: &mut egui::Ui, frame: &CatalogFrame, lang: Language
         tile(ui, before, &frame.before, width);
         tile(ui, after, &frame.after, width);
     }
-    if frame.same_pixels {
-        ui.weak(lang.t(
-            "На этом материале проверенные кадры совпали.",
-            "The compared frames match on this material.",
-        ));
-    }
-    ui.weak(lang.t(
-        "Один и тот же точный кадр. Звук здесь не воспроизводится.",
-        "The same exact frame on both sides. Audio is not played here.",
-    ));
 }
 
 fn transition_hold_panel(

@@ -8,7 +8,9 @@ use crate::{
     },
     foundation::{
         clock::FrameRate,
-        graph::{GraphNodeKind, TransitionPreset, GRAPH_VERSION, WEIGHT_COMBINE_GRAPH_VERSION},
+        graph::{
+            GraphNodeKind, NodeId, TransitionPreset, GRAPH_VERSION, WEIGHT_COMBINE_GRAPH_VERSION,
+        },
     },
     impact_catalog_draft::catalog_snapshot_digest,
     impact_preview::{render_graph_topology_stills, ImpactAbFrame},
@@ -18,6 +20,7 @@ use crate::{
     precision_probe::authenticate_sdr_lut,
     timeline::{Timeline, TransitionKind},
     track_locks::authorize_edit,
+    transition_graph_inspect::detached_blend_preset,
     transition_graph_wire::reachable_topology_differs,
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -74,6 +77,90 @@ impl GraphTopologyReview {
         );
         revalidate_sources(&self.sources)
     }
+}
+
+/// Read-only stills from the actual Program and one intermediate Blend.
+/// The inner wire receipt is intentionally private: inspecting a node never
+/// grants authority to apply its temporary output or another draft.
+pub struct GraphNodeInspection {
+    node: NodeId,
+    wire_receipt: GraphTopologyReview,
+}
+
+impl GraphNodeInspection {
+    pub fn frame(&self) -> &ImpactAbFrame {
+        &self.wire_receipt.frame
+    }
+
+    /// Recreate the virtual output from the current applied graph, then
+    /// check the exact edit, temporary preset and both held originals.
+    pub fn revalidate_for(
+        &self,
+        before: &Timeline,
+        seam: u64,
+        duration_ms: u64,
+        node: NodeId,
+    ) -> Result<()> {
+        ensure!(
+            node == self.node,
+            "Выбранный узел изменился после проверки кадра"
+        );
+        let virtual_output = graph_node_inspection_preset(before, seam, node)?;
+        self.wire_receipt
+            .revalidate_for(before, seam, duration_ms, &virtual_output)
+            .context("Кадр узла больше не соответствует текущему стыку")
+    }
+
+    /// Poll the two live file identities without hashing or decoding.
+    /// Editor state is independently fenced by the requested selection,
+    /// project/editor revision and job generation.
+    pub fn revalidate_sources(&self) -> Result<()> {
+        revalidate_sources(&self.wire_receipt.sources)
+    }
+}
+
+/// Pure eligibility for inspecting a currently applied static graph.
+/// Neither the graph's real output nor the live timeline is changed.
+pub fn validate_graph_node_inspection_scope(
+    before: &Timeline,
+    seam: u64,
+    duration_ms: u64,
+    node: NodeId,
+) -> Result<()> {
+    let virtual_output = graph_node_inspection_preset(before, seam, node)?;
+    validate_graph_topology_review_scope(before, seam, duration_ms, &virtual_output)
+}
+
+/// Inspect an applied intermediate Blend through the same bounded, real
+/// compositor and exact seam frame used by topology review.
+pub fn prepare_graph_node_inspection(
+    tools: &MediaTools,
+    before: &Timeline,
+    seam: u64,
+    duration_ms: u64,
+    node: NodeId,
+    cancel: &AtomicBool,
+) -> Result<GraphNodeInspection> {
+    check_cancel(cancel)?;
+    let virtual_output = graph_node_inspection_preset(before, seam, node)?;
+    let wire_receipt =
+        prepare_graph_topology_review(tools, before, seam, duration_ms, &virtual_output, cancel)
+            .context("Не удалось получить кадр выбранного узла")?;
+    Ok(GraphNodeInspection { node, wire_receipt })
+}
+
+fn graph_node_inspection_preset(
+    before: &Timeline,
+    seam: u64,
+    node: NodeId,
+) -> Result<TransitionPreset> {
+    // The pure helper bounds and validates this one preset before cloning.
+    // The existing topology review separately validates the exact timeline,
+    // original-media scope and installed-vs-virtual output difference.
+    let saved = before
+        .transition_graph(seam)
+        .context("Для просмотра кадра нужен применённый граф стыка")?;
+    detached_blend_preset(saved, node)
 }
 
 /// Pure narrow eligibility check for Transition Lab; media are not opened.
@@ -535,6 +622,77 @@ mod tests {
             PortRef::weight(NodeId(5))
         )?);
         Ok(p)
+    }
+
+    fn nested_program(t: &mut Timeline, keep_alias: bool) -> Result<()> {
+        let mut preset = t
+            .transition_graph(1)
+            .context("fixture applied Graph")?
+            .clone();
+        if !keep_alias {
+            preset.published.clear();
+        }
+        preset.graph.nodes.extend([
+            GraphNode {
+                id: NodeId(5),
+                kind: GraphNodeKind::Constant { value: 0.25 },
+            },
+            GraphNode {
+                id: NodeId(6),
+                kind: GraphNodeKind::Crossfade {
+                    a: PortRef::rgba(NodeId(4)),
+                    b: PortRef::rgba(NodeId(2)),
+                    weight: PortRef::weight(NodeId(5)),
+                },
+            },
+        ]);
+        preset.graph.output = PortRef::rgba(NodeId(6));
+        preset.sync_graph_envelope();
+        t.set_transition_graph(1, 500, preset)
+    }
+
+    #[test]
+    fn node_inspection_scope_keeps_program_and_uses_same_exact_ordinal_without_media() -> Result<()>
+    {
+        for (fps, frame) in [(24, 40), (60, 100), (120, 200)] {
+            let mut t = original(fps)?;
+            nested_program(&mut t, false)?;
+            let digest = snapshot_digest(&t)?;
+            validate_graph_node_inspection_scope(&t, 1, 500, NodeId(4))?;
+            let applied = t.transition_graph(1).context("fixture applied Graph")?;
+            let detached = graph_node_inspection_preset(&t, 1, NodeId(4))?;
+            assert_eq!(applied.graph.output, PortRef::rgba(NodeId(6)));
+            assert_eq!(detached.graph.output, PortRef::rgba(NodeId(4)));
+            assert_eq!(check_scope(&t, 1, 500)?.frame, frame);
+            let mut restore_output = detached;
+            restore_output.graph.output = applied.graph.output;
+            assert_eq!(preset_bytes(&restore_output)?, preset_bytes(applied)?);
+            assert_eq!(snapshot_digest(&t)?, digest);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn node_inspection_refuses_old_scope_and_wrong_outputs() -> Result<()> {
+        let mut t = original(24)?;
+        nested_program(&mut t, false)?;
+        let digest = snapshot_digest(&t)?;
+        for node in [NodeId(1), NodeId(3), NodeId(5), NodeId(6), NodeId(777)] {
+            assert!(validate_graph_node_inspection_scope(&t, 1, 500, node).is_err());
+        }
+        assert!(validate_graph_node_inspection_scope(&t, 2, 500, NodeId(4)).is_err());
+        assert!(validate_graph_node_inspection_scope(&t, 1, 501, NodeId(4)).is_err());
+        let mut locked = t.clone();
+        locked.set_edit_lock(Lane::V1, true)?;
+        assert!(validate_graph_node_inspection_scope(&locked, 1, 500, NodeId(4)).is_err());
+        let mut partial = t.clone();
+        partial.base.clips[0].in_ms = 250;
+        assert!(validate_graph_node_inspection_scope(&partial, 1, 500, NodeId(4)).is_err());
+        let mut aliased = original(24)?;
+        nested_program(&mut aliased, true)?;
+        assert!(validate_graph_node_inspection_scope(&aliased, 1, 500, NodeId(4)).is_err());
+        assert_eq!(snapshot_digest(&t)?, digest);
+        Ok(())
     }
 
     #[test]
