@@ -21,9 +21,12 @@ pub(crate) struct Request<'a> {
     pub spans: &'a [(u64, u64)],
     pub total_frames: u64,
     pub uses_project_proxies: bool,
+    /// Existing actual schedule for the first clip, already checked against
+    /// the attached original source stamp. Not proof it paints any pixels.
+    pub follow_schedule_ready: bool,
 }
 
-/// Qualifies two different transports, without claiming a painted result.
+/// Qualifies distinct transports, without claiming a painted result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Route {
     /// A dry first V1 remains the established matrix-only #15 path.
@@ -31,6 +34,9 @@ pub(crate) enum Route {
     /// The first V1 may stage a spool. Only the renderer can authorize this
     /// route after a successful effective Freeze of that same first V1.
     RequireEffectiveFirst,
+    /// A separately qualified sole Follow Freeze. Only the successfully
+    /// staged first spool with an actual effective translated plan may use it.
+    RequireEffectiveFirstFollow,
 }
 
 #[derive(Debug)]
@@ -40,7 +46,7 @@ pub(crate) struct Qualified {
 }
 
 /// First qualify the actual authored and effective Program domains, then
-/// reuse the bounded exact selected-stream proof. Neither route proves a
+/// reuse the bounded exact selected-stream proof. No route proves a
 /// nonzero rendered mask. Unqualified materials keep legacy processing.
 /// Cancellation or an established witness going stale is not a request for
 /// a legacy render retry.
@@ -129,7 +135,6 @@ fn boundaries<'a>(cut: &'a Timeline, request: Request<'_>) -> Option<Boundaries<
         || !cut.transition_projections.is_empty()
         || !cut.transition_graphs.is_empty()
         || !cut.motion_transitions.is_empty()
-        || !cut.temporal_follows.is_empty()
         || !cut.temporal_impacts.is_empty()
         || !cut.transform_fx.is_empty()
         || !cut.visual_fx.is_empty()
@@ -146,6 +151,12 @@ fn boundaries<'a>(cut: &'a Timeline, request: Request<'_>) -> Option<Boundaries<
     {
         // No scaled Draft claim. In particular a generic resized export
         // cannot infer its original from the effective render snapshot.
+        return None;
+    }
+    let has_follow = !cut.temporal_follows.is_empty();
+    if has_follow && (!request.follow_schedule_ready || !sole_current_freeze_follow(cut)) {
+        // Missing/stale/dormant Follow cannot turn into the old no-Follow
+        // lane or even open the stricter color probe as a legacy fallback.
         return None;
     }
     let media = &clips[0].media;
@@ -250,7 +261,37 @@ fn boundaries<'a>(cut: &'a Timeline, request: Request<'_>) -> Option<Boundaries<
     }) {
         return None;
     }
+    if has_follow {
+        if result.route != Route::RequireEffectiveFirst {
+            return None;
+        }
+        result.route = Route::RequireEffectiveFirstFollow;
+    }
     Some(result)
+}
+
+fn sole_current_freeze_follow(cut: &Timeline) -> bool {
+    let [clip] = cut.base.clips.as_slice() else {
+        return false;
+    };
+    let [stroke] = cut.temporal_strokes_for(clip.id) else {
+        return false;
+    };
+    if cut.temporal_strokes.len() != 1
+        || cut.temporal_follows.len() != 1
+        || clip.blur_frames != 0
+        || !cut.color_grades.is_empty()
+        || !cut.captions.is_empty()
+        || !(stroke.strength > 0.0 && matches!(stroke.mode, TemporalMode::Freeze { .. }))
+    {
+        return false;
+    }
+    cut.temporal_follows.get(&clip.id).is_some_and(|group| {
+        group.len() == 1
+            && group.get(&stroke.id).is_some_and(|follow| {
+                follow.strength > 0.0 && follow.matches_timeline(cut, clip.id, stroke.id)
+            })
+    })
 }
 
 #[cfg(test)]
@@ -314,6 +355,7 @@ mod tests {
             spans,
             total_frames: spans.last().unwrap().1,
             uses_project_proxies: false,
+            follow_schedule_ready: false,
         }
     }
 
@@ -583,5 +625,241 @@ mod tests {
         cut.impact_pulses[0].peak_sample = 250_000;
         assert!(boundaries(&cut, request(&cut, &spans)).is_some());
         assert!(check_cancel(&AtomicBool::new(true)).is_err());
+    }
+
+    fn followed_fixture(
+        fps: u32,
+        trim: (u64, u64),
+        mode: TemporalMode,
+    ) -> Result<(Timeline, [(u64, u64); 1])> {
+        use crate::{
+            motion_dna::{
+                MotionProfile, MotionQuality, MotionSample, MotionSimilarity, MotionSourceClock,
+                SimilaritySample,
+            },
+            temporal_follow::{request_for, TemporalFollow},
+        };
+        let mut cut = Timeline::default();
+        cut.base.width = 320;
+        cut.base.height = 180;
+        cut.base.fps = fps;
+        let id = cut.append_video(Media {
+            path: std::env::temp_dir().join("unopened-follow-color-model.mp4"),
+            duration_ms: 2_000,
+            has_audio: true,
+        })?;
+        (cut.base.clips[0].in_ms, cut.base.clips[0].out_ms) = trim;
+        let brush = mark(21, 650, 1_250, mode);
+        cut.set_temporal_strokes(id, vec![brush])?;
+        let r = request_for(&cut, id, 21, 750)?;
+        let rows = (r.window_ms * 12).div_ceil(1_000);
+        let pts = (0..rows).map(|i| (i * 1_000) as i64).collect::<Vec<_>>();
+        let clock = MotionSourceClock::from_observed_pts(1, 12_000, &pts)?;
+        let samples = (0..pts.len())
+            .map(|i| MotionSample {
+                at_ms: clock.display_ms(i),
+                x: i as f32 * -0.01,
+                y: i as f32 * 0.006,
+                confidence: if i == 0 { 1.0 } else { 0.83 },
+                quality: if i == 0 {
+                    MotionQuality::Anchor
+                } else {
+                    MotionQuality::Measured
+                },
+            })
+            .collect::<Vec<_>>();
+        let follow = TemporalFollow {
+            clip_id: id,
+            stroke_id: 21,
+            trim_in_ms: r.clip.in_ms,
+            trim_out_ms: r.clip.out_ms,
+            stroke_start_ms: r.stroke.start_ms,
+            stroke_end_ms: r.stroke.end_ms,
+            mode: r.stroke.mode,
+            reference_ms: r.reference_ms,
+            seek_ms: r.seek_ms,
+            window_ms: r.window_ms,
+            fit_width: 320,
+            fit_height: 180,
+            profile: MotionProfile {
+                similarity: Some(MotionSimilarity {
+                    samples: vec![
+                        SimilaritySample {
+                            log2_zoom: 0.0,
+                            roll_deg: 0.0
+                        };
+                        samples.len()
+                    ],
+                    translation_enabled: true,
+                    zoom_enabled: false,
+                    roll_enabled: false,
+                    source_clock: Some(clock),
+                }),
+                samples,
+            },
+            // Nonempty modeled stamp only. The caller's ready flag stands
+            // for the previously verified schedule in this pure test.
+            source: serde_json::from_value(
+                serde_json::json!({"bytes":1, "fingerprint":vec![0u8;32]}),
+            )?,
+            strength: 0.65,
+        };
+        follow.validate()?;
+        cut.temporal_follows
+            .entry(id)
+            .or_default()
+            .insert(21, follow);
+        let frames = (trim.1 - trim.0) * u64::from(fps) / 1_000;
+        Ok((cut, [(0, frames)]))
+    }
+
+    fn followed_request<'a>(cut: &Timeline, spans: &'a [(u64, u64)]) -> Request<'a> {
+        Request {
+            follow_schedule_ready: true,
+            ..request(cut, spans)
+        }
+    }
+
+    #[test]
+    fn sole_followed_freeze_uses_only_the_new_lane_and_still_needs_physical_cfr() -> Result<()> {
+        for fps in [24, 60, 120] {
+            for trim in [(0, 2_000), (250, 1_750)] {
+                let (mut cut, spans) =
+                    followed_fixture(fps, trim, TemporalMode::Freeze { anchor_ms: 500 })?;
+                let joined = followed_request(&cut, &spans);
+                let result = boundaries(&cut, joined)
+                    .unwrap_or_else(|| panic!("expected exact {fps} fps trim {trim:?}"));
+                assert_eq!(result.route, Route::RequireEffectiveFirstFollow);
+                assert_eq!(result.source_raster, (320, 180));
+                let min_count = trim.1 * u64::from(fps) / 1_000;
+                assert!(!result.matches_frames(min_count - 1));
+                assert!(result.matches_frames(min_count));
+                if trim.0 == 0 {
+                    assert!(!result.matches_frames(min_count + 1));
+                }
+
+                // Strong pure shape plus positive Follow is not a stamp or
+                // a guarantee that actual physical schedule construction succeeded.
+                assert!(boundaries(&cut, request(&cut, &spans)).is_none());
+                cut.temporal_follows.clear();
+                assert_eq!(
+                    boundaries(&cut, followed_request(&cut, &spans))
+                        .unwrap()
+                        .route,
+                    Route::RequireEffectiveFirst
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stale_disabled_or_unsupported_follow_never_promotes_to_an_old_lane() -> Result<()> {
+        let (cut, spans) =
+            followed_fixture(24, (0, 2_000), TemporalMode::Freeze { anchor_ms: 500 })?;
+        let id = cut.base.clips[0].id;
+        let reject = |variant: &Timeline| {
+            assert!(boundaries(variant, followed_request(variant, &spans)).is_none())
+        };
+        for mut disabled in [cut.clone(), cut.clone(), cut.clone()]
+            .into_iter()
+            .enumerate()
+        {
+            let follow = disabled
+                .1
+                .temporal_follows
+                .get_mut(&id)
+                .unwrap()
+                .get_mut(&21)
+                .unwrap();
+            match disabled.0 {
+                0 => follow.strength = 0.0,
+                1 => follow.stroke_end_ms += 1,
+                _ => follow
+                    .profile
+                    .samples
+                    .iter_mut()
+                    .skip(1)
+                    .for_each(|row| row.confidence = 0.4),
+            }
+            reject(&disabled.1);
+        }
+        let mut unpainted = cut.clone();
+        unpainted.temporal_strokes.get_mut(&id).unwrap()[0].strength = 0.0;
+        reject(&unpainted);
+        let mut multiply = cut.clone();
+        multiply.temporal_strokes.get_mut(&id).unwrap().push(mark(
+            22,
+            750,
+            875,
+            TemporalMode::Freeze { anchor_ms: 500 },
+        ));
+        reject(&multiply);
+        multiply = cut.clone();
+        let other_follow = multiply.temporal_follows[&id][&21].clone();
+        multiply
+            .temporal_follows
+            .get_mut(&id)
+            .unwrap()
+            .insert(22, other_follow);
+        reject(&multiply);
+        multiply = cut.clone();
+        multiply
+            .temporal_follows
+            .insert(u64::MAX, Default::default());
+        reject(&multiply);
+        let mut shifted = spans;
+        shifted[0].0 = 1;
+        assert!(boundaries(&cut, followed_request(&cut, &shifted)).is_none());
+        let mut grade = cut.clone();
+        grade.color_grades.insert(
+            id,
+            crate::grade::ColorGrade {
+                brightness: 0.1,
+                ..Default::default()
+            },
+        );
+        reject(&grade);
+        assert!(boundaries(
+            &cut,
+            Request {
+                uses_project_proxies: true,
+                ..followed_request(&cut, &spans)
+            }
+        )
+        .is_none());
+        assert!(boundaries(
+            &cut,
+            Request {
+                original_draft_raster: Some((640, 360)),
+                ..followed_request(&cut, &spans)
+            }
+        )
+        .is_none());
+        assert!(boundaries(
+            &cut,
+            Request {
+                total_frames: spans[0].1 + 1,
+                ..followed_request(&cut, &spans)
+            }
+        )
+        .is_none());
+        let (delay, delay_spans) =
+            followed_fixture(24, (0, 2_000), TemporalMode::Delay { delay_ms: 125 })?;
+        assert!(boundaries(&delay, followed_request(&delay, &delay_spans)).is_none());
+        let (bad_rate, rate_spans) =
+            followed_fixture(30, (0, 2_000), TemporalMode::Freeze { anchor_ms: 500 })?;
+        assert!(boundaries(&bad_rate, followed_request(&bad_rate, &rate_spans)).is_none());
+        // A structurally valid Follow may use trims which are not exact
+        // at the requested physical rate. Here both edges are half-frames.
+        let (off_grid, off_grid_spans) =
+            followed_fixture(60, (125, 1_875), TemporalMode::Freeze { anchor_ms: 500 })?;
+        assert!(sole_current_freeze_follow(&off_grid));
+        assert!(boundaries(&off_grid, followed_request(&off_grid, &off_grid_spans)).is_none());
+        let mut multi_clip = cut.clone();
+        multi_clip.append_video(cut.base.clips[0].media.clone())?;
+        let two = [(0, 48), (48, 96)];
+        assert!(boundaries(&multi_clip, followed_request(&multi_clip, &two)).is_none());
+        Ok(())
     }
 }

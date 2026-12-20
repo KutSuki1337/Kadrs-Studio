@@ -2191,14 +2191,14 @@ struct TemporalSource<'a> {
     strokes: &'a [TemporalStroke],
     effects: BrushEffects,
     reverse: Option<&'a TemporalReverseWitness>,
-    inspect_freeze_alpha: bool,
+    inspect_freeze_color: Option<FreezeColorRoute>,
     spool_limit: u64,
 }
 
 struct TemporalSpool {
     name: String,
     bytes: u64,
-    effective_ordinary_freeze: bool,
+    proved_freeze_color_paint: bool,
 }
 
 fn prepare_temporal_source(
@@ -2216,7 +2216,7 @@ fn prepare_temporal_source(
         strokes,
         effects,
         reverse,
-        inspect_freeze_alpha,
+        inspect_freeze_color,
         spool_limit,
     } = source;
     if let Some(reverse) = reverse {
@@ -2415,7 +2415,15 @@ fn prepare_temporal_source(
     Ok(Some(TemporalSpool {
         name,
         bytes,
-        effective_ordinary_freeze: inspect_freeze_alpha && plan.has_effective_ordinary_freeze(),
+        proved_freeze_color_paint: match inspect_freeze_color {
+            Some(FreezeColorRoute::RequireEffectiveFirstFollow) => {
+                plan.has_effective_ordinary_freeze_follow()
+            }
+            Some(
+                FreezeColorRoute::DryFirstMatrixOnly | FreezeColorRoute::RequireEffectiveFirst,
+            ) => plan.has_effective_ordinary_freeze(),
+            None => false,
+        },
     }))
 }
 
@@ -3607,6 +3615,14 @@ fn render_timeline(
                 spans: &placements,
                 total_frames,
                 uses_project_proxies: proxies.is_some(),
+                // A stored binding is not evidence that the authoring
+                // source stamp or nonzero schedule actually resolved.
+                follow_schedule_ready: timeline.base.clips.first().is_some_and(|clip| {
+                    temporal_follow
+                        .schedules
+                        .get(&clip.id)
+                        .is_some_and(|schedules| schedules.len() == 1)
+                }),
             },
             cancel,
         )?
@@ -4124,7 +4140,12 @@ fn render_timeline(
             _ => None,
         };
         let original_streams = (video, audio);
-        if let Some(qualified) = &freeze_color {
+        if let Some(qualified) = freeze_color.as_ref().filter(|qualified| {
+            // Keep the established exact-stream error on the older routes.
+            // A mismatch merely disqualifies the new metadata-only candidate.
+            qualified.route != FreezeColorRoute::RequireEffectiveFirstFollow
+                || qualified.witness.streams() == original_streams
+        }) {
             ensure!(
                 qualified.witness.streams() == original_streams,
                 "Потоки Program и проверенного исходника Temporal Freeze не совпадают"
@@ -4453,7 +4474,18 @@ fn render_timeline(
             .remove(&clip.id)
             .unwrap_or_default();
         temporal_follow.check_clip(clip.id, cancel)?;
-        if let Some(qualified) = &freeze_color {
+        let clip_freeze_color = freeze_color.as_ref().filter(|qualified| {
+            // The new route may authorize only the authenticated selected
+            // original, not a proxy, normalized replacement or another track.
+            qualified.route != FreezeColorRoute::RequireEffectiveFirstFollow
+                || (i == 0
+                    && reverse.is_none()
+                    && current_video.path.as_os_str() == clip.media.path.as_os_str()
+                    && video == original_streams.0
+                    && original_streams == qualified.witness.streams()
+                    && follow.len() == 1)
+        });
+        if let Some(qualified) = clip_freeze_color {
             check_cancel(cancel)?;
             ensure!(
                 reverse.is_none()
@@ -4469,17 +4501,20 @@ fn render_timeline(
             );
             qualified.witness.revalidate_media(&clip.media)?;
         }
-        let inspect_freeze_alpha = !freeze_color_activated
-            && freeze_color
-                .as_ref()
-                .is_some_and(|qualified| match qualified.route {
-                    FreezeColorRoute::DryFirstMatrixOnly => i > 0,
-                    FreezeColorRoute::RequireEffectiveFirst => i == 0,
-                });
+        let inspect_freeze_color = clip_freeze_color
+            .filter(|qualified| {
+                !freeze_color_activated
+                    && match qualified.route {
+                        FreezeColorRoute::DryFirstMatrixOnly => i > 0,
+                        FreezeColorRoute::RequireEffectiveFirst
+                        | FreezeColorRoute::RequireEffectiveFirstFollow => i == 0,
+                    }
+            })
+            .map(|qualified| qualified.route);
         if let Some(TemporalSpool {
             name,
             bytes,
-            effective_ordinary_freeze,
+            proved_freeze_color_paint,
         }) = prepare_temporal_source(
             tools,
             &timeline.base,
@@ -4490,7 +4525,7 @@ fn render_timeline(
                 normalized: &current_video,
                 strokes: &temporal,
                 reverse,
-                inspect_freeze_alpha,
+                inspect_freeze_color,
                 effects: BrushEffects {
                     program_start: span.start,
                     follows: follow,
@@ -4520,13 +4555,12 @@ fn render_timeline(
             )
         })? {
             temporal_follow.check_clip(clip.id, cancel)?;
-            if let Some(qualified) = &freeze_color {
+            if let Some(qualified) = clip_freeze_color {
                 check_cancel(cancel)?;
                 qualified.witness.revalidate_media(&clip.media)?;
-                // Only an eligible, successfully staged, actually effective
-                // spool may restore metadata. A later stroke cannot promote
-                // a leading no-op to either color route.
-                freeze_color_activated |= inspect_freeze_alpha && effective_ordinary_freeze;
+                // Only the corresponding eligible and actually painted spool
+                // can authorize this metadata route after successful staging.
+                freeze_color_activated |= proved_freeze_color_paint;
             }
             temporal_spool_bytes += bytes;
             prepared += length;
@@ -5196,7 +5230,7 @@ fn render_timeline(
         // Metadata only: the final pixel sampling and clock are already set.
         let labels = match qualified.route {
             FreezeColorRoute::DryFirstMatrixOnly => "setparams=colorspace=bt709",
-            FreezeColorRoute::RequireEffectiveFirst => {
+            FreezeColorRoute::RequireEffectiveFirst | FreezeColorRoute::RequireEffectiveFirstFollow => {
                 "setparams=range=limited:colorspace=bt709:color_primaries=bt709:color_trc=bt709,setsar=1"
             }
         };

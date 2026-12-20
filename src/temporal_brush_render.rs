@@ -87,6 +87,60 @@ impl BrushRenderPlan {
         })
     }
 
+    /// Metadata eligibility for the separate first-active Freeze + Follow route.
+    /// Observe only the installed schedule and original rasterized alpha. For
+    /// at least one translated non-donor recipient, conservatively require the
+    /// entire reference rectangle to fit at both painter positions. No pixels
+    /// or other plan state change, and an eligible donor may still have the
+    /// same pixel values as the recipient.
+    pub(crate) fn has_effective_ordinary_freeze_follow(&self) -> bool {
+        let [stroke] = self.strokes.as_slice() else {
+            return false;
+        };
+        let (Donor::Freeze(donor), Some(schedule), None) =
+            (stroke.donor, &stroke.follow, &stroke.impact)
+        else {
+            return false;
+        };
+        if stroke.first >= stroke.end
+            || stroke.end > self.frames
+            || donor >= self.frames
+            || self.anchors.as_slice() != [donor]
+            || self.delay_capacity != 0
+            || schedule.first != stroke.first
+            || schedule.placements.len() as u64 != stroke.end - stroke.first
+        {
+            return false;
+        }
+        let rect = stroke.rect;
+        if rect.x0 >= rect.x1
+            || rect.y0 >= rect.y1
+            || rect.x1 > self.width
+            || rect.y1 > self.height
+            || rect.width().checked_mul(rect.y1 - rect.y0) != Some(stroke.alpha.len())
+        {
+            return false;
+        }
+        let axis_fits = |first: usize, end: usize, cap: usize, shift: i32| {
+            let shift = shift as isize;
+            first.checked_add_signed(shift).is_some()
+                && end
+                    .checked_add_signed(shift)
+                    .is_some_and(|last| last <= cap)
+        };
+        (stroke.first..stroke.end)
+            .zip(&schedule.placements)
+            .any(|(recipient, place)| {
+                recipient != donor
+                    && (place.current != [0; 2] || place.donor != [0; 2])
+                    && [place.current, place.donor].into_iter().all(|[x, y]| {
+                        axis_fits(rect.x0, rect.x1, self.width, x)
+                            && axis_fits(rect.y0, rect.y1, self.height, y)
+                    })
+            })
+            && stroke.alpha.iter().any(|&alpha| alpha != 0)
+    }
+
     fn anchor_kind(&self) -> &'static str {
         for stroke in &self.strokes {
             match stroke.donor {
@@ -2100,6 +2154,164 @@ mod tests {
             let realized = plan(32, 18, 24, 6, &[reference], &stop).unwrap().unwrap();
             assert_eq!(realized.has_effective_ordinary_freeze(), expected);
         }
+    }
+
+    #[test]
+    fn freeze_follow_metadata_requires_non_donor_translation_supported_on_both_sides() -> Result<()>
+    {
+        let stop = AtomicBool::new(false);
+        let mark = stroke(
+            1,
+            0,
+            100,
+            TemporalMode::Freeze { anchor_ms: 0 },
+            point(8, 8, 32, 18),
+        );
+        let place = |current, donor| Placement { current, donor };
+        let unmoved = place([0, 0], [0, 0]);
+        let moved = place([2, -1], [-2, 1]);
+        let build = |reference: &TemporalStroke, placements| {
+            plan_with_effects(
+                32,
+                18,
+                24,
+                6,
+                std::slice::from_ref(reference),
+                BrushEffects {
+                    follows: BTreeMap::from([(
+                        1,
+                        FollowSchedule {
+                            first: 0,
+                            placements,
+                        },
+                    )]),
+                    ..Default::default()
+                },
+                &stop,
+            )
+        };
+
+        // One valid recipient suffices; the self frame and the last
+        // recipient need not independently qualify.
+        let offscreen = place([32, 0], [0, 0]);
+        let positive =
+            build(&mark, vec![unmoved, moved, offscreen])?.context("missing Freeze Follow plan")?;
+        assert!(positive.has_effective_ordinary_freeze_follow());
+        assert!(!positive.has_effective_ordinary_freeze());
+        for shift in [
+            place([1, 0], [0, 0]),
+            place([0, 0], [-1, 0]),
+            place([0, 1], [0, 1]),
+        ] {
+            assert!(build(&mark, vec![unmoved, shift, unmoved])?
+                .unwrap()
+                .has_effective_ordinary_freeze_follow());
+        }
+        for (case, on_self, on_recipient) in [
+            ("zero schedule", unmoved, unmoved),
+            ("only the donor translates", moved, unmoved),
+            ("recipient X outside", unmoved, offscreen),
+            ("donor X outside", unmoved, place([0, 0], [i32::MIN, 0])),
+            ("recipient Y outside", unmoved, place([0, -18], [0, 0])),
+            ("donor Y outside", unmoved, place([0, 0], [0, 18])),
+            (
+                "incomplete donor footprint",
+                unmoved,
+                place([2, -1], [-6, 0]),
+            ),
+        ] {
+            let realized = build(&mark, vec![on_self, on_recipient, on_recipient])?.unwrap();
+            assert!(!realized.has_effective_ordinary_freeze_follow(), "{case}");
+        }
+
+        // Exercise the same positive production painter: opaque donor
+        // center comes from (6,9), not the destination coordinate (10,7).
+        let mut donor = flat(200, 32, 18);
+        for (plane, code) in [170, 182, 194].into_iter().enumerate() {
+            donor[plane * 32 * 18 + 9 * 32 + 6] = code;
+        }
+        let original = flat(30, 32, 18);
+        let mut output = vec![0; original.len()];
+        let mut kernel = Kernel::new(&positive, 1, vec![(0, donor.into_boxed_slice())])?;
+        kernel.frame(1, &original, &mut output, &stop)?;
+        assert_eq!(sample(&output, 32, 18, 10, 7), [170, 182, 194]);
+        assert_eq!(sample(&output, 32, 18, 0, 0), [30, 42, 54]);
+        Ok(())
+    }
+
+    #[test]
+    fn freeze_follow_metadata_refuses_loss_of_raster_plan_or_ordinary_exclusivity() -> Result<()> {
+        use crate::impact::{ImpactPreset, ImpactPulse};
+        use crate::temporal_impact::TemporalImpactBinding;
+
+        let stop = AtomicBool::new(false);
+        let mark = stroke(
+            1,
+            0,
+            100,
+            TemporalMode::Freeze { anchor_ms: 0 },
+            point(8, 8, 32, 18),
+        );
+        let supported = Placement {
+            current: [1, 1],
+            donor: [0, 0],
+        };
+        let follow = |first, count| BrushEffects {
+            follows: BTreeMap::from([(
+                1,
+                FollowSchedule {
+                    first,
+                    placements: vec![supported; count],
+                },
+            )]),
+            ..Default::default()
+        };
+        let build = |strokes: &[TemporalStroke], effects| {
+            plan_with_effects(32, 18, 24, 6, strokes, effects, &stop)
+        };
+        let one = std::slice::from_ref(&mark);
+        for fallback in [BrushEffects::default(), follow(1, 3), follow(0, 2)] {
+            let rendered = build(one, fallback)?.unwrap();
+            assert!(rendered.has_effective_ordinary_freeze());
+            assert!(!rendered.has_effective_ordinary_freeze_follow());
+        }
+
+        let mut zero_alpha = mark.clone();
+        zero_alpha.strength = 0.0001;
+        assert!(!build(&[zero_alpha], follow(0, 3))?
+            .unwrap()
+            .has_effective_ordinary_freeze_follow());
+        let mut only_self = mark.clone();
+        only_self.end_ms = 30;
+        assert!(!build(&[only_self], follow(0, 1))?
+            .unwrap()
+            .has_effective_ordinary_freeze_follow());
+        let mut delay = mark.clone();
+        delay.mode = TemporalMode::Delay { delay_ms: 1 };
+        assert!(!build(&[delay], follow(0, 3))?
+            .unwrap()
+            .has_effective_ordinary_freeze_follow());
+
+        let mut another = mark.clone();
+        another.id = 2;
+        assert!(!build(&[mark.clone(), another], follow(0, 3))?
+            .unwrap()
+            .has_effective_ordinary_freeze_follow());
+        let pulse = ImpactPulse::from_preset(8, 4000, ImpactPreset::default())?;
+        let impact = ResolvedTemporalImpact::new(
+            pulse,
+            TemporalImpactBinding {
+                pulse_id: 8,
+                amount_permille: 500,
+            },
+            48_000,
+        )?;
+        let mut modulated = follow(0, 3);
+        modulated.impacts.insert(1, impact);
+        assert!(!build(one, modulated)?
+            .unwrap()
+            .has_effective_ordinary_freeze_follow());
+        Ok(())
     }
 
     #[test]
