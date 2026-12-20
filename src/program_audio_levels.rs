@@ -887,3 +887,96 @@ mod tests {
         assert!(before.revalidate(&path).is_err());
     }
 }
+
+/// Retain only the exact post-AAC interval used for a saved-branch review.
+/// The established Program meter checks the same selected stream, clock,
+/// finite samples and exact count before either levels or PCM can escape.
+pub(crate) fn capture_branch_program_audio(
+    tools: &MediaTools,
+    media: &Media,
+    clock: ProgramClock,
+    range: AudioFrameRange,
+    cancel: &AtomicBool,
+) -> Result<(AudioLevels, Vec<[f32; 2]>)> {
+    ensure!(
+        !cancel.load(Ordering::Relaxed),
+        "Сравнение звука A/B отменено"
+    );
+    range.validate_for(clock)?;
+    let (levels, pairs) =
+        measure_exact(tools, media, clock, range, cancel, BranchPcm::new(range)?)?;
+    ensure!(
+        levels.range == range && pairs.len() as u64 == range.sample_count(),
+        "Звук A/B не совпал с точным интервалом Program"
+    );
+    Ok((levels, pairs))
+}
+
+pub(crate) const MIN_BRANCH_AUDIO_PAIRS: u64 = AUDIO_SAMPLE_RATE / 4;
+pub(crate) const MAX_BRANCH_AUDIO_PAIRS: u64 = 3 * AUDIO_SAMPLE_RATE;
+
+struct BranchPcm {
+    pairs: Vec<[f32; 2]>,
+}
+
+impl BranchPcm {
+    fn new(range: AudioFrameRange) -> Result<Self> {
+        let count = range.sample_count();
+        ensure!(
+            (MIN_BRANCH_AUDIO_PAIRS..=MAX_BRANCH_AUDIO_PAIRS).contains(&count),
+            "Для звука A/B нужен интервал от 0,25 до 3 секунд"
+        );
+        let mut pairs = Vec::new();
+        pairs.try_reserve_exact(usize::try_from(count)?)?;
+        Ok(Self { pairs })
+    }
+}
+
+impl Observation for BranchPcm {
+    type Output = Vec<[f32; 2]>;
+
+    fn push_stereo(&mut self, l: f32, r: f32) {
+        // scan_pcm_observed admits only finite pairs and checks the total
+        // against the pre-reserved exact count before pushing any block.
+        self.pairs.push([l, r]);
+    }
+
+    fn finish(self) -> Self::Output {
+        self.pairs
+    }
+}
+
+#[cfg(test)]
+mod branch_capture_tests {
+    use super::*;
+
+    #[test]
+    fn retains_the_same_finite_bits_as_the_existing_meter_only_within_the_branch_budget(
+    ) -> Result<()> {
+        let clock = ProgramClock::new(120, 400)?;
+        let selected = |frames: u64| AudioFrameRange::new(clock, 17, 17 + frames);
+        assert!(BranchPcm::new(selected(29)?).is_err());
+        let range = selected(30)?;
+        let capture = BranchPcm::new(range)?;
+        assert!(BranchPcm::new(selected(360)?).is_ok());
+        assert!(BranchPcm::new(selected(361)?).is_err());
+
+        let mut raw = Vec::new();
+        for n in 0..range.sample_count() {
+            raw.extend_from_slice(&((n % 23) as f32 * -0.07).to_le_bytes());
+            raw.extend_from_slice(&(if n % 17 == 0 { 1.25_f32 } else { -0.0 }).to_le_bytes());
+        }
+        let baseline = scan_pcm(raw.as_slice(), range)?;
+        let (levels, pairs) = scan_pcm_observed(raw.as_slice(), range, capture, None)?;
+        assert_eq!(levels, baseline);
+        assert_eq!(pairs.len() as u64, range.sample_count());
+        for (pair, bytes) in pairs.iter().zip(raw.chunks_exact(8)) {
+            assert_eq!(pair[0].to_le_bytes().as_slice(), &bytes[..4]);
+            assert_eq!(pair[1].to_le_bytes().as_slice(), &bytes[4..]);
+        }
+        assert!(scan_pcm_observed(&raw[8..], range, BranchPcm::new(range)?, None).is_err());
+        raw[..4].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(scan_pcm_observed(raw.as_slice(), range, BranchPcm::new(range)?, None).is_err());
+        Ok(())
+    }
+}

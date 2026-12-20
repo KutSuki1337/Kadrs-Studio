@@ -19,6 +19,108 @@ const AUDIO_STALL_LIMIT: Duration = Duration::from_millis(1100);
 const CLOCK_STEP: Duration = Duration::from_millis(8);
 const MAX_FRAME_LATENESS_MS: u64 = 160;
 
+/// Completion of an explicit, isolated saved-revision audition. A
+/// completed FFplay clock is not evidence that a physical speaker was heard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BranchAudition {
+    Completed,
+    Cancelled,
+}
+
+const BRANCH_AUDITION_MIN_PAIRS: u64 = 12_000;
+const BRANCH_AUDITION_MAX_PAIRS: u64 = 144_000;
+const BRANCH_AUDITION_RECHECK: Duration = Duration::from_millis(100);
+/// Drain padding for the private WAV transport only, excluded from the
+/// selected PCM and all measurements. A sink may not consume its last
+/// queued block when FFplay auto-exits at the WAV boundary.
+pub(crate) const BRANCH_AUDITION_TAIL_PAIRS: u64 = 9_600;
+
+fn branch_audition_duration_ms(pairs: u64) -> Result<u64> {
+    ensure!(
+        (BRANCH_AUDITION_MIN_PAIRS..=BRANCH_AUDITION_MAX_PAIRS).contains(&pairs),
+        "Диапазон прослушивания должен занимать от 0,25 до 3 секунд"
+    );
+    Ok((pairs * 1000).div_ceil(48_000))
+}
+
+/// Play the short private WAV prepared for this single eligible saved side.
+/// Never borrow the editor player, seek a branch source, or fall back to a
+/// silent wall clock. The supplied identity guard is checked before, during
+/// and after audio; every non-completed exit reaps the owned process.
+pub(crate) fn play_branch_audition(
+    ffplay: &Path,
+    wav: &Path,
+    pairs: u64,
+    cancel: &AtomicBool,
+    mut revalidate: impl FnMut() -> Result<()>,
+) -> Result<BranchAudition> {
+    let duration_ms = branch_audition_duration_ms(pairs)?;
+    if cancel.load(Ordering::Acquire) {
+        return Ok(BranchAudition::Cancelled);
+    }
+    revalidate()?;
+    if cancel.load(Ordering::Acquire) {
+        return Ok(BranchAudition::Cancelled);
+    }
+    let mut audio = AudioProcess::start_with_format(ffplay, wav, 0, "wav")?;
+    let drain_ms = BRANCH_AUDITION_TAIL_PAIRS * 1000 / 48_000;
+    let limit = audio.launched_at + Duration::from_millis(duration_ms + drain_ms + 3000);
+    let mut next_recheck = audio.launched_at + BRANCH_AUDITION_RECHECK;
+
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(BranchAudition::Cancelled);
+        }
+        let now = Instant::now();
+        if now >= next_recheck {
+            revalidate()?;
+            next_recheck = now + BRANCH_AUDITION_RECHECK;
+        }
+        if let Some(status) = audio
+            .child
+            .try_wait()
+            .context("Не удалось проверить FFplay")?
+        {
+            // The owned process has exited. Let its bounded status reader
+            // consume the last audio clock records before judging playback.
+            audio.join_reader();
+            if cancel.load(Ordering::Acquire) {
+                return Ok(BranchAudition::Cancelled);
+            }
+            revalidate()?;
+            if cancel.load(Ordering::Acquire) {
+                return Ok(BranchAudition::Cancelled);
+            }
+            let progress = audio.observed_progress();
+            let reached = progress.sample.map_or(0, |sample| sample.ms);
+            ensure!(
+                status.success() && reached >= duration_ms,
+                "FFplay не подтвердил прослушивание: {}",
+                progress
+                    .diagnostic
+                    .as_deref()
+                    .unwrap_or("нет звуковых часов устройства")
+            );
+            return Ok(BranchAudition::Completed);
+        }
+        let progress = audio.observed_progress();
+        let stalled = if let Some(sample) = progress.sample {
+            now.saturating_duration_since(sample.observed_at) > AUDIO_STALL_LIMIT
+        } else {
+            now.duration_since(audio.launched_at) > AUDIO_START_LIMIT
+        };
+        ensure!(
+            !stalled && now < limit,
+            "FFplay не подтвердил прослушивание: {}",
+            progress
+                .diagnostic
+                .as_deref()
+                .unwrap_or("истёк срок ожидания звуковых часов устройства")
+        );
+        thread::sleep(CLOCK_STEP);
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct PlaybackReport {
     pub audio_synchronized: bool,
@@ -215,6 +317,15 @@ struct AudioProcess {
 
 impl AudioProcess {
     fn start(ffplay: &Path, path: &Path, start_ms: u64) -> Result<Self> {
+        Self::start_with_format(ffplay, path, start_ms, AUDIO_INPUT_FORMATS)
+    }
+
+    fn start_with_format(
+        ffplay: &Path,
+        path: &Path,
+        start_ms: u64,
+        formats: &'static str,
+    ) -> Result<Self> {
         let seek = format!("{}.{:03}", start_ms / 1000, start_ms % 1000);
         let child = command(ffplay)
             .args([
@@ -231,7 +342,7 @@ impl AudioProcess {
                 "-protocol_whitelist",
                 "file",
                 "-format_whitelist",
-                AUDIO_INPUT_FORMATS,
+                formats,
                 "-ss",
                 &seek,
                 "-i",
@@ -265,15 +376,26 @@ impl AudioProcess {
         );
         Ok(handle)
     }
+
+    fn observed_progress(&self) -> AudioProgress {
+        self.progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn join_reader(&mut self) {
+        if let Some(reader) = self.log_reader.take() {
+            let _ = reader.join();
+        }
+    }
 }
 
 impl Drop for AudioProcess {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        if let Some(reader) = self.log_reader.take() {
-            let _ = reader.join();
-        }
+        self.join_reader();
     }
 }
 
@@ -336,6 +458,61 @@ fn parse_audio_clock(record: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_branch_audition_is_exactly_bounded_before_launch() {
+        assert!(branch_audition_duration_ms(11_999).is_err());
+        assert_eq!(branch_audition_duration_ms(12_000).unwrap(), 250);
+        assert_eq!(branch_audition_duration_ms(12_400).unwrap(), 259);
+        assert_eq!(branch_audition_duration_ms(144_000).unwrap(), 3000);
+        assert!(branch_audition_duration_ms(144_001).is_err());
+        assert!(branch_audition_duration_ms(u64::MAX).is_err());
+    }
+
+    #[test]
+    fn a_cancelled_saved_branch_audition_does_not_open_an_output_device() {
+        let missing = Path::new("not an installed FFplay");
+        let cancelled = AtomicBool::new(true);
+        assert_eq!(
+            play_branch_audition(missing, missing, 48_000, &cancelled, || {
+                panic!("cancelled requests never fetch an identity")
+            })
+            .unwrap(),
+            BranchAudition::Cancelled
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn child_exit_without_observed_audio_clock_is_not_a_completed_audition() -> Result<()> {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let temp = tempfile::tempdir()?;
+        let fake = temp.path().join("mock-ffplay");
+        fs::write(
+            &fake,
+            b"#!/bin/sh\nprintf '%s\\n' 'No mock device' >&2\nexit 0\n",
+        )?;
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
+        let never = AtomicBool::new(false);
+        let mut witness = 0;
+        let result = play_branch_audition(&fake, &fake, 48_000, &never, || {
+            witness += 1;
+            Ok(())
+        });
+        assert!(format!("{:#}", result.unwrap_err()).contains("No mock device"));
+        assert!(witness >= 2);
+        // This subprocess test is deliberately not audio output proof.
+        fs::write(
+            &fake,
+            b"#!/bin/sh\nprintf '%s\\r' '1.125 M-A: 0.000 fd=0' >&2\n",
+        )?;
+        assert_eq!(
+            play_branch_audition(&fake, &fake, 48_000, &never, || Ok(()))?,
+            BranchAudition::Completed,
+        );
+        Ok(())
+    }
 
     #[test]
     fn only_accepts_ffplay_master_audio_records() {

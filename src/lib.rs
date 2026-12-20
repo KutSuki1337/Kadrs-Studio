@@ -18,6 +18,8 @@ pub mod autocut;
 pub mod autocut_grid;
 pub mod autocut_render;
 pub mod branches;
+pub mod branches_audio;
+mod branches_audio_scope;
 pub mod branches_compare;
 pub mod branches_echo_end;
 pub mod branches_echo_end_source;

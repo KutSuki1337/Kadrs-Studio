@@ -477,6 +477,20 @@ impl MediaTools {
         Ok((probe.video, probe.audio))
     }
 
+    /// Same cached absolute choice as the stock compositor, but the
+    /// read-only branch review can cancel a cold ffprobe miss.
+    pub(crate) fn stream_indices_cancelable(
+        &self,
+        path: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<(u32, Option<u32>)> {
+        ensure!(!cancel.load(Ordering::Acquire), "Stream selection cancelled");
+        let (path, metadata) = local_file(path)?;
+        let probe = self.probe_local_cancelable(&path, &metadata, true, Some(cancel), None)?;
+        ensure!(!cancel.load(Ordering::Acquire), "Stream selection cancelled");
+        Ok((probe.video, probe.audio))
+    }
+
     /// The alpha-only color boundary requires zscale/libzimg on supported
     /// FFmpeg builds. Absence is an explicit Matte-only failure, never a
     /// silent fallback that could recolor the rest of the programme.

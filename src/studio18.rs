@@ -23,6 +23,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "studio_branches_visual.rs"]
 mod visual_ui;
+#[path = "studio_branch_audio.rs"]
+mod audio_ui;
 
 const MODAL: &str = "kadrs.selective-merge.v18";
 
@@ -51,6 +53,7 @@ enum MergeMode {
     EchoEnd,
     ImpactX,
     VisualFrame,
+    Audio,
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -107,6 +110,7 @@ pub(super) struct BranchMergeUi {
     x_parent: Option<RevisionId>,
     x_name: String,
     visual: visual_ui::VisualUi,
+    audio: audio_ui::AudioUi,
     selected: BTreeSet<usize>,
     decisions: BTreeMap<usize, MergeChoice>,
     confirm: bool,
@@ -121,6 +125,7 @@ impl BranchMergeUi {
 
     fn clear_review(&mut self) {
         self.visual.retire();
+        self.audio.retire();
         self.review = None;
         self.native_review = None;
         self.native_choice = None;
@@ -169,7 +174,7 @@ impl BranchMergeUi {
 
     fn can_commit(&self) -> bool {
         match self.mode {
-            MergeMode::VisualFrame => false,
+            MergeMode::VisualFrame | MergeMode::Audio => false,
             MergeMode::Legacy => !self.selection().is_empty(),
             MergeMode::Siblings => self.sibling_selection().0.ready(),
             MergeMode::NativeSlip => self.native_review.is_some() && self.native_choice.is_some(),
@@ -399,6 +404,13 @@ enum Stage {
     XCommit,
     XSave,
     VisualFrame,
+    AudioPrepare,
+    AudioPlay,
+}
+impl Stage {
+    fn is_audio(self) -> bool {
+        matches!(self, Self::AudioPrepare | Self::AudioPlay)
+    }
 }
 struct Pending {
     stage: Stage,
@@ -407,6 +419,8 @@ struct Pending {
 }
 type MergeAndList = (Merged, Result<Vec<RevisionRow>>);
 enum Reply {
+    AudioPrepared(audio_ui::AudioStamp, Result<kadrs::branches_audio::BranchAudioReview>),
+    AudioPlayed(audio_ui::AudioStamp, kadrs::branches_audio::Side, Result<kadrs::player::BranchAudition>),
     VisualFrame(visual_ui::VisualStamp, Result<kadrs::branches_visual_frame::BranchVisualFrame>),
     Prepared(Arc<Stamp>, Result<PreparedMerge>),
     Committed(Arc<Stamp>, usize, Result<MergeAndList>),
@@ -455,6 +469,9 @@ enum Action {
     SaveXChild,
     RenderVisualFrame,
     HideVisualFrame,
+    PrepareAudio,
+    PlayAudio(kadrs::branches_audio::Side),
+    StopAudio,
 }
 fn row_enabled(based: bool, row: &MergeRow) -> bool {
     based
@@ -543,18 +560,22 @@ impl Studio {
                         | Stage::XCommit
                         | Stage::XSave
                         | Stage::VisualFrame
+                        | Stage::AudioPrepare
+                        | Stage::AudioPlay
                 )
             })
     }
 
     pub(super) fn branch_native_tick(&mut self, ctx: &egui::Context) {
         self.tick_branch_visual(ctx);
+        self.tick_branch_audio(ctx);
         let Some(stage) = self.branch_special_pending() else {
             return;
         };
         if matches!(
             stage,
             Stage::NativeRead | Stage::WeightRead | Stage::EchoRead | Stage::XRead | Stage::VisualFrame
+                | Stage::AudioPrepare | Stage::AudioPlay
         ) && (self.closing
             || self.exiting
             || self.pending.is_some()
@@ -626,8 +647,10 @@ impl Studio {
             .stroke(Stroke::new(1.0_f32, design::LINE))
             .corner_radius(6_u8)
             .inner_margin(16);
-        let was_visual = self.merge18.mode == MergeMode::VisualFrame;
+        let was_read_only = matches!(self.merge18.mode, MergeMode::VisualFrame | MergeMode::Audio);
         let visual_available = self.branch_visual_available();
+        let audio_available = self.branch_audio_available();
+        let audio_playable = self.tools.as_ref().is_ok_and(|tools| tools.ffplay().is_some());
         let response = egui::Modal::new(egui::Id::new(MODAL))
             .backdrop_color(C::from_black_alpha(155))
             .frame(frame)
@@ -642,6 +665,8 @@ impl Studio {
                     &echo_target,
                     &x_target,
                     visual_available,
+                    audio_available,
+                    audio_playable,
                 )
             });
         let close = response.should_close();
@@ -651,8 +676,8 @@ impl Studio {
             .as_ref()
             .is_some_and(|job| job.cancel.is_some());
         if let Some(action) = visual_ui::modal_action(
-            was_visual,
-            self.merge18.mode == MergeMode::VisualFrame,
+            was_read_only,
+            matches!(self.merge18.mode, MergeMode::VisualFrame | MergeMode::Audio),
             close,
             !self.branch_merge_busy() || cancelable,
             response.inner,
@@ -664,8 +689,25 @@ impl Studio {
 
     fn branch_merge_action(&mut self, ctx: &egui::Context, action: Action) {
         if self.branch_merge_busy() {
+            if matches!(action, Action::StopAudio) && self.merge18.mode == MergeMode::Audio {
+                self.branch_audio_stop();
+                return;
+            }
             if matches!(action, Action::CancelProof | Action::Close) {
                 self.branch_cancel_proof(matches!(action, Action::Close));
+            }
+            return;
+        }
+        if self.merge18.mode == MergeMode::Audio {
+            match action {
+                Action::PrepareAudio => self.start_branch_audio(ctx),
+                Action::PlayAudio(side) => self.start_branch_audition(ctx, side),
+                Action::StopAudio => self.branch_audio_stop(),
+                Action::Close => {
+                    self.merge18.open = false;
+                    self.merge18.clear_review();
+                }
+                _ => {} // Audio A/B never dispatches merge, restore, or save.
             }
             return;
         }
@@ -735,7 +777,10 @@ impl Studio {
             | Action::SaveEchoChild
             | Action::SaveXChild
             | Action::RenderVisualFrame
-            | Action::HideVisualFrame => {}
+            | Action::HideVisualFrame
+            | Action::PrepareAudio
+            | Action::PlayAudio(_)
+            | Action::StopAudio => {}
             Action::Reject => {
                 self.merge18.clear_review();
                 self.merge18.message(
@@ -790,7 +835,8 @@ impl Studio {
                     | MergeMode::WeightMode
                     | MergeMode::EchoEnd
                     | MergeMode::ImpactX
-                    | MergeMode::VisualFrame => return,
+                    | MergeMode::VisualFrame
+                    | MergeMode::Audio => return,
                 };
                 self.merge18.clear_review();
                 let stamp = Arc::new(Stamp {
@@ -844,7 +890,8 @@ impl Studio {
                     | MergeMode::WeightMode
                     | MergeMode::EchoEnd
                     | MergeMode::ImpactX
-                    | MergeMode::VisualFrame => return,
+                    | MergeMode::VisualFrame
+                    | MergeMode::Audio => return,
                 };
                 if !review
                     .stamp
@@ -886,15 +933,28 @@ impl Studio {
     {
         let lang = self.merge18.lang;
         let (tx, rx) = mpsc::channel();
-        let ctx = ctx.clone();
+        let wake = ctx.clone();
+        let audio = stage.is_audio();
+        debug_assert!(!audio || cancel.is_some());
         let launched = thread::Builder::new()
-            .name("kadrs-selective-merge".into())
+            .name(if audio { "kadrs-branch-audio" } else { "kadrs-selective-merge" }.into())
             .spawn(move || {
                 let _ = tx.send(job());
-                ctx.request_repaint();
+                // The audio slot is polled on the UI timer. Its tracked
+                // worker never calls into egui while an exceptional reset
+                // or final poll may be joining it on the UI thread.
+                if !audio {
+                    wake.request_repaint();
+                }
             });
         match launched {
-            Ok(_) => self.merge18.job = Some(Pending { stage, rx, cancel }),
+            Ok(join) => {
+                if audio {
+                    self.merge18.audio.attach_worker(join, cancel.as_ref().unwrap().clone());
+                    ctx.request_repaint_after(Duration::from_millis(40));
+                }
+                self.merge18.job = Some(Pending { stage, rx, cancel });
+            }
             Err(error) => self.merge18.message(
                 format!(
                     "{}: {error}",
@@ -1849,7 +1909,7 @@ impl Studio {
             // that hiding the modal can roll back that non-cancellable transaction.
             return;
         };
-        flag.store(true, Ordering::Relaxed);
+        flag.store(true, Ordering::Release);
         self.merge18.clear_review();
         if close {
             self.merge18.open = false;
@@ -2106,12 +2166,17 @@ impl Studio {
             return;
         };
         let lang = self.merge18.lang;
+        let stage = pending.stage;
         let reply = match pending.rx.try_recv() {
             Ok(reply) => reply,
             Err(mpsc::TryRecvError::Empty) => return,
             Err(mpsc::TryRecvError::Disconnected) => {
-                if matches!(pending.stage, Stage::VisualFrame) {
+                if matches!(stage, Stage::VisualFrame) {
                     self.merge18.visual.retire();
+                }
+                if stage.is_audio() {
+                    self.merge18.audio.finish_worker();
+                    self.merge18.audio.retire();
                 }
                 self.merge18.job = None;
                 self.merge18.message(
@@ -2128,11 +2193,19 @@ impl Studio {
             .cancel
             .as_ref()
             .is_some_and(|flag| flag.load(Ordering::Relaxed));
+        if stage.is_audio() {
+            self.merge18.audio.finish_worker();
+            ctx.request_repaint();
+        }
         self.merge18.job = None;
-        if canceled {
+        // A stopped audition may keep a valid ready pair. Its typed stop
+        // response must be reconciled; canceled prepares never publish.
+        if canceled && !matches!(stage, Stage::AudioPlay) {
             return;
         }
         match reply {
+            Reply::AudioPrepared(stamp, result) => self.finish_branch_audio(stamp, result),
+            Reply::AudioPlayed(stamp, side, result) => self.finish_branch_audition(stamp, side, result),
             Reply::VisualFrame(stamp, result) => self.finish_branch_visual(ctx, stamp, result),
             Reply::Prepared(stamp, result) => {
                 if !stamp.matches(self.file.as_deref(), self.rev, &self.cut) {
@@ -2338,9 +2411,12 @@ fn show_merge(
     echo_target: &Result<u64, String>,
     x_target: &Result<u64, String>,
     visual_available: bool,
+    audio_available: bool,
+    audio_playable: bool,
 ) -> Option<Action> {
     let mut action = None;
     let busy = state.job.is_some();
+    let audio_busy = state.job.as_ref().is_some_and(|job| job.stage.is_audio());
     ui.horizontal_wrapped(|ui| {
         ui.label(
             Rich::new("Timeline Branches")
@@ -2362,7 +2438,7 @@ fn show_merge(
     });
     let lang = state.lang;
     let old_mode = state.mode;
-    ui.add_enabled_ui(!busy && !state.confirm, |ui| {
+    ui.add_enabled_ui((!busy || audio_busy) && !state.confirm, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(
                 &mut state.mode,
@@ -2395,9 +2471,18 @@ fn show_merge(
                 MergeMode::VisualFrame,
                 lang.t("Кадр двух ревизий", "Frame from two revisions"),
             );
+            ui.selectable_value(&mut state.mode, MergeMode::Audio, lang.t("Звук A/B", "Audio A/B"));
         });
     });
     state.after_mode_choice(old_mode);
+    if state.mode == MergeMode::Audio {
+        return audio_ui::panel(ui, state, audio_available, audio_playable);
+    }
+    if audio_busy {
+        ui.spinner();
+        ui.weak(lang.t("Завершаем сравнение звука…", "Stopping audio comparison…"));
+        return ui.button(lang.t("Закрыть", "Close")).clicked().then_some(Action::Close);
+    }
     if state.mode == MergeMode::VisualFrame {
         return visual_ui::panel(ui, state, rows_h, visual_available);
     }
@@ -2528,7 +2613,9 @@ fn show_merge(
                 | Stage::XRead
                 | Stage::XCommit
                 | Stage::XSave
-                | Stage::VisualFrame => {
+                | Stage::VisualFrame
+                | Stage::AudioPrepare
+                | Stage::AudioPlay => {
                     unreachable!("Specialized reviews have a separate view")
                 }
             });
