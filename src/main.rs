@@ -3272,7 +3272,11 @@ impl Studio {
         mode: studio_three_point::Mode,
         compact_label: Option<std::sync::Arc<egui::Galley>>,
     ) {
-        let refusal = self.three_point_entry_refusal(media);
+        let refusal = if mode == studio_three_point::Mode::Align {
+            self.three_point_alignment_entry_refusal(media)
+        } else {
+            self.three_point_entry_refusal(media)
+        };
         let (label, hint) = match mode {
             studio_three_point::Mode::Overwrite => (
                 "Трёхточечная замена…",
@@ -3285,6 +3289,10 @@ impl Studio {
             studio_three_point::Mode::Angle => (
                 "Два ракурса A/B…",
                 "Выберите ракурс A на V1 и отдельный B в медиатеке. Сопоставьте показанные кадры вручную; звук A1 останется прежним.",
+            ),
+            studio_three_point::Mode::Align => (
+                "Настроить ракурс A/B…",
+                "Уточнить синхропару готовой нарезки A/B/A: изменятся только кадры внутри существующего окна B.",
             ),
         };
         let action = if in_menu {
@@ -3323,6 +3331,9 @@ impl Studio {
             self.three_point_media_button(ui, media, true, studio_three_point::Mode::Insert, None);
             if self.cut.native_v1.is_some() {
                 self.three_point_media_button(ui, media, true, studio_three_point::Mode::Angle, None);
+            }
+            if self.cut.native_v1.as_ref().is_some_and(|native| native.clips.len() == 3) {
+                self.three_point_media_button(ui, media, true, studio_three_point::Mode::Align, None);
             }
             ui.separator();
             if ui

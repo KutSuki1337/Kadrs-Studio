@@ -1,6 +1,7 @@
 //! Native V1 three-point edits. Independent Source pixels never participate in Program playback.
 use super::*;
 use kadrs::{
+    angle_alignment::{self, AlignPlan, AlignReview},
     media_source_witness::MediaSourceWitness,
     three_point::{OverwriteOutcome, OverwritePlan},
     three_point_insert::{InsertOutcome, InsertPlan},
@@ -155,14 +156,20 @@ pub(super) enum Mode {
     Overwrite,
     Insert,
     Angle,
+    Align,
 }
 
 impl Mode {
+    fn paired(self) -> bool {
+        matches!(self, Self::Angle | Self::Align)
+    }
+
     fn title(self) -> &'static str {
         match self {
             Self::Overwrite => "Источник · трёхточечная замена",
             Self::Insert => "Источник · трёхточечная вставка",
             Self::Angle => "Источник · два ракурса A/B",
+            Self::Align => "Источник · настройка ракурса A/B",
         }
     }
 
@@ -171,6 +178,7 @@ impl Mode {
             Self::Overwrite => "Проверить замену",
             Self::Insert => "Проверить вставку",
             Self::Angle => "Проверить два ракурса",
+            Self::Align => "Проверить настройку",
         }
     }
 
@@ -179,6 +187,7 @@ impl Mode {
             Self::Overwrite => "Применить замену",
             Self::Insert => "Применить вставку",
             Self::Angle => "Применить ракурс B",
+            Self::Align => "Применить настройку",
         }
     }
 
@@ -187,6 +196,7 @@ impl Mode {
             Self::Overwrite => "Замена недоступна",
             Self::Insert => "Вставка недоступна",
             Self::Angle => "Переключение ракурса недоступно",
+            Self::Align => "Настройка ракурса недоступна",
         }
     }
 
@@ -195,6 +205,7 @@ impl Mode {
             Self::Overwrite => "Замена не подготовлена",
             Self::Insert => "Вставка не подготовлена",
             Self::Angle => "Переключение ракурса не подготовлено",
+            Self::Align => "Настройка ракурса не подготовлена",
         }
     }
 
@@ -203,6 +214,7 @@ impl Mode {
             Self::Overwrite => "Зафиксируйте IN и OUT источника (OUT не входит в замену) и показанный кадр Program для IN.",
             Self::Insert => "Зафиксируйте IN и OUT источника и показанный кадр Program на стыке перед правым V1.",
             Self::Angle => "Зафиксируйте синхропару показанных кадров A и B, затем отдельно отметьте B IN и B OUT.",
+            Self::Align => "Выберите показанный кадр A вне окна B и показанный кадр исходника B. Фиксировать IN и OUT не нужно.",
         }
     }
 }
@@ -210,6 +222,7 @@ impl Mode {
 enum Plan {
     Overwrite(OverwritePlan),
     Insert(InsertPlan),
+    Align(AlignPlan),
 }
 
 impl Plan {
@@ -218,35 +231,55 @@ impl Plan {
         cut: &Timeline,
         point: &ProgramPoint,
         media: &Media,
-        (start, end): (u64, u64),
+        bounds: Option<(u64, u64)>,
         angle_source: Option<u64>,
     ) -> Result<Self> {
+        let required_bounds =
+            || bounds.context("Укажите обе точки источника: IN должен быть раньше OUT.");
+        let required_anchor = || angle_source.context("Сначала зафиксируйте синхропару A/B.");
         Ok(match mode {
-            Mode::Overwrite => Self::Overwrite(OverwritePlan::new(
-                cut,
-                point.target,
-                media,
-                start,
-                end,
-                point.frame,
-            )?),
-            Mode::Insert => Self::Insert(InsertPlan::new(
-                cut,
-                point.target,
-                media,
-                start,
-                end,
-                point.frame,
-            )?),
-            Mode::Angle => Self::Overwrite(OverwritePlan::new_angle(
-                cut,
-                point.target,
-                media,
-                point.frame,
-                angle_source.context("Сначала зафиксируйте синхропару A/B.")?,
-                start,
-                end,
-            )?),
+            Mode::Overwrite => {
+                let (start, end) = required_bounds()?;
+                Self::Overwrite(OverwritePlan::new(
+                    cut,
+                    point.target,
+                    media,
+                    start,
+                    end,
+                    point.frame,
+                )?)
+            }
+            Mode::Insert => {
+                let (start, end) = required_bounds()?;
+                Self::Insert(InsertPlan::new(
+                    cut,
+                    point.target,
+                    media,
+                    start,
+                    end,
+                    point.frame,
+                )?)
+            }
+            Mode::Angle => {
+                let (start, end) = required_bounds()?;
+                Self::Overwrite(OverwritePlan::new_angle(
+                    cut,
+                    point.target,
+                    media,
+                    point.frame,
+                    required_anchor()?,
+                    start,
+                    end,
+                )?)
+            }
+            Mode::Align => {
+                let plan = AlignPlan::new(cut, point.target, point.frame, required_anchor()?)?;
+                anyhow::ensure!(
+                    plan.b_media().path.as_os_str() == media.path.as_os_str(),
+                    "Откройте в Source оригинал выбранного клипа B."
+                );
+                Self::Align(plan)
+            }
         })
     }
 
@@ -287,6 +320,20 @@ impl Plan {
                 let proof = InsertProof::verify(tools, &plan, &source, cancel)?;
                 CheckedEdit::Insert { plan, proof }
             }
+            Self::Align(plan) => {
+                source.revalidate(plan.b_media())?;
+                anyhow::ensure!(
+                    plan.source_range().end <= source.frame_count()
+                        && plan.program_range().end <= point.clock.frames(),
+                    "Проверенный диапазон не совпадает с текущим источником B или Program."
+                );
+                let review = plan.verify(tools, cancel)?;
+                source.revalidate(plan.b_media())?;
+                CheckedEdit::Align {
+                    review: Box::new(review),
+                    source,
+                }
+            }
         })
     }
 }
@@ -301,12 +348,17 @@ enum CheckedEdit {
         plan: InsertPlan,
         proof: InsertProof,
     },
+    Align {
+        review: Box<AlignReview>,
+        source: Arc<SourceProof>,
+    },
 }
 
 enum Applied {
     Overwrite(OverwriteOutcome),
     Insert(InsertOutcome),
     Angle(OverwriteOutcome),
+    Align(u64),
 }
 
 impl CheckedEdit {
@@ -314,6 +366,15 @@ impl CheckedEdit {
         match self {
             Self::Overwrite { source, .. } => source,
             Self::Insert { proof, .. } => &proof.incoming,
+            Self::Align { source, .. } => source,
+        }
+    }
+
+    fn read_in(&self, tools: &MediaTools, cancel: &AtomicBool) -> Result<SourceStill> {
+        let ordinal = self.source_range().start;
+        match self {
+            Self::Align { review, .. } => review.read_frame(tools, ordinal, cancel),
+            _ => self.source().read_frame(tools, ordinal, cancel),
         }
     }
 
@@ -321,6 +382,7 @@ impl CheckedEdit {
         match self {
             Self::Overwrite { plan, .. } => plan.source_range(),
             Self::Insert { plan, .. } => plan.source_range(),
+            Self::Align { review, .. } => review.plan().source_range(),
         }
     }
 
@@ -328,6 +390,7 @@ impl CheckedEdit {
         match (self, fresh) {
             (Self::Overwrite { plan, .. }, Plan::Overwrite(fresh)) => plan == fresh,
             (Self::Insert { plan, .. }, Plan::Insert(fresh)) => plan == fresh,
+            (Self::Align { review, .. }, Plan::Align(fresh)) => review.plan() == fresh,
             _ => false,
         }
     }
@@ -346,6 +409,10 @@ impl CheckedEdit {
                 proof.incoming.revalidate(plan.incoming_media())?;
                 proof.left.revalidate(plan.left_media())?;
                 proof.right.revalidate(plan.right_media())?;
+            }
+            Self::Align { review, source } => {
+                source.revalidate(review.plan().b_media())?;
+                review.revalidate()?;
             }
         }
         Ok(())
@@ -367,6 +434,11 @@ impl CheckedEdit {
             }
             Self::Insert { plan, proof } => {
                 Applied::Insert(plan.apply(cut, &proof.incoming, &proof.left, &proof.right)?)
+            }
+            Self::Align { review, source } => {
+                source.revalidate(review.plan().b_media())?;
+                review.apply(cut)?;
+                Applied::Align(review.plan().target_id())
             }
         })
     }
@@ -399,6 +471,7 @@ struct View {
     checked: Option<Box<Checked>>,
     status: Option<(String, bool)>,
     resealed: Instant,
+    forget_rev: Option<u64>,
 }
 
 /// Marking a source point is only possible on a still that belongs to the selected ordinal;
@@ -437,6 +510,7 @@ impl View {
     }
 
     fn clear_program(&mut self) {
+        self.forget_rev = None;
         self.program = None;
         self.angle_sync = None;
         self.checked = None;
@@ -454,7 +528,7 @@ impl View {
 
     fn reset_source(&mut self) {
         self.invalidate_check();
-        if self.mode == Mode::Angle {
+        if self.mode.paired() {
             self.clear_program();
         }
         self.proof = None;
@@ -479,6 +553,9 @@ enum Action {
     AngleSync,
     Check,
     Apply,
+    AskForget,
+    ConfirmForget,
+    CancelForget,
     Stop,
     Close,
 }
@@ -503,6 +580,16 @@ impl Studio {
             return Some("Выберите отдельный локальный MP4/MOV из медиатеки.");
         }
         None
+    }
+
+    pub(super) fn three_point_alignment_entry_refusal(
+        &self,
+        media: &Media,
+    ) -> Option<&'static str> {
+        if align_middle(&self.cut, self.choice, media).is_none() {
+            return Some("Выберите средний клип B в нарезке A/B/A и его же оригинал в медиатеке.");
+        }
+        self.three_point_entry_refusal(media)
     }
 
     fn three_point_program(&self) -> Option<ProgramPoint> {
@@ -539,7 +626,7 @@ impl Studio {
 
     fn three_point_mode_allowed(&self, mode: Mode) -> bool {
         self.three_point_allowed()
-            && (mode != Mode::Angle
+            && (!mode.paired()
                 || (self.progress.is_none()
                     && self.export_cancel.is_none()
                     && !self.export13.is_open()
@@ -551,7 +638,12 @@ impl Studio {
     }
 
     pub(super) fn three_point_open(&mut self, media: Media, mode: Mode, ctx: &egui::Context) {
-        if let Some(reason) = self.three_point_entry_refusal(&media) {
+        let refusal = if mode == Mode::Align {
+            self.three_point_alignment_entry_refusal(&media)
+        } else {
+            self.three_point_entry_refusal(&media)
+        };
+        if let Some(reason) = refusal {
             self.err(reason);
             return;
         }
@@ -596,6 +688,7 @@ impl Studio {
             checked: None,
             status: None,
             resealed: Instant::now(),
+            forget_rev: None,
         });
         if !self.three_point_busy() {
             self.three_point_verify_source(ctx);
@@ -681,7 +774,7 @@ impl Studio {
                     view.invalidate_check();
                     view.program = None;
                     view.fail("Один из оригиналов на стыке изменился. Обновите просмотр Program и проверьте вставку заново.");
-                } else if view.mode == Mode::Angle
+                } else if view.mode.paired()
                     && view.angle_sync.as_ref().is_some_and(|sync| {
                         sync.target_original.revalidate().is_err()
                             || view
@@ -707,7 +800,11 @@ impl Studio {
         let Some(view) = self.three_point.view.as_ref() else {
             return;
         };
-        if !self.three_point_mode_allowed(view.mode) || !view.scope.matches(self) {
+        if !self.three_point_mode_allowed(view.mode)
+            || !view.scope.matches(self)
+            || (view.mode == Mode::Align
+                && align_middle(&self.cut, self.choice, &view.scope.media).is_none())
+        {
             self.three_point_close();
             return;
         }
@@ -721,16 +818,19 @@ impl Studio {
             .as_ref()
             .is_some_and(|worker| worker.kind == WorkKind::Check);
         if let Some(view) = self.three_point.view.as_mut() {
+            if view.forget_rev.is_some_and(|rev| rev != self.rev) {
+                view.forget_rev = None;
+            }
             if view
                 .program
                 .as_ref()
                 .is_some_and(|point| current.as_ref() != Some(point))
             {
                 view.clear_program();
-                let note = if view.mode == Mode::Angle {
-                    "Кадр Program, клип A или проект изменились. Заново зафиксируйте синхропару A/B."
-                } else {
-                    "Кадр Program, цель или проект изменились. Возьмите Program IN и проверьте снова."
+                let note = match view.mode {
+                    Mode::Angle => "Кадр Program, клип A или проект изменились. Заново зафиксируйте синхропару A/B.",
+                    Mode::Align => "Кадр Program или проект изменились. Заново зафиксируйте синхропару A/B.",
+                    _ => "Кадр Program, цель или проект изменились. Возьмите Program IN и проверьте снова.",
                 };
                 view.set_status(note);
                 if checking {
@@ -773,7 +873,7 @@ impl Studio {
                 }
             }
             (WorkKind::Check, Ok(Outcome::Checked(checked, still))) => {
-                if view.mode == Mode::Angle {
+                if view.mode.paired() {
                     let still_live = view.angle_sync.as_ref().is_some_and(|sync| {
                         sync.target_original.revalidate().is_ok()
                             && checked.edit.revalidate().is_ok()
@@ -908,7 +1008,7 @@ impl Studio {
         };
         if current.as_ref() != Some(&point) {
             view.clear_program();
-            view.fail(if view.mode == Mode::Angle {
+            view.fail(if view.mode.paired() {
                 "Текущий кадр Program A не совпадает. Заново зафиксируйте синхропару A/B."
             } else {
                 "Текущий кадр Program не совпадает. Снова возьмите Program IN."
@@ -916,10 +1016,11 @@ impl Studio {
             return;
         }
         let angle_sync = view.angle_sync.clone();
-        let Some(bounds) = view.marks.range(proof.frame_count()) else {
+        let bounds = view.marks.range(proof.frame_count());
+        if view.mode != Mode::Align && bounds.is_none() {
             view.fail("Укажите обе точки источника: IN должен быть раньше OUT.");
             return;
-        };
+        }
         view.invalidate_check();
         view.status = None;
         let plan = match Plan::build(
@@ -950,7 +1051,7 @@ impl Studio {
             // Exercise the same atomic model on a detached, exact candidate.
             edit.apply(&mut candidate)?;
             ensure_repair_fixed_point(&candidate)?;
-            let still = edit.source().read_frame(&tools, bounds.0, cancel)?;
+            let still = edit.read_in(&tools, cancel)?;
             edit.revalidate()?;
             if let Some(sync) = &angle_sync {
                 sync.target_original
@@ -976,10 +1077,11 @@ impl Studio {
         let Some(checked) = view.checked.take() else {
             return;
         };
-        let Some(bounds) = view.marks.range(checked.edit.source().frame_count()) else {
+        let bounds = view.marks.range(checked.edit.source().frame_count());
+        if view.mode != Mode::Align && bounds.is_none() {
             view.fail("Точки источника изменились. Проверьте диапазон снова.");
             return;
-        };
+        }
         let reconstructed = Plan::build(
             view.mode,
             &self.cut,
@@ -996,6 +1098,7 @@ impl Studio {
             view.fail("Проверка устарела. Проверьте точки и выполните проверку заново.");
             return;
         }
+        let rev_before = self.rev;
         let changed = self.mutate(|timeline| {
             let output = checked.edit.apply(timeline)?;
             // Ordinary Studio repair must not change anything beyond the verified candidate.
@@ -1023,6 +1126,15 @@ impl Studio {
                         outcome.left_id, outcome.replacement_id, outcome.right_id
                     ),
                 ),
+                Applied::Align(id) => (
+                    id,
+                    if self.rev == rev_before {
+                        "Эта синхропара и кадры B уже применены. Монтаж не изменён.".into()
+                    } else {
+                        "Ракурс B настроен. Окно Program и звук A1 не изменены. Отмена: Ctrl+Z."
+                            .into()
+                    },
+                ),
                 Applied::Insert(outcome) => (
                     outcome.inserted_id,
                     format!(
@@ -1040,7 +1152,16 @@ impl Studio {
     }
 
     fn three_point_capture_angle(&mut self) {
-        if !self.three_point_mode_allowed(Mode::Angle) || self.three_point_busy() {
+        let Some(mode) = self
+            .three_point
+            .view
+            .as_ref()
+            .map(|view| view.mode)
+            .filter(|mode| mode.paired())
+        else {
+            return;
+        };
+        if !self.three_point_mode_allowed(mode) || self.three_point_busy() {
             return;
         }
         let current = self.three_point_program();
@@ -1049,7 +1170,7 @@ impl Studio {
                 .three_point
                 .view
                 .as_ref()
-                .filter(|view| view.mode == Mode::Angle)
+                .filter(|view| view.mode == mode)
                 .context("Откройте режим двух ракурсов.")?;
             let point = current.context(
                 "Поставьте Program на паузу и дождитесь фактически показанного кадра A.",
@@ -1065,9 +1186,14 @@ impl Studio {
             proof
                 .revalidate(&view.scope.media)
                 .context("Оригинал B изменился; проверьте его заново.")?;
-            let target = angle_target(&self.cut, point.target, point.frame).context(
-                "Показанный кадр Program должен находиться внутри выбранного клипа A на Native V1.",
-            )?;
+            let target = if mode == Mode::Align {
+                angle_alignment::source_for_anchor(&self.cut, point.target, point.frame)
+                    .context("Оставьте B выбранным, но покажите в Program кадр из сохранившегося A вне окна B.")?
+            } else {
+                angle_target(&self.cut, point.target, point.frame).context(
+                    "Показанный кадр Program должен находиться внутри выбранного клипа A на Native V1.",
+                )?
+            };
             let bake = self
                 .program_draft()
                 .filter(|draft| draft.rev == point.rev && draft.media.path == point.bake)
@@ -1085,11 +1211,12 @@ impl Studio {
             .three_point
             .view
             .as_mut()
-            .filter(|view| view.mode == Mode::Angle)
+            .filter(|view| view.mode == mode)
         else {
             return;
         };
         view.invalidate_check();
+        view.forget_rev = None;
         match result {
             Ok((point, sync)) => {
                 view.program = Some(point);
@@ -1103,6 +1230,51 @@ impl Studio {
         }
     }
 
+    fn three_point_forget_alignment(&mut self, action: Action) {
+        if self.three_point_busy() || !self.three_point_mode_allowed(Mode::Align) {
+            return;
+        }
+        let Some(view) = self
+            .three_point
+            .view
+            .as_mut()
+            .filter(|view| view.mode == Mode::Align)
+        else {
+            return;
+        };
+        if action == Action::CancelForget {
+            view.forget_rev = None;
+            return;
+        }
+        let Some(middle) = align_middle(&self.cut, self.choice, &view.scope.media) else {
+            return;
+        };
+        if !self
+            .cut
+            .angle_alignment()
+            .is_some_and(|binding| binding.middle_id() == middle)
+            || view.checked.is_some()
+        {
+            return;
+        }
+        if action == Action::AskForget {
+            view.forget_rev = Some(self.rev);
+            return;
+        }
+        if view.forget_rev.take() != Some(self.rev) {
+            return;
+        }
+        if self.mutate(|timeline| {
+            let removed = angle_alignment::clear(timeline, middle)?;
+            ensure_repair_fixed_point(timeline)?;
+            Ok(removed)
+        }) == Some(true)
+        {
+            self.three_point_close();
+            self.note("Синхропара забыта. Нарезка и звук не изменены. Отмена: Ctrl+Z.");
+        }
+    }
+
     fn three_point_action(&mut self, ctx: &egui::Context, action: Action) {
         if action == Action::Close {
             self.three_point_close();
@@ -1113,7 +1285,13 @@ impl Studio {
             return;
         }
         if let Action::Mode(mode) = action {
-            if self.three_point_mode_allowed(mode) {
+            if self.three_point_mode_allowed(mode)
+                && (mode != Mode::Align
+                    || self.three_point.view.as_ref().is_some_and(|view| {
+                        self.three_point_alignment_entry_refusal(&view.scope.media)
+                            .is_none()
+                    }))
+            {
                 self.three_point_set_mode(mode);
             }
             ctx.request_repaint();
@@ -1123,10 +1301,18 @@ impl Studio {
             .three_point
             .view
             .as_ref()
-            .is_some_and(|view| view.mode == Mode::Angle)
+            .is_some_and(|view| view.mode.paired())
             && ctx.input(|i| i.viewport().close_requested())
         {
             self.three_point_close();
+            return;
+        }
+        if matches!(
+            action,
+            Action::AskForget | Action::ConfirmForget | Action::CancelForget
+        ) {
+            self.three_point_forget_alignment(action);
+            ctx.request_repaint();
             return;
         }
         if action == Action::AngleSync {
@@ -1204,6 +1390,9 @@ impl Studio {
         match action {
             Action::Frame(frame) if frame < count => {
                 if frame != view.ordinal || view.accepted_source_frame().is_none() {
+                    if view.mode == Mode::Align {
+                        view.clear_program();
+                    }
                     view.ordinal = frame;
                     view.still = None;
                     view.invalidate_check();
@@ -1215,7 +1404,9 @@ impl Studio {
                     }
                 }
             }
-            Action::SourceIn | Action::SourceOut | Action::SourceEof => {
+            Action::SourceIn | Action::SourceOut | Action::SourceEof
+                if view.mode != Mode::Align =>
+            {
                 let value = if action == Action::SourceEof {
                     Some(count)
                 } else {
@@ -1248,7 +1439,7 @@ impl Studio {
                     }
                 }
             }
-            Action::ProgramIn if view.mode != Mode::Angle => {
+            Action::ProgramIn if !view.mode.paired() => {
                 if let Some(program) = program {
                     if view.program.as_ref() != Some(&program) {
                         let cancel_check = self
@@ -1287,13 +1478,20 @@ impl Studio {
         let worker = self.three_point.worker.as_ref();
         let insert = view.mode == Mode::Insert;
         let angle = view.mode == Mode::Angle;
+        let align = view.mode == Mode::Align;
+        let align_entry = self.three_point_alignment_entry_refusal(&view.scope.media);
+        let saved_alignment = self
+            .cut
+            .angle_alignment()
+            .filter(|binding| align && selected.is_some_and(|clip| clip.id == binding.middle_id()));
+        let forgotten_question = saved_alignment.is_some() && view.forget_rev == Some(self.rev);
         let seam = insert_seam(&self.cut, self.choice);
         let ready_insert = view
             .checked
             .as_ref()
             .and_then(|checked| match &checked.edit {
                 CheckedEdit::Insert { plan, .. } => Some(plan),
-                CheckedEdit::Overwrite { .. } => None,
+                _ => None,
             });
         let ready_angle = angle
             .then(|| {
@@ -1307,9 +1505,20 @@ impl Studio {
                     })
             })
             .flatten();
+        let ready_align = align
+            .then(|| {
+                view.checked
+                    .as_ref()
+                    .and_then(|checked| match &checked.edit {
+                        CheckedEdit::Align { review, .. } => Some(review.plan()),
+                        _ => None,
+                    })
+            })
+            .flatten();
         let capture_ready = current.as_ref().is_some_and(|point| {
             (!insert || seam == Ok(point.frame))
                 && (!angle || angle_target(&self.cut, point.target, point.frame).is_some())
+                && (!align || (align_entry.is_none() && is_surviving_a(&self.cut, point.frame)))
         });
         let can_go_to_seam = seam.ok().is_some_and(|frame| {
             self.program_draft()
@@ -1343,6 +1552,14 @@ impl Studio {
                         .on_hover_text("Ручная синхропара и замена изображения внутри V1. Звук берётся только из защищённого A1 ракурса A.").clicked() {
                         action = Some(Action::Mode(Mode::Angle));
                     }
+                    if align || align_entry.is_none() {
+                        if ui.selectable_label(align, "Настройка A/B")
+                            .on_hover_text("Уточнить синхропару готовой нарезки A/B/A, не сдвигая окно B.")
+                            .clicked()
+                        {
+                            action = Some(Action::Mode(Mode::Align));
+                        }
+                    }
                 });
                 ui.separator();
                 egui::ScrollArea::vertical()
@@ -1352,7 +1569,11 @@ impl Studio {
                     .show(ui, |ui| {
                         ui.add(egui::Label::new(Rich::new(name(&view.scope.media.path)).strong()).truncate())
                             .on_hover_text(view.scope.media.path.display().to_string());
-                        draw_source(ui, view, ready_insert.is_none() && ready_angle.is_none() && height >= 290.0);
+                        draw_source(ui, view, ready_insert.is_none() && ready_angle.is_none() && ready_align.is_none() && height >= 290.0);
+                        if let Some(plan) = ready_align {
+                            draw_alignment_preview(ui, plan);
+                            return;
+                        }
                         if let Some(plan) = ready_angle {
                             draw_angle_preview(ui, plan);
                             return;
@@ -1371,15 +1592,19 @@ impl Studio {
                             if ui.add_enabled(worker.is_none() && !angle_action_blocks(view.mode, action), egui::Button::new("Проверить исходник")).clicked() {
                                 action = Some(Action::Verify);
                             }
-                            ui.weak(format!(
-                                "Локальный MP4/MOV с настоящими {} кадр/с. Проверка: до 120 с, 14 400 кадров и 2 ГиБ на файл. Для монтажа нужен другой оригинал.",
-                                view.scope.fps
-                            ));
+                            if align {
+                                ui.weak("Нужен оригинал выбранного B. Для настройки: точные 24/60/120 кадр/с, до 256 МиБ на оригинал.");
+                            } else {
+                                ui.weak(format!(
+                                    "Локальный MP4/MOV с настоящими {} кадр/с. Проверка: до 120 с, 14 400 кадров и 2 ГиБ на файл. Для монтажа нужен другой оригинал.",
+                                    view.scope.fps
+                                ));
+                            }
                         }
                         ui.separator();
                         ui.horizontal_wrapped(|ui| {
                             if let Some(clip) = selected {
-                                let role = if insert { "Правый V1" } else if angle { "Ракурс A · V1" } else { "Цель V1" };
+                                let role = if insert { "Правый V1" } else if angle { "Ракурс A · V1" } else if align { "Средний ракурс B · V1" } else { "Цель V1" };
                                 ui.label(Rich::new(format!("{role}: #{} · {}", clip.id, name(&clip.media.path))).strong());
                             } else if !insert {
                                 ui.weak("Выберите существующий клип V1 на таймлайне.");
@@ -1402,14 +1627,28 @@ impl Studio {
                                 Err(reason) => { ui.weak(reason); }
                             }
                         }
-                        if angle {
+                        if view.mode.paired() {
+                            if align {
+                                if let Some(binding) = saved_alignment {
+                                    let (a, b) = binding.anchors();
+                                    ui.label(Rich::new(format!(
+                                        "Сохранённая привязка: Program A #{a} ↔ Source B #{b}"
+                                    )).monospace().small());
+                                } else {
+                                    ui.weak("Сохранённой синхропары нет. Ничего не определяется автоматически.");
+                                }
+                            }
                             ui.horizontal_wrapped(|ui| {
                                 if ui.add_enabled(
                                     action.is_none() && worker.is_none() && capture_ready && view.accepted_source_frame().is_some(),
                                     egui::Button::new("Зафиксировать синхропару A/B"),
                                 )
                                     .on_hover_text("Берёт текущий показанный Program на паузе и показанный Source. Эти точки не задают IN и OUT.")
-                                    .on_disabled_hover_text("Нужны показанный кадр Program внутри выбранного клипа A и физический кадр источника B.")
+                                    .on_disabled_hover_text(if align {
+                                        "Оставьте B выбранным, поставьте Program на A до или после окна B и дождитесь фактических кадров обоих ракурсов."
+                                    } else {
+                                        "Нужны показанный кадр Program внутри выбранного клипа A и физический кадр источника B."
+                                    })
                                     .clicked()
                                 {
                                     action = Some(Action::AngleSync);
@@ -1420,7 +1659,11 @@ impl Studio {
                                     ui.weak(format!("Program #{} · синхропара не зафиксирована", point.frame));
                                 }
                             });
-                            ui.weak("Нужен один отдельный, слышимый и заблокированный A1 из оригинала A; встроенный звук V1 выключен. Для B отдельно отметьте IN и исключённый OUT.");
+                            if align {
+                                ui.weak("Оставьте B выбранным. Покажите A до или после окна B. Границы окна и защищённый A1 не меняются.");
+                            } else {
+                                ui.weak("Нужен один отдельный, слышимый и заблокированный A1 из оригинала A; встроенный звук V1 выключен. Для B отдельно отметьте IN и исключённый OUT.");
+                            }
                             return;
                         }
                         ui.horizontal_wrapped(|ui| {
@@ -1474,9 +1717,10 @@ impl Studio {
                     ui.small(if view.checked.is_some() { "Проверено. Монтаж пока не изменён." } else { "Источник и Program независимы. Кадры считаются с нуля." });
                 }
                 let check_enabled = worker.is_none()
-                    && (!angle || view.angle_sync.is_some())
+                    && !forgotten_question
+                    && (!view.mode.paired() || view.angle_sync.is_some())
                     && view.program.as_ref().is_some_and(|point| current.as_ref() == Some(point))
-                    && view.proof.as_ref().is_some_and(|proof| view.marks.range(proof.frame_count()).is_some());
+                    && view.proof.as_ref().is_some_and(|proof| align || view.marks.range(proof.frame_count()).is_some());
                 ui.horizontal_wrapped(|ui| {
                     if ui.add_enabled(!angle_action_blocks(view.mode, action) && check_enabled && view.checked.is_none(), egui::Button::new(view.mode.check_label()))
                         .on_disabled_hover_text(view.mode.match_help())
@@ -1490,7 +1734,7 @@ impl Studio {
                     {
                         action = Some(Action::Apply);
                     }
-                    if (ready_insert.is_some() || ready_angle.is_some()) && ui.button("Отклонить просмотр").on_hover_text("Сбросить проверенный план, не меняя монтаж или заданные точки.").clicked() {
+                    if (ready_insert.is_some() || ready_angle.is_some() || ready_align.is_some()) && ui.button("Отклонить просмотр").on_hover_text("Сбросить проверенный план, не меняя монтаж или заданные точки.").clicked() {
                         action = Some(Action::RejectPreview);
                     }
                     if worker.is_some_and(|worker| !worker.cancel.load(Ordering::Acquire)) && ui.button("Остановить").clicked() {
@@ -1500,11 +1744,31 @@ impl Studio {
                         action = Some(Action::Close);
                     }
                 });
+                if align && saved_alignment.is_some() && view.checked.is_none() {
+                    if forgotten_question {
+                        ui.weak("Удалится только сохранённая привязка. Нарезка и звук не изменятся.");
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.add_enabled(action.is_none() && worker.is_none(), egui::Button::new("Забыть привязку"))
+                                .clicked()
+                            {
+                                action = Some(Action::ConfirmForget);
+                            }
+                            if ui.add_enabled(action.is_none(), egui::Button::new("Оставить привязку")).clicked() {
+                                action = Some(Action::CancelForget);
+                            }
+                        });
+                    } else if ui.add_enabled(action.is_none() && worker.is_none(), egui::Button::new("Забыть синхропару…"))
+                        .on_hover_text("Снять сохранённую привязку, оставив текущие кадры и звук как есть.")
+                        .clicked()
+                    {
+                        action = Some(Action::AskForget);
+                    }
+                }
                 action
             })
             .and_then(|response| response.inner)
             .flatten();
-        if !open || (angle && ctx.input(|input| input.viewport().close_requested())) {
+        if !open || (view.mode.paired() && ctx.input(|input| input.viewport().close_requested())) {
             self.three_point_close();
         } else if let Some(action) = action {
             self.three_point_action(ctx, action);
@@ -1514,9 +1778,44 @@ impl Studio {
 
 /// Do not let a coalesced request publish an existing view after the user
 /// touched the new angle mode, a source position, or another staged control.
-/// Legacy Insert/Overwrite input precedence stays unchanged outside Angle.
+/// Legacy Insert/Overwrite input precedence stays unchanged outside paired modes.
 fn angle_action_blocks(mode: Mode, staged: Option<Action>) -> bool {
-    staged.is_some() && (mode == Mode::Angle || staged == Some(Action::Mode(Mode::Angle)))
+    staged.is_some()
+        && (mode.paired() || matches!(staged, Some(Action::Mode(picked)) if picked.paired()))
+}
+
+/// Cheap entry gate only. Review and capture use the library's stronger
+/// structural, clock and physical checks; this check does no I/O.
+fn align_middle(cut: &Timeline, choice: Option<Selection>, media: &Media) -> Option<u64> {
+    let [left, middle, right] = cut.base.clips.as_slice() else {
+        return None;
+    };
+    let [native_left, native_middle, native_right] = cut.native_v1.as_ref()?.clips.as_slice()
+    else {
+        return None;
+    };
+    let a = left.media.path.as_os_str();
+    let b = middle.media.path.as_os_str();
+    (matches!(choice, Some(Selection::Video(id)) if id == middle.id)
+        && native_left.id == left.id
+        && native_middle.id == middle.id
+        && native_right.id == right.id
+        && b == media.path.as_os_str()
+        && a == right.media.path.as_os_str()
+        && a != b)
+        .then_some(middle.id)
+}
+
+fn is_surviving_a(cut: &Timeline, frame: u64) -> bool {
+    cut.native_v1
+        .as_ref()
+        .and_then(|native| native.spans().ok())
+        .is_some_and(|spans| {
+            let [left, _, right] = spans.as_slice() else {
+                return false;
+            };
+            (left.start..left.end).contains(&frame) || (right.start..right.end).contains(&frame)
+        })
 }
 
 fn angle_target(cut: &Timeline, target: u64, frame: u64) -> Option<&Media> {
@@ -1680,6 +1979,9 @@ fn draw_source_controls(ui: &mut egui::Ui, view: &View, count: u64) -> Option<Ac
         }
         ui.weak(format!("{count} подтверждено"));
     });
+    if view.mode == Mode::Align {
+        return action;
+    }
     let angle = view.mode == Mode::Angle;
     let accepted =
         view.accepted_source_frame().is_some() && !angle_action_blocks(view.mode, action);
@@ -1825,6 +2127,47 @@ fn draw_angle_preview(ui: &mut egui::Ui, plan: &OverwritePlan) {
         Rich::new(format!(
             "A1: {} · защищённый мастер без изменений. Звук B не используется.",
             name(&plan.target_media().path)
+        ))
+        .small(),
+    );
+}
+
+fn draw_alignment_preview(ui: &mut egui::Ui, plan: &AlignPlan) {
+    let (a, b) = plan.anchors();
+    let (old, new, program) = (
+        plan.old_source_range(),
+        plan.source_range(),
+        plan.program_range(),
+    );
+    ui.label(
+        Rich::new("Проверено · показан новый кадр B IN")
+            .strong()
+            .color(design::MINT),
+    );
+    ui.label(
+        Rich::new(format!("Синхропара: Program A #{a} ↔ Source B #{b}"))
+            .monospace()
+            .small(),
+    );
+    ui.label(
+        Rich::new(format!(
+            "Source B: [{}, {}) → [{}, {}) · OUT не входит",
+            old.start, old.end, new.start, new.end,
+        ))
+        .monospace()
+        .small(),
+    );
+    ui.label(
+        Rich::new(format!(
+            "Program [{}, {}) остаётся на месте. Соседние A не меняются.",
+            program.start, program.end,
+        ))
+        .small(),
+    );
+    ui.label(
+        Rich::new(format!(
+            "A1: {} · защищённый мастер без изменений. Звук B не используется.",
+            name(&plan.a_media().path),
         ))
         .small(),
     );
@@ -1976,6 +2319,47 @@ mod tests {
         new_bake.retain_live();
         assert!(new_bake.original(&path).is_ok());
         assert!(displayed.original(&path).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn tune_angle_requires_selected_middle_and_recognizes_only_surviving_a_frames() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let media = |name: &str| Media {
+            path: directory.path().join(name),
+            duration_ms: 1000,
+            has_audio: false,
+        };
+        let a = media("original-a.mov");
+        let b = media("original-b.mov");
+        let mut cut = Timeline::default();
+        cut.base.fps = 24;
+        let left = cut.append_video(a.clone())?;
+        let middle = cut.append_video(b.clone())?;
+        cut.append_video(a.clone())?;
+        for (index, clip) in cut.base.clips.iter_mut().enumerate() {
+            clip.in_ms = index as u64 * 250;
+            clip.out_ms = clip.in_ms + 250;
+        }
+        cut.native_v1 = Some(kadrs::native_v1::NativeV1::from_legacy(&cut)?);
+        assert_eq!(
+            align_middle(&cut, Some(Selection::Video(middle)), &b),
+            Some(middle)
+        );
+        assert_eq!(align_middle(&cut, Some(Selection::Video(left)), &b), None);
+        assert_eq!(align_middle(&cut, Some(Selection::Video(middle)), &a), None);
+        assert!(is_surviving_a(&cut, 0) && is_surviving_a(&cut, 5));
+        assert!(!is_surviving_a(&cut, 6) && !is_surviving_a(&cut, 11));
+        assert!(is_surviving_a(&cut, 12) && is_surviving_a(&cut, 17));
+        assert!(!is_surviving_a(&cut, 18));
+        assert_ne!(Mode::Align.apply_label(), Mode::Angle.apply_label());
+        assert!(angle_action_blocks(Mode::Align, Some(Action::AskForget)));
+        assert!(angle_action_blocks(Mode::Align, Some(Action::Frame(12))));
+        assert!(angle_action_blocks(
+            Mode::Insert,
+            Some(Action::Mode(Mode::Align))
+        ));
+        assert!(!angle_action_blocks(Mode::Align, None));
         Ok(())
     }
 

@@ -6,6 +6,7 @@ pub mod a1_effect_chain;
 pub mod a1_effect_chain_render;
 pub mod a1_gain_envelope;
 pub mod a1_gain_render;
+pub mod angle_alignment;
 pub mod audio_loudness;
 pub mod audio_range;
 mod audio_true_peak;

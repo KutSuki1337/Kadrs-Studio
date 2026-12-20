@@ -3,6 +3,7 @@ use crate::a1_compressor::{A1Compressor, MAX_A1_COMPRESSOR_SAMPLES};
 use crate::a1_gain_envelope::{
     A1GainEnvelope, A1_GAIN_SAMPLE_RATE, MAX_A1_GAIN_SAMPLES, MIN_A1_GAIN_SAMPLES,
 };
+use crate::angle_alignment::{self, AngleBinding};
 use crate::caption_model::{CaptionCue, CaptionText, TitleStyle, MAX_CAPTION_CUES};
 use crate::effects::{Mask, MaskShape, VisualFx};
 use crate::event_markers::{
@@ -70,7 +71,12 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 
-pub(crate) const PROJECT_VERSION: u32 = MOTION_SOURCE_PACE_VERSION;
+pub(crate) const PROJECT_VERSION: u32 = ANGLE_ALIGNMENT_VERSION;
+const ANGLE_ALIGNMENT_VERSION: u32 = 63;
+const ANGLE_ALIGNMENT_LOCATION_ERROR: &str =
+    "Связь ракурсов должна находиться в timeline.angle_alignment версии 63";
+const ANGLE_ALIGNMENT_CLEAR_FIRST: &str =
+    "Перед изменением защиты или видимости мастера A1 уберите сохранённую связь ракурсов";
 const MOTION_SOURCE_PACE_VERSION: u32 = 62;
 const MOTION_SOURCE_PACE_LOCATION_ERROR: &str =
     "Темп образца Motion DNA должен находиться в timeline.motion_source_paced версии 62";
@@ -514,6 +520,15 @@ pub struct Timeline {
         skip_serializing_if = "BTreeSet::is_empty"
     )]
     pub motion_source_paced: BTreeSet<u64>,
+    /// One explicitly reviewed re-alignment on an existing ordinary A/B/A.
+    /// The binding contains IDs, physical frame ordinals and original byte
+    /// fingerprints, never copies or media paths.
+    #[serde(
+        default,
+        deserialize_with = "present_angle_alignment",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub angle_alignment: Option<AngleBinding>,
     /// Global, nondestructive Impact markers on the authored 48 kHz sample clock.
     /// They do not change clip positions, project duration, or its frame rate.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -689,6 +704,7 @@ impl Default for Timeline {
             motion_blurs: BTreeMap::new(),
             motion_bindings: BTreeMap::new(),
             motion_source_paced: BTreeSet::new(),
+            angle_alignment: None,
             impact_pulses: Vec::new(),
             impact_chroma: BTreeMap::new(),
             impact_duck_offsets: BTreeMap::new(),
@@ -872,6 +888,9 @@ impl<'de, A: MapAccess<'de>> MapAccess<'de> for WithoutVersionedFields<A> {
                     "motion_stabilize" => {
                         return Err(A::Error::custom(MOTION_STABILIZE_LOCATION_ERROR))
                     }
+                    "angle_alignment" => {
+                        return Err(A::Error::custom(ANGLE_ALIGNMENT_LOCATION_ERROR))
+                    }
                     "motion_source_paced" => {
                         return Err(A::Error::custom(MOTION_SOURCE_PACE_LOCATION_ERROR))
                     }
@@ -949,6 +968,18 @@ fn check_unused_project_for_versioned_fields<'de, D: serde::Deserializer<'de>>(
         }
     }
     d.deserialize_any(Unused)
+}
+
+fn reject_misplaced_angle_alignment<'de, D: serde::Deserializer<'de>>(
+    _d: D,
+) -> Result<(), D::Error> {
+    Err(D::Error::custom(ANGLE_ALIGNMENT_LOCATION_ERROR))
+}
+
+fn present_angle_alignment<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<AngleBinding>, D::Error> {
+    AngleBinding::deserialize(d).map(Some)
 }
 
 fn reject_misplaced_motion_source_paced<'de, D: serde::Deserializer<'de>>(
@@ -1355,6 +1386,12 @@ struct ProjectEnvelope {
     _unexpected_motion_source_paced: (),
     #[serde(
         default,
+        rename = "angle_alignment",
+        deserialize_with = "reject_misplaced_angle_alignment"
+    )]
+    _unexpected_angle_alignment: (),
+    #[serde(
+        default,
         rename = "temporal_strokes",
         deserialize_with = "reject_misplaced_temporal_strokes"
     )]
@@ -1466,6 +1503,12 @@ struct TypedProjectEnvelope {
     _unexpected_motion_source_paced: (),
     #[serde(
         default,
+        rename = "angle_alignment",
+        deserialize_with = "reject_misplaced_angle_alignment"
+    )]
+    _unexpected_angle_alignment: (),
+    #[serde(
+        default,
         rename = "temporal_strokes",
         deserialize_with = "reject_misplaced_temporal_strokes"
     )]
@@ -1560,6 +1603,11 @@ impl<W: Write> Write for ProjectJsonWriter<W> {
 }
 
 impl Timeline {
+    /// The optional verified authored pair for the existing angle cut.
+    pub fn angle_alignment(&self) -> Option<&AngleBinding> {
+        self.angle_alignment.as_ref()
+    }
+
     /// Extra visual lanes only. The V1 ripple sequence lives in base.clips.
     pub fn tracks(&self, kind: TrackKind) -> &[Track] {
         match kind {
@@ -1578,6 +1626,10 @@ impl Timeline {
     /// Change one persisted edit-lock checkbox; this does not change content
     /// or affect playback. Track IDs are stable and must already exist.
     pub fn set_edit_lock(&mut self, lane: Lane, locked: bool) -> Result<()> {
+        ensure!(
+            self.angle_alignment.is_none() || locked || lane != Lane::Audio(0),
+            "{ANGLE_ALIGNMENT_CLEAR_FIRST}"
+        );
         let mut flags = self.track_locks.clone();
         let set = match lane {
             Lane::V1 => {
@@ -1607,6 +1659,10 @@ impl Timeline {
 
     /// Sync protection is independent from edit lock and mute.
     pub fn set_sync_lock(&mut self, audio_id: u8, locked: bool) -> Result<()> {
+        ensure!(
+            self.angle_alignment.is_none() || !locked,
+            "{ANGLE_ALIGNMENT_CLEAR_FIRST}"
+        );
         self.require_track(TrackKind::Audio, audio_id)?;
         let mut flags = self.track_locks.clone();
         if locked {
@@ -1646,6 +1702,7 @@ impl Timeline {
     /// effect. Preserve the original fast path for legacy unbound edits.
     fn with_sync_guard<T>(&mut self, edit: impl FnOnce(&mut Timeline) -> Result<T>) -> Result<T> {
         if self.track_locks.audio_sync.is_empty()
+            && self.angle_alignment.is_none()
             && self.v1_sdr_lut.is_none()
             && self.a1_gain_envelope.is_none()
             && self.a1_bell_eq.is_none()
@@ -1823,6 +1880,10 @@ impl Timeline {
     }
 
     pub fn set_track_enabled(&mut self, kind: TrackKind, id: u8, enabled: bool) -> Result<()> {
+        ensure!(
+            self.angle_alignment.is_none() || kind != TrackKind::Audio || id != 0 || enabled,
+            "{ANGLE_ALIGNMENT_CLEAR_FIRST}"
+        );
         self.with_overlay_effect_guard(kind, |candidate| {
             candidate.track_mut(kind, id)?.enabled = enabled;
             Ok(())
@@ -5315,7 +5376,9 @@ impl Timeline {
     /// Keep vanilla saves readable by Kadrs 0.12/0.13; older applications
     /// refuse variant data they cannot correctly render rather than drop it.
     pub(crate) fn project_schema_version(&self) -> u32 {
-        if !self.motion_source_paced.is_empty() {
+        if self.angle_alignment.is_some() {
+            ANGLE_ALIGNMENT_VERSION
+        } else if !self.motion_source_paced.is_empty() {
             MOTION_SOURCE_PACE_VERSION
         } else if self.has_rigged_transparent_scene_background() {
             RIGGED_TRANSPARENT_SCENE_VERSION
@@ -6556,6 +6619,11 @@ impl Timeline {
                 .validate_against(self)
                 .context("Invalid native V1 frame state or its millisecond shadow")?;
         }
+        if let Some(binding) = &self.angle_alignment {
+            angle_alignment::validate_bound_state(self, binding).context(
+                "Недопустимая сохранённая пара A/B; перед несовместимой правкой уберите связь ракурсов",
+            )?;
+        }
         self.validate_scenes_3d()?;
         validate_impact_state(
             &self.impact_pulses,
@@ -7078,6 +7146,18 @@ impl Timeline {
             ensure!(
                 data.project
                     .as_ref()
+                    .is_none_or(|v| v.get("angle_alignment").is_none())
+                    && data.timeline.as_ref().is_none_or(|v| {
+                        v.get("angle_alignment").is_none()
+                            && v.get("base")
+                                .and_then(|b| b.get("angle_alignment"))
+                                .is_none()
+                    }),
+                "{ANGLE_ALIGNMENT_LOCATION_ERROR}"
+            );
+            ensure!(
+                data.project
+                    .as_ref()
                     .is_none_or(|v| v.get("motion_source_paced").is_none())
                     && data.timeline.as_ref().is_none_or(|v| {
                         v.get("motion_source_paced").is_none()
@@ -7346,6 +7426,10 @@ impl Timeline {
     }
 
     pub(crate) fn check_timeline_schema(&self, version: u32) -> Result<()> {
+        ensure!(
+            (version == ANGLE_ALIGNMENT_VERSION) == self.angle_alignment.is_some(),
+            "{ANGLE_ALIGNMENT_LOCATION_ERROR}; версия {ANGLE_ALIGNMENT_VERSION} требует одну сохранённую пару"
+        );
         let pace_envelope = version == MOTION_SOURCE_PACE_VERSION;
         ensure!(
             pace_envelope == !self.motion_source_paced.is_empty(),

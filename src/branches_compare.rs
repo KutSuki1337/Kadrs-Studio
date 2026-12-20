@@ -1193,6 +1193,7 @@ fn other_changes(a: &View<'_>, b: &View<'_>) -> Vec<&'static str> {
         motion_blurs: _,
         motion_bindings,
         motion_source_paced,
+        angle_alignment,
         impact_pulses,
         impact_chroma,
         impact_duck_offsets,
@@ -1264,6 +1265,11 @@ fn other_changes(a: &View<'_>, b: &View<'_>) -> Vec<&'static str> {
     }
     if motion_bindings != &b.t.motion_bindings || motion_source_paced != &b.t.motion_source_paced {
         list.push("Motion DNA");
+    }
+    if angle_alignment != &b.t.angle_alignment {
+        // Preserve the digest/anchors in snapshots; don't silently offer
+        // a selective merge that bypasses their file witnesses.
+        list.push("сохранённая синхропара A/B");
     }
     if track_matte != &b.t.track_matte {
         list.push("яркостная маска с соседней дорожки");
