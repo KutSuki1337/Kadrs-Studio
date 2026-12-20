@@ -5197,7 +5197,7 @@ fn render_timeline(
         let labels = match qualified.route {
             FreezeColorRoute::DryFirstMatrixOnly => "setparams=colorspace=bt709",
             FreezeColorRoute::RequireEffectiveFirst => {
-                "setparams=range=limited:colorspace=bt709:color_primaries=bt709:color_trc=bt709"
+                "setparams=range=limited:colorspace=bt709:color_primaries=bt709:color_trc=bt709,setsar=1"
             }
         };
         graph.push(format!(
