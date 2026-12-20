@@ -588,6 +588,7 @@ mod tests {
             proxy_clips: 0,
             proxy_sources: Vec::new(),
             stabilize_source: None,
+            angle_bake_sources: Default::default(),
         });
         let key = (app.rev, 0);
         let rgba = Ok(vec![100, 100, 100, 255]);

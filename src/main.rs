@@ -192,6 +192,7 @@ struct Draft {
     proxy_clips: usize,
     proxy_sources: Vec<ProxyEntry>,
     stabilize_source: Option<Arc<kadrs::motion_stabilize_source::StabilizeSourceWitness>>,
+    angle_bake_sources: studio_three_point::AngleBakeSources,
 }
 struct Guard {
     token: Arc<AtomicBool>,
@@ -1893,6 +1894,8 @@ impl Studio {
                         }
                     };
                     let mut stabilize_source = None;
+                    let mut angle_bake_sources =
+                        studio_three_point::AngleBakeSources::capture(&cut);
                     let used = if stabilized {
                         stabilize_source = Some(Arc::new(compose::render_stabilized_preview_cancelable(
                             &tools, &cut, &path, &token, report,
@@ -1937,6 +1940,7 @@ impl Studio {
                     let (media, clock) = tools
                         .probe_baked_program(&path, cut.base.fps)
                         .context("Не удалось проверить точный счёт кадров программы")?;
+                    angle_bake_sources.retain_live();
                     Ok(Draft {
                         _dir: dir,
                         media,
@@ -1948,6 +1952,7 @@ impl Studio {
                         proxy_clips,
                         proxy_sources,
                         stabilize_source,
+                        angle_bake_sources,
                     })
                 })();
                 let _ = tx.send(Job::Draft(rev, result));
@@ -2176,7 +2181,8 @@ impl Studio {
                         continue;
                     }
                     match result {
-                        Ok(d) => {
+                        Ok(mut d) => {
+                            d.angle_bake_sources.retain_live();
                             self.draft = Some(d);
                             self.still_requested = None;
                             self.still_failed = None;
@@ -3276,6 +3282,10 @@ impl Studio {
                 "Трёхточечная вставка…",
                 "Вставить отрезок источника на стыке перед выбранным правым V1, со сдвигом последующих клипов.",
             ),
+            studio_three_point::Mode::Angle => (
+                "Два ракурса A/B…",
+                "Выберите ракурс A на V1 и отдельный B в медиатеке. Сопоставьте показанные кадры вручную; звук A1 останется прежним.",
+            ),
         };
         let action = if in_menu {
             egui::Button::new(label)
@@ -3311,6 +3321,9 @@ impl Studio {
             }
             self.three_point_media_button(ui, media, true, studio_three_point::Mode::Overwrite, None);
             self.three_point_media_button(ui, media, true, studio_three_point::Mode::Insert, None);
+            if self.cut.native_v1.is_some() {
+                self.three_point_media_button(ui, media, true, studio_three_point::Mode::Angle, None);
+            }
             ui.separator();
             if ui
                 .add_enabled(
@@ -5002,6 +5015,7 @@ mod tests {
             proxy_clips: 0,
             proxy_sources: Vec::new(),
             stabilize_source: None,
+            angle_bake_sources: Default::default(),
         };
         assert_eq!(still_at(&d, 7650), 229);
         assert_eq!(playback_start_ms(&d, 7650), 7633);
@@ -5083,6 +5097,7 @@ mod tests {
                 proxy_clips: 0,
                 proxy_sources: Vec::new(),
                 stabilize_source: None,
+                angle_bake_sources: Default::default(),
             };
             assert_eq!(still_at(&draft, video_ms), total - 1);
             let last = draft.clock.ms_for_frame(total - 1);
@@ -5130,6 +5145,7 @@ mod tests {
             proxy_clips: 0,
             proxy_sources: Vec::new(),
             stabilize_source: None,
+            angle_bake_sources: Default::default(),
         });
         let send = |app: &Studio, key, value| {
             app.tx
