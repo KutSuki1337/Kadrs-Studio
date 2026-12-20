@@ -10,6 +10,9 @@ use kadrs::{
 };
 use std::collections::BTreeSet;
 
+#[path = "studio_rhythm_anchored.rs"]
+mod anchored;
+
 const MODAL_ID: &str = "kadrs.rhythm.v15";
 const SAMPLES_PER_MS: u64 = RHYTHM_SAMPLE_RATE as u64 / 1000;
 const STALE_RHYTHM_SOURCE: &str =
@@ -176,6 +179,7 @@ pub(super) struct RhythmUi {
     duration_ms: u64,
     job: Option<Job>,
     candidate: Option<Candidate>,
+    anchored: anchored::AnchoredUi,
     marker_id: Option<u64>,
     edit: Option<MarkerEdit>,
     status: Option<(String, bool)>,
@@ -206,6 +210,7 @@ enum Tab {
     #[default]
     Analyze,
     Markers,
+    Anchored,
 }
 
 #[derive(Clone, Copy)]
@@ -215,6 +220,10 @@ enum Action {
     Analyze,
     Cancel,
     AddGrid,
+    ReviewAnchored,
+    ApplyAnchored,
+    DiscardAnchored,
+    AnchoredRegion,
     Manual,
     SelectMarker(u64),
     Seek(u64),
@@ -229,6 +238,7 @@ impl RhythmUi {
 
     fn close(&mut self) {
         self.open = false;
+        self.anchored = anchored::AnchoredUi::default();
         self.job = None;
         if self
             .candidate
@@ -259,6 +269,7 @@ impl RhythmUi {
         }
         let was_running = self.job.take().is_some();
         let had_result = self.candidate.take().is_some();
+        self.anchored = anchored::AnchoredUi::default();
         self.source = clip.map(SourceStamp::from);
         self.offset_ms = 0;
         self.duration_ms = self
@@ -287,6 +298,7 @@ impl RhythmUi {
     fn set_range(&mut self, offset_ms: u64, duration_ms: u64) {
         if (self.offset_ms, self.duration_ms) != (offset_ms, duration_ms) {
             (self.offset_ms, self.duration_ms) = (offset_ms, duration_ms);
+            self.anchored.discard();
             if self.candidate.take().is_some() {
                 self.info("Участок изменён. Запустите анализ заново.");
             }
@@ -325,6 +337,7 @@ impl Studio {
             .and_then(|id| self.cut.audio.iter().find(|clip| clip.id == id))
             .or_else(|| self.cut.audio.first());
         self.rhythm15.select_source(clip);
+        self.rhythm15.anchored.discard();
         self.rhythm15.tab = Tab::Analyze;
         self.rhythm15.open = true;
         ctx.request_repaint();
@@ -335,6 +348,7 @@ impl Studio {
             return;
         };
         self.rhythm15.select_source(Some(clip));
+        self.rhythm15.anchored.discard();
         self.rhythm15.tab = Tab::Analyze;
         self.rhythm15.open = true;
         ctx.request_repaint();
@@ -345,6 +359,7 @@ impl Studio {
             return;
         };
         self.rhythm15.select_marker(Some(marker));
+        self.rhythm15.anchored.discard();
         self.rhythm15.tab = Tab::Markers;
         self.rhythm15.open = true;
         ctx.request_repaint();
@@ -362,6 +377,9 @@ impl Studio {
             .or_else(|| self.cut.audio.first());
         self.rhythm15.select_source(current);
         self.rhythm_poll(ctx);
+        let was_anchored = self.rhythm15.tab == Tab::Anchored;
+        let anchored_blocked = self.anchored_rhythm_blocked(ctx);
+        self.sync_anchored_rhythm(ctx, anchored_blocked.is_none());
         let clips = &self.cut.audio;
         let cursor = cursor_sample(self.at, self.len());
         let canvas = sample_ms(self.len());
@@ -394,33 +412,57 @@ impl Studio {
                 ui.horizontal_wrapped(|ui| {
                     ui.selectable_value(&mut self.rhythm15.tab, Tab::Analyze, "Анализ");
                     ui.selectable_value(&mut self.rhythm15.tab, Tab::Markers, format!("Маркеры · {}", markers.len()));
+                    ui.selectable_value(&mut self.rhythm15.tab, Tab::Anchored, "Ручная сетка");
                 });
+                let is_anchored = self.rhythm15.tab == Tab::Anchored;
+                if is_anchored != was_anchored {
+                    self.rhythm15.anchored.discard();
+                }
                 egui::ScrollArea::vertical()
-                    .id_salt("kadrs.rhythm.body")
+                    .id_salt(if is_anchored { "kadrs.rhythm.anchored.body" } else { "kadrs.rhythm.body" })
                     .max_height(body_height)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         let selected = match self.rhythm15.tab {
                             Tab::Analyze => analysis_panel(ui, &mut self.rhythm15, clips, &self.cut.audio_tracks, markers, self.at, self.progress.is_some()),
                             Tab::Markers => marker_panel(ui, &mut self.rhythm15, markers, canvas, cursor),
+                            Tab::Anchored => anchored::panel(ui, &mut self.rhythm15, anchored_blocked),
                         };
-                        if selected.is_some() {
+                        if selected.is_some() && is_anchored == was_anchored
+                            && (!is_anchored || !matches!(action, Some(Action::Close)))
+                        {
                             action = selected;
                         }
                     });
                 ui.separator();
-                if let Some((notice, error)) = &self.rhythm15.status {
-                    ui.label(Rich::new(notice).color(if *error { C::LIGHT_RED } else { design::MUTED }));
+                if !is_anchored {
+                    if let Some((notice, error)) = &self.rhythm15.status {
+                        ui.label(Rich::new(notice).color(if *error { C::LIGHT_RED } else { design::MUTED }));
+                    }
                 }
                 if ui.button("Закрыть").clicked() {
                     action = Some(Action::Close);
                 }
                 action
             });
-        if let Some(action) = response
-            .inner
-            .or_else(|| response.should_close().then_some(Action::Close))
-        {
+        let is_anchored = self.rhythm15.tab == Tab::Anchored;
+        let action = if was_anchored || is_anchored {
+            if !response.is_top_modal {
+                self.rhythm15.anchored.retire_covered();
+            }
+            anchored::modal_action(
+                was_anchored,
+                is_anchored,
+                response.is_top_modal,
+                response.should_close(),
+                response.inner,
+            )
+        } else {
+            response
+                .inner
+                .or_else(|| response.should_close().then_some(Action::Close))
+        };
+        if let Some(action) = action {
             self.rhythm_action(ctx, action);
         }
     }
@@ -617,6 +659,13 @@ impl Studio {
                 if let Err(error) = self.rhythm_apply_grid() {
                     self.rhythm15.error(format!("{error:#}"));
                 }
+            }
+            Action::ReviewAnchored => self.review_anchored_rhythm(ctx),
+            Action::ApplyAnchored => self.apply_anchored_rhythm(ctx),
+            Action::DiscardAnchored => self.rhythm15.anchored.discard(),
+            Action::AnchoredRegion => {
+                self.rhythm15.anchored.discard();
+                self.rhythm15.tab = Tab::Analyze;
             }
             Action::Seek(sample) => self.seek(rounded_ms(sample)),
             Action::Manual => {

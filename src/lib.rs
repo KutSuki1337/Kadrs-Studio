@@ -99,6 +99,8 @@ pub mod proxy_probe;
 pub mod recovery;
 pub mod retime;
 pub mod rhythm;
+pub mod rhythm_anchored_review;
+pub mod rhythm_anchored_series;
 pub mod rhythm_decode;
 pub mod scene3d;
 pub mod scene3d_motion;
