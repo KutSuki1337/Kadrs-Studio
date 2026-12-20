@@ -1192,6 +1192,7 @@ fn other_changes(a: &View<'_>, b: &View<'_>) -> Vec<&'static str> {
         color_grades,
         motion_blurs: _,
         motion_bindings,
+        motion_source_paced,
         impact_pulses,
         impact_chroma,
         impact_duck_offsets,
@@ -1261,7 +1262,7 @@ fn other_changes(a: &View<'_>, b: &View<'_>) -> Vec<&'static str> {
     if visual_fx != &b.t.visual_fx || transform_fx != &b.t.transform_fx {
         list.push("маски и анимация слоёв");
     }
-    if motion_bindings != &b.t.motion_bindings {
+    if motion_bindings != &b.t.motion_bindings || motion_source_paced != &b.t.motion_source_paced {
         list.push("Motion DNA");
     }
     if track_matte != &b.t.track_matte {

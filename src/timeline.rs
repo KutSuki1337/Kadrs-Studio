@@ -64,13 +64,16 @@ use crate::transform::TransformFx;
 use anyhow::{ensure, Context, Result};
 use serde::de::{self, DeserializeSeed, Error as _, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 
-pub(crate) const PROJECT_VERSION: u32 = RIGGED_TRANSPARENT_SCENE_VERSION;
+pub(crate) const PROJECT_VERSION: u32 = MOTION_SOURCE_PACE_VERSION;
+const MOTION_SOURCE_PACE_VERSION: u32 = 62;
+const MOTION_SOURCE_PACE_LOCATION_ERROR: &str =
+    "Темп образца Motion DNA должен находиться в timeline.motion_source_paced версии 62";
 const RIGGED_TRANSPARENT_SCENE_VERSION: u32 = 61;
 const ANIMATED_TRANSPARENT_SCENE_VERSION: u32 = 60;
 const TRANSPARENT_SCENE_VERSION: u32 = 59;
@@ -504,6 +507,13 @@ pub struct Timeline {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub motion_bindings: BTreeMap<u64, MotionBinding>,
+    /// Opt in per target. The detached .kmotion profile itself remains unchanged.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_motion_source_paced",
+        skip_serializing_if = "BTreeSet::is_empty"
+    )]
+    pub motion_source_paced: BTreeSet<u64>,
     /// Global, nondestructive Impact markers on the authored 48 kHz sample clock.
     /// They do not change clip positions, project duration, or its frame rate.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -678,6 +688,7 @@ impl Default for Timeline {
             color_grades: BTreeMap::new(),
             motion_blurs: BTreeMap::new(),
             motion_bindings: BTreeMap::new(),
+            motion_source_paced: BTreeSet::new(),
             impact_pulses: Vec::new(),
             impact_chroma: BTreeMap::new(),
             impact_duck_offsets: BTreeMap::new(),
@@ -861,6 +872,9 @@ impl<'de, A: MapAccess<'de>> MapAccess<'de> for WithoutVersionedFields<A> {
                     "motion_stabilize" => {
                         return Err(A::Error::custom(MOTION_STABILIZE_LOCATION_ERROR))
                     }
+                    "motion_source_paced" => {
+                        return Err(A::Error::custom(MOTION_SOURCE_PACE_LOCATION_ERROR))
+                    }
                     "v1_sdr_lut" => return Err(A::Error::custom(LUT_LOCATION_ERROR)),
                     _ => {}
                 }
@@ -935,6 +949,55 @@ fn check_unused_project_for_versioned_fields<'de, D: serde::Deserializer<'de>>(
         }
     }
     d.deserialize_any(Unused)
+}
+
+fn reject_misplaced_motion_source_paced<'de, D: serde::Deserializer<'de>>(
+    _d: D,
+) -> Result<(), D::Error> {
+    Err(D::Error::custom(MOTION_SOURCE_PACE_LOCATION_ERROR))
+}
+
+fn deserialize_motion_source_paced<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeSet<u64>, D::Error> {
+    struct PacedTargets;
+    impl<'de> Visitor<'de> for PacedTargets {
+        type Value = BTreeSet<u64>;
+
+        fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(
+                out,
+                "1–{MAX_MOTION_BINDINGS} distinct positive Motion DNA overlay IDs"
+            )
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            if seq
+                .size_hint()
+                .is_some_and(|count| count > MAX_MOTION_BINDINGS)
+            {
+                return Err(A::Error::custom("Too many paced Motion DNA targets"));
+            }
+            let mut ids = BTreeSet::new();
+            while let Some(id) = seq.next_element::<u64>()? {
+                if ids.len() >= MAX_MOTION_BINDINGS {
+                    return Err(A::Error::custom("Too many paced Motion DNA targets"));
+                }
+                if id == 0 || !ids.insert(id) {
+                    return Err(A::Error::custom(
+                        "Duplicate or zero paced Motion DNA overlay ID",
+                    ));
+                }
+            }
+            if ids.is_empty() {
+                return Err(A::Error::custom(
+                    "An empty paced Motion DNA sidecar must be omitted",
+                ));
+            }
+            Ok(ids)
+        }
+    }
+    d.deserialize_seq(PacedTargets)
 }
 
 fn deserialize_motion_bindings<'de, D: serde::Deserializer<'de>>(
@@ -1286,6 +1349,12 @@ struct ProjectEnvelope {
     _unexpected_motion_stabilize: (),
     #[serde(
         default,
+        rename = "motion_source_paced",
+        deserialize_with = "reject_misplaced_motion_source_paced"
+    )]
+    _unexpected_motion_source_paced: (),
+    #[serde(
+        default,
         rename = "temporal_strokes",
         deserialize_with = "reject_misplaced_temporal_strokes"
     )]
@@ -1389,6 +1458,12 @@ struct TypedProjectEnvelope {
         deserialize_with = "reject_misplaced_motion_stabilize"
     )]
     _unexpected_motion_stabilize: (),
+    #[serde(
+        default,
+        rename = "motion_source_paced",
+        deserialize_with = "reject_misplaced_motion_source_paced"
+    )]
+    _unexpected_motion_source_paced: (),
     #[serde(
         default,
         rename = "temporal_strokes",
@@ -2053,14 +2128,40 @@ impl Timeline {
         self.motion_bindings.get(&id)
     }
 
-    /// Set transferable motion on a V2+ overlay without modifying its
-    /// position/transform keyframes. A zero-strength binding is kept for editing.
+    /// Whether this target is authored to use elapsed source time.
+    pub fn motion_source_paced(&self, id: u64) -> bool {
+        self.motion_source_paced.contains(&id)
+    }
+
+    /// Set legacy length-fitted motion without altering other overlay effects.
+    /// A zero-strength binding is kept for editing.
     pub fn set_motion_binding(&mut self, id: u64, binding: Option<MotionBinding>) -> Result<()> {
+        self.set_motion_binding_with_pacing(id, binding, false)
+    }
+
+    /// Atomically edit the V2+ binding and its target-only pacing policy.
+    pub fn set_motion_binding_with_pacing(
+        &mut self,
+        id: u64,
+        binding: Option<MotionBinding>,
+        source_paced: bool,
+    ) -> Result<()> {
         ensure!(
             self.overlays.iter().any(|overlay| overlay.id == id),
             "Motion DNA target {id} must be an existing V2+ overlay"
         );
-        if self.motion_bindings.get(&id) == binding.as_ref() {
+        if source_paced {
+            ensure!(
+                id != 0
+                    && binding
+                        .as_ref()
+                        .is_some_and(|b| b.profile.source_clock().is_some()),
+                "Для темпа образца Motion DNA нужна привязка .kmotion v3 с исходными PTS"
+            );
+        }
+        if self.motion_bindings.get(&id) == binding.as_ref()
+            && self.motion_source_paced(id) == source_paced
+        {
             return Ok(());
         }
         self.require_editable_lane(Lane::Video(self.overlay_track(id)))?;
@@ -2088,6 +2189,11 @@ impl Timeline {
             self.motion_bindings.insert(id, binding);
         } else {
             self.motion_bindings.remove(&id);
+        }
+        if source_paced {
+            self.motion_source_paced.insert(id);
+        } else {
+            self.motion_source_paced.remove(&id);
         }
         Ok(())
     }
@@ -2143,6 +2249,8 @@ impl Timeline {
         });
         self.motion_bindings
             .retain(|id, _| overlay_durations.contains_key(id));
+        self.motion_source_paced
+            .retain(|id| overlay_durations.contains_key(id));
         if self
             .pip_chroma
             .is_some_and(|key| !overlay_durations.contains_key(&key.clip_id))
@@ -5207,7 +5315,9 @@ impl Timeline {
     /// Keep vanilla saves readable by Kadrs 0.12/0.13; older applications
     /// refuse variant data they cannot correctly render rather than drop it.
     pub(crate) fn project_schema_version(&self) -> u32 {
-        if self.has_rigged_transparent_scene_background() {
+        if !self.motion_source_paced.is_empty() {
+            MOTION_SOURCE_PACE_VERSION
+        } else if self.has_rigged_transparent_scene_background() {
             RIGGED_TRANSPARENT_SCENE_VERSION
         } else if self.has_animated_transparent_scene_background() {
             ANIMATED_TRANSPARENT_SCENE_VERSION
@@ -6705,6 +6815,20 @@ impl Timeline {
                 "Motion DNA on overlay {id} has no measured point"
             );
         }
+        ensure!(
+            self.motion_source_paced.len() <= MAX_MOTION_BINDINGS,
+            "At most {MAX_MOTION_BINDINGS} Motion DNA targets can have source pacing"
+        );
+        for &id in &self.motion_source_paced {
+            ensure!(
+                id != 0
+                    && self
+                        .motion_bindings
+                        .get(&id)
+                        .is_some_and(|binding| binding.profile.source_clock().is_some()),
+                "Темп образца Motion DNA на слое {id} требует действительной привязки с исходными PTS"
+            );
+        }
         if !self.color_grades.is_empty() || !self.motion_blurs.is_empty() {
             let primary_ids: HashSet<_> = self.base.clips.iter().map(|clip| clip.id).collect();
             for (id, grade) in &self.color_grades {
@@ -6950,6 +7074,18 @@ impl Timeline {
                                 .is_none()
                     }),
                 "{IMPACT_X_LOCATION_ERROR}"
+            );
+            ensure!(
+                data.project
+                    .as_ref()
+                    .is_none_or(|v| v.get("motion_source_paced").is_none())
+                    && data.timeline.as_ref().is_none_or(|v| {
+                        v.get("motion_source_paced").is_none()
+                            && v.get("base")
+                                .and_then(|b| b.get("motion_source_paced"))
+                                .is_none()
+                    }),
+                "{MOTION_SOURCE_PACE_LOCATION_ERROR}"
             );
             ensure!(
                 data.project
@@ -7210,9 +7346,15 @@ impl Timeline {
     }
 
     pub(crate) fn check_timeline_schema(&self, version: u32) -> Result<()> {
+        let pace_envelope = version == MOTION_SOURCE_PACE_VERSION;
         ensure!(
-            (version == RIGGED_TRANSPARENT_SCENE_VERSION)
-                == self.has_rigged_transparent_scene_background(),
+            pace_envelope == !self.motion_source_paced.is_empty(),
+            "{MOTION_SOURCE_PACE_LOCATION_ERROR}; версия {MOTION_SOURCE_PACE_VERSION} требует хотя бы один слой с темпом образца"
+        );
+        let rigged_transparent = self.has_rigged_transparent_scene_background();
+        ensure!(
+            (version >= RIGGED_TRANSPARENT_SCENE_VERSION || !rigged_transparent)
+                && (version != RIGGED_TRANSPARENT_SCENE_VERSION || rigged_transparent),
             "Для прозрачного фона со скелетом нужна версия проекта {RIGGED_TRANSPARENT_SCENE_VERSION}; эта версия требует хотя бы одну такую сцену"
         );
         let animated_transparent = self.has_animated_transparent_scene_background();
@@ -7228,13 +7370,13 @@ impl Timeline {
                 | RIGGED_TRANSPARENT_SCENE_VERSION
         );
         ensure!(
-            transparent_envelope == self.has_transparent_scene_background(),
+            pace_envelope || transparent_envelope == self.has_transparent_scene_background(),
             "Для статичного прозрачного фона 3D-сцены нужна версия проекта {TRANSPARENT_SCENE_VERSION}; эта версия требует хотя бы одну такую сцену"
         );
-        if transparent_envelope {
-            // v59–v61 can carry one previously valid lower binding along
-            // with an unplaced scene, but keep normal scope validation. They
-            // do not combine these mutually exclusive picture effects.
+        if transparent_envelope || pace_envelope {
+            // Newer envelopes retain one previously valid lower binding,
+            // without bypassing its normal scope. They do not combine these
+            // mutually exclusive picture effects.
             ensure!(
                 self.motion_stabilize.is_none() || self.impact_x_displacement.is_none(),
                 "Стабилизацию и смещение X Impact нельзя совмещать"

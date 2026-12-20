@@ -167,6 +167,7 @@ pub fn authorize_edit(before: &Timeline, after: &Timeline) -> Result<()> {
                     before.visual_fx.get(&key) == after.visual_fx.get(&key)
                         && before.transform_fx.get(&key) == after.transform_fx.get(&key)
                         && before.motion_bindings.get(&key) == after.motion_bindings.get(&key)
+                        && before.motion_source_paced(key) == after.motion_source_paced(key)
                         && before.color_grades.get(&key) == after.color_grades.get(&key)
                 }),
             "Видеодорожка №{id} заблокирована: её клипы, расположение и эффекты нельзя менять"

@@ -1214,6 +1214,7 @@ fn similarity_affine_filter(
     fit_h: u32,
     fps: u32,
     frames: u64,
+    source_ticks: Option<&str>,
 ) -> Result<(Affine, u64)> {
     let authored = authored.filter(|fx| !fx.keys.is_empty());
     let authored_scale = authored.map_or(1.0, |fx| {
@@ -1248,8 +1249,12 @@ fn similarity_affine_filter(
     // in physical square pixels. Alpha and crop are evaluated upstream.
     // perspective's on is one-based; end includes the last visible frame.
     let local = format!("(on-1)/{fps}");
-    let progress = format!("clip((on-1)/{},0,1)", frames - 1);
-    let (zoom, roll) = motion.expressions(&progress);
+    let (zoom, roll) = if let Some(ticks) = source_ticks {
+        motion.expressions_at_source_ticks(ticks)
+    } else {
+        let progress = format!("clip((on-1)/{},0,1)", frames - 1);
+        motion.expressions(&progress)
+    };
     let mut scale = zoom;
     let mut angle = roll;
     if let Some(fx) = authored {
@@ -3480,12 +3485,20 @@ fn render_timeline(
         let start = frame(overlay.start_ms, frames_per_second);
         let end = frame(overlay.end_ms(), frames_per_second).max(start + 1);
         let length = end - start;
-        let Some(motion) = timeline
-            .motion_binding(overlay.id)
-            .and_then(|binding| SimilarityGeometry::new(binding, length))
-        else {
+        let Some(binding) = timeline.motion_binding(overlay.id) else {
             continue;
         };
+        let Some(motion) = SimilarityGeometry::new(binding, length) else {
+            continue;
+        };
+        // The perspective filter counts its target-local frames from one.
+        // Match XY's Program-local ordinal, not the overlay media trim.
+        let source_ticks = timeline
+            .motion_source_paced(overlay.id)
+            .then(|| {
+                motion_dna_transfer::source_elapsed_ticks_expr(binding, "(on-1)", frames_per_second)
+            })
+            .transpose()?;
         let (x, y) = if animated {
             (0.0, 0.0)
         } else {
@@ -3499,6 +3512,7 @@ fn render_timeline(
             fit_h,
             frames_per_second,
             length,
+            source_ticks.as_deref(),
         )
         .with_context(|| format!("Cannot transfer similarity to overlay {}", overlay.id))?;
         similarity_work += u128::from(pixels) * u128::from(length);
@@ -4886,8 +4900,18 @@ fn render_timeline(
             } else {
                 format!("clip((round(t*{fps})-{start})/{},0,1)", length - 1)
             };
+            let source_ticks = (length > 1 && timeline.motion_source_paced(overlay.id))
+                .then(|| {
+                    let ordinal = format!("(round(t*{fps})-{start})");
+                    motion_dna_transfer::source_elapsed_ticks_expr(binding, &ordinal, fps)
+                })
+                .transpose()?;
             let translate = |axis, anchor: &str, extent: &str| {
-                let delta = motion_dna_transfer::component_expr(binding, axis, &progress);
+                let delta = if let Some(ticks) = &source_ticks {
+                    motion_dna_transfer::component_expr_at_source_ticks(binding, axis, ticks)
+                } else {
+                    motion_dna_transfer::component_expr(binding, axis, &progress)
+                };
                 // Unlike the authored static geometry, the translated anchor
                 // can be negative: let the canvas clip naturally, retaining
                 // the same nearest-pixel then even-chroma alignment as above.
@@ -5584,6 +5608,89 @@ mod tests {
         assert_eq!(fps_time(29, 29), "1.000000");
         assert_eq!(movie_timescale(29), 1_392_000);
         assert_eq!(frame(250, 20), 5);
+    }
+
+    #[test]
+    fn source_paced_affine_retains_authored_transform_clock_and_conservative_pad() {
+        use crate::motion_dna::{
+            MotionBinding, MotionProfile, MotionQuality, MotionSample, MotionSimilarity,
+            MotionSourceClock, SimilaritySample,
+        };
+        use crate::transform::TransformKey;
+
+        let binding = MotionBinding {
+            profile: MotionProfile {
+                samples: [0, 53, 363]
+                    .into_iter()
+                    .map(|at_ms| MotionSample {
+                        at_ms,
+                        x: 0.0,
+                        y: 0.0,
+                        confidence: 1.0,
+                        quality: if at_ms == 0 {
+                            MotionQuality::Anchor
+                        } else {
+                            MotionQuality::Measured
+                        },
+                    })
+                    .collect(),
+                similarity: Some(MotionSimilarity {
+                    samples: [(0.0, 0.0), (0.25, 16.0), (0.5, 25.0)]
+                        .into_iter()
+                        .map(|(log2_zoom, roll_deg)| SimilaritySample {
+                            log2_zoom,
+                            roll_deg,
+                        })
+                        .collect(),
+                    translation_enabled: false,
+                    zoom_enabled: true,
+                    roll_enabled: true,
+                    source_clock: Some(MotionSourceClock {
+                        time_base_num: 1,
+                        time_base_den: 1_000,
+                        first_pts: 95,
+                        ticks: vec![0, 53, 363],
+                    }),
+                }),
+            },
+            strength: 1.0,
+        };
+        let authored = TransformFx {
+            keys: vec![
+                TransformKey {
+                    scale: 0.9,
+                    rotation_deg: -10.0,
+                    ..TransformKey::default()
+                },
+                TransformKey {
+                    at_ms: 170,
+                    scale: 1.12,
+                    rotation_deg: 6.0,
+                    ..TransformKey::default()
+                },
+            ],
+        };
+        assert!(SimilarityGeometry::new(&binding, 1).is_none());
+        let motion = SimilarityGeometry::new(&binding, 12).unwrap();
+        let ticks = motion_dna_transfer::source_elapsed_ticks_expr(&binding, "(on-1)", 60).unwrap();
+        let (legacy, old_work) =
+            similarity_affine_filter(&motion, Some(&authored), 96, 64, 60, 12, None).unwrap();
+        let (source, new_work) =
+            similarity_affine_filter(&motion, Some(&authored), 96, 64, 60, 12, Some(&ticks))
+                .unwrap();
+        assert_eq!(
+            (source.pad_x, source.pad_y, new_work),
+            (legacy.pad_x, legacy.pad_y, old_work)
+        );
+        let fit_clock = "clip((on-1)/11,0,1)";
+        assert!(legacy.filter.contains(fit_clock));
+        assert!(!source.filter.contains(fit_clock));
+        assert!(source.filter.contains(ticks.as_str()));
+        for axis in 0..2 {
+            let unchanged = authored.component_expr(axis, "(on-1)/60");
+            assert!(legacy.filter.contains(unchanged.as_str()));
+            assert!(source.filter.contains(unchanged.as_str()));
+        }
     }
 
     #[test]

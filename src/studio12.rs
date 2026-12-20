@@ -103,6 +103,39 @@ fn log2_scale(percent: f32) -> f32 {
     (percent.clamp(MIN_ZOOM_PCT, MAX_ZOOM_PCT) / 100.0).log2()
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum MotionPacing {
+    #[default]
+    LayerLength,
+    Source,
+}
+
+impl MotionPacing {
+    fn installed(source_paced: bool) -> Self {
+        if source_paced {
+            Self::Source
+        } else {
+            Self::LayerLength
+        }
+    }
+
+    fn source_paced(self) -> bool {
+        self == Self::Source
+    }
+
+    fn source_available(profile: &MotionProfile) -> bool {
+        source_clock(profile).is_some() && profile.has_measurement() && profile.validate().is_ok()
+    }
+
+    fn validate(self, profile: &MotionProfile) -> Result<()> {
+        anyhow::ensure!(
+            !self.source_paced() || Self::source_available(profile),
+            "Для темпа образца нужен профиль v3 с исходными PTS и надёжным замером."
+        );
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub(super) struct MotionDnaUi {
     open: bool,
@@ -111,7 +144,9 @@ pub(super) struct MotionDnaUi {
     duration_ms: u64,
     target: Option<u64>,
     observed: Option<MotionBinding>,
+    observed_pacing: MotionPacing,
     working: Option<MotionBinding>,
+    working_pacing: MotionPacing,
     // Draft presets and analysis are reusable when the user selects another layer.
     // An unmodified copy of an attachment instead follows selection and undo.
     reusable: bool,
@@ -372,7 +407,39 @@ impl Drop for AnalysisTask {
 struct Target {
     id: u64,
     path: PathBuf,
+    start_ms: u64,
     duration_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SourcePaceEnd {
+    AnchorOnly,
+    Prefix,
+    AtLast,
+    Hold,
+}
+
+// Display describes the authored FPS only. Compare exact relative PTS to the
+// last *visible* local output ordinal, not to the integer duration or IN.
+fn source_pace_end(clock: &MotionSourceClock, target: &Target, fps: u32) -> Option<SourcePaceEnd> {
+    if fps == 0 {
+        return None;
+    }
+    let last_tick = u128::from(*clock.ticks.last()?);
+    let ordinal = |ms| (u128::from(ms) * u128::from(fps) + 500) / 1000;
+    let start = ordinal(target.start_ms);
+    let end = ordinal(target.start_ms.checked_add(target.duration_ms)?);
+    let last = end.saturating_sub(start).saturating_sub(1);
+    if last == 0 {
+        return Some(SourcePaceEnd::AnchorOnly);
+    }
+    let layer = last * u128::from(clock.time_base_den);
+    let source = last_tick * u128::from(clock.time_base_num) * u128::from(fps);
+    Some(match layer.cmp(&source) {
+        std::cmp::Ordering::Less => SourcePaceEnd::Prefix,
+        std::cmp::Ordering::Equal => SourcePaceEnd::AtLast,
+        std::cmp::Ordering::Greater => SourcePaceEnd::Hold,
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -393,6 +460,7 @@ impl MotionDnaUi {
         reference: Option<&Media>,
         target: Option<u64>,
         binding: Option<&MotionBinding>,
+        source_paced: bool,
     ) {
         if self.reference.as_deref() != reference.map(|media| media.path.as_path()) {
             if let Some(task) = &self.task {
@@ -405,17 +473,24 @@ impl MotionDnaUi {
             self.duration_ms = reference.map_or(0, |media| media.duration_ms.min(MAX_RANGE_MS));
         }
         let target_changed = self.target != target;
-        if target_changed || self.observed.as_ref() != binding {
+        let pacing = MotionPacing::installed(binding.is_some() && source_paced);
+        if target_changed || self.observed.as_ref() != binding || self.observed_pacing != pacing {
             self.target = target;
             self.observed = binding.cloned();
+            self.observed_pacing = pacing;
             if !self.reusable {
                 self.copy_attached();
+            } else if target_changed {
+                // Reusable coefficients can travel to another layer; that
+                // layer's timing choice is not part of the detached profile.
+                self.working_pacing = MotionPacing::default();
             }
         }
     }
 
     fn copy_attached(&mut self) {
         self.working = self.observed.clone();
+        self.working_pacing = self.observed_pacing;
         self.reusable = false;
         self.analyzed = None;
         self.aspect = AspectDraft::default();
@@ -454,6 +529,7 @@ impl MotionDnaUi {
         }
         let strength = previous.map_or(1.0, |binding| binding.strength);
         self.working = Some(MotionBinding { profile, strength });
+        self.working_pacing = MotionPacing::default();
         self.reusable = true;
         self.subject_draft = None;
         self.analyzed = origin;
@@ -784,6 +860,7 @@ impl Studio {
                 .map(|item| Target {
                     id,
                     path: item.media.path.clone(),
+                    start_ms: item.start_ms,
                     duration_ms: item.duration_ms(),
                 }),
             _ => None,
@@ -793,6 +870,7 @@ impl Studio {
             reference.as_ref(),
             target_id,
             target_id.and_then(|id| self.cut.motion_binding(id)),
+            target_id.is_some_and(|id| self.cut.motion_source_paced(id)),
         );
 
         let mut open = self.motion12.open;
@@ -800,6 +878,7 @@ impl Studio {
         let export_active = self.progress.is_some();
         let bind_limit = self.cut.motion_bindings.len() >= MAX_MOTION_BINDINGS;
         let canvas = [self.cut.base.width, self.cut.base.height];
+        let project_fps = self.cut.base.fps;
         egui::Window::new("Motion DNA")
             .id(egui::Id::new("studio-motion-dna"))
             .open(&mut open)
@@ -818,6 +897,7 @@ impl Studio {
                     export_active,
                     bind_limit,
                     canvas,
+                    project_fps,
                 );
             });
         if !open {
@@ -1055,6 +1135,8 @@ impl Studio {
                         item.id == target.id
                             && item.media.path.as_os_str() == target.path.as_os_str()
                             && item.duration_ms() == target.duration_ms
+                            && (!self.motion12.working_pacing.source_paced()
+                                || item.start_ms == target.start_ms)
                     })
                 {
                     self.motion12
@@ -1089,6 +1171,12 @@ impl Studio {
                         return;
                     }
                 };
+                let pacing = self.motion12.working_pacing;
+                if let Err(error) = pacing.validate(&profile) {
+                    self.motion12
+                        .error(format!("Профиль не применён: {error:#}"));
+                    return;
+                }
                 let binding = MotionBinding {
                     profile,
                     strength: working.strength,
@@ -1105,10 +1193,19 @@ impl Studio {
                     return;
                 }
                 if self
-                    .mutate(|timeline| timeline.set_motion_binding(target.id, Some(binding)))
+                    .mutate(|timeline| {
+                        timeline.set_motion_binding_with_pacing(
+                            target.id,
+                            Some(binding),
+                            pacing.source_paced(),
+                        )
+                    })
                     .is_some()
                 {
                     self.motion12.observed = self.cut.motion_binding(target.id).cloned();
+                    self.motion12.observed_pacing =
+                        MotionPacing::installed(self.cut.motion_source_paced(target.id));
+                    self.motion12.working_pacing = self.motion12.observed_pacing;
                     if used_fit {
                         // The installed curve contains the fitted coefficients. It
                         // is now a normal editable v3 binding, not a second fit input.
@@ -1131,6 +1228,7 @@ impl Studio {
                     .is_some()
                 {
                     self.motion12.observed = None;
+                    self.motion12.observed_pacing = MotionPacing::default();
                     self.motion12.copy_attached();
                     self.motion12
                         .message("Удалено со слоя. Отмена вернёт привязку.");
@@ -1229,6 +1327,7 @@ fn motion_panel(
     export_active: bool,
     bind_limit: bool,
     canvas: [u32; 2],
+    project_fps: u32,
 ) -> Option<Action> {
     let mut action = None;
     section(ui, "ПЕРЕНОС ДВИЖЕНИЯ", design::MINT);
@@ -1251,7 +1350,14 @@ fn motion_panel(
                 .on_hover_text(target.path.display().to_string());
             ui.weak(format!("{:.2} s • V2+", target.duration_ms as f64 / 1000.0));
             if state.observed.is_some() {
-                ui.label(Rich::new("Привязан").color(design::MINT));
+                ui.label(
+                    Rich::new(if state.observed_pacing.source_paced() {
+                        "Привязан · темп образца"
+                    } else {
+                        "Привязан"
+                    })
+                    .color(design::MINT),
+                );
             }
         } else {
             ui.weak("Выберите слой V2 или выше на таймлайне.");
@@ -1403,7 +1509,7 @@ fn motion_panel(
                     egui::Button::new("Сохранить .kmotion"),
                 )
                 .on_hover_text(
-                    "Сохраняет кривые и включённые каналы. Без исходников, целевого слоя и силы.",
+                    "Сохраняет кривые и включённые каналы, без исходников, слоя, силы и режима темпа.",
                 )
                 .clicked()
             {
@@ -1644,20 +1750,35 @@ fn motion_panel(
         ui.weak("Измерьте движение образца или откройте .kmotion, чтобы увидеть кривые.");
     }
     let can_add = !bind_limit || state.observed.is_some();
+    let can_apply = !busy
+        && !export_active
+        && target.is_some()
+        && can_add
+        && !same_draft_input
+        && !stale_subject
+        && !state.aspect.reset_notice
+        && state
+            .working
+            .as_ref()
+            .is_some_and(|w| w.profile.has_measurement());
+    let mut pacing_valid = true;
+    if let Some(working) = &state.working {
+        let available = MotionPacing::source_available(&working.profile);
+        draw_motion_pacing(
+            ui,
+            &mut state.working_pacing,
+            source_clock(&working.profile),
+            target,
+            project_fps,
+            can_apply,
+            available,
+        );
+        pacing_valid = !state.working_pacing.source_paced() || available;
+    }
     ui.horizontal_wrapped(|ui| {
         if ui
             .add_enabled(
-                !busy
-                    && !export_active
-                    && target.is_some()
-                    && can_add
-                    && !same_draft_input
-                    && !stale_subject
-                    && !state.aspect.reset_notice
-                    && state
-                        .working
-                        .as_ref()
-                        .is_some_and(|working| working.profile.has_measurement()),
+                can_apply && pacing_valid,
                 egui::Button::new(if state.observed.is_some() {
                     "Обновить слой"
                 } else {
@@ -1676,6 +1797,8 @@ fn motion_panel(
                 "Явно выберите исходную кривую или снова включите сохранение пропорций XY."
             } else if same_draft_input || target.is_none() {
                 "Выберите слой V2+ с другим исходным видео."
+            } else if !pacing_valid {
+                "Измерьте профиль с исходными PTS или явно выберите перенос по длине слоя."
             } else {
                 "Нужна хотя бы одна надёжно измеренная точка."
             })
@@ -1713,17 +1836,69 @@ fn motion_panel(
     ui.add_space(design::SPACE);
     if let Some(binding) = &state.working {
         if binding.profile.similarity.is_some() {
-            let version = if source_clock(&binding.profile).is_some() {
+            let version = if state.working_pacing.source_paced() {
+                62
+            } else if source_clock(&binding.profile).is_some() {
                 27
             } else {
                 26
             };
-            ui.weak(format!("Перенос по видимой длине слоя: зум и поворот вокруг его центра, затем XY. Привязка требует формат проекта v{version}."));
+            ui.weak(format!("Зум и поворот вокруг центра слоя, затем XY. Привязка требует формат проекта v{version}."));
         } else {
             ui.weak("Прежний профиль переносит только XY по видимой длине слоя. Ключи самого слоя не меняются.");
         }
     }
     action
+}
+
+fn draw_motion_pacing(
+    ui: &mut egui::Ui,
+    pacing: &mut MotionPacing,
+    clock: Option<&MotionSourceClock>,
+    target: Option<&Target>,
+    fps: u32,
+    can_apply: bool,
+    source_available: bool,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Темп переноса");
+        let by_layer = egui::Button::new("По длине слоя").selected(*pacing == MotionPacing::LayerLength);
+        if ui.add_enabled(can_apply, by_layer)
+            .on_hover_text("Вся кривая от первого до последнего видимого кадра слоя; прежнее поведение.")
+            .clicked()
+        {
+            *pacing = MotionPacing::LayerLength;
+        }
+        let by_source = egui::Button::new("Темп образца").selected(*pacing == MotionPacing::Source);
+        if ui.add_enabled(can_apply && source_available, by_source)
+            .on_hover_text("Интервалы исходных PTS от первого видимого кадра слоя. Скорость самого видео и звука не меняется.")
+            .on_disabled_hover_text(if !source_available {
+                "Нужен профиль v3 с исходными PTS и надёжным замером."
+            } else {
+                "Сначала выберите допустимый слой и закончите текущую проверку."
+            })
+            .clicked()
+        {
+            *pacing = MotionPacing::Source;
+        }
+    });
+    if pacing.source_paced() {
+        ui.weak("Меняется темп кривой движения, а не видео. Режим хранится у слоя, не в .kmotion.");
+        if let Some(end) = clock
+            .zip(target)
+            .and_then(|(clock, target)| source_pace_end(clock, target, fps))
+        {
+            let detail = match end {
+                SourcePaceEnd::AnchorOnly => "один видимый кадр, только начальная поза.",
+                SourcePaceEnd::Prefix => "короткий слой использует начало кривой без ускорения.",
+                SourcePaceEnd::AtLast => {
+                    "последняя точка кривой совпадает с последним кадром слоя."
+                }
+                SourcePaceEnd::Hold => "после последней точки её поза удерживается до конца слоя.",
+            };
+            ui.weak(format!("При {fps} кадр/с проекта: {detail}"));
+        }
+    }
 }
 
 fn show_point_clock(ui: &mut egui::Ui, profile: &MotionProfile, index: usize) {
@@ -2040,6 +2215,81 @@ mod motion_ui_tests {
             ticks: vec![0, 1000],
         });
         result
+    }
+
+    #[test]
+    fn source_pacing_is_per_layer_and_follows_clock_only_history() -> Result<()> {
+        let profile = observed_profile();
+        let binding = MotionBinding {
+            profile: profile.clone(),
+            strength: 0.75,
+        };
+        let mut ui = MotionDnaUi::default();
+        ui.sync_selection(None, Some(1), Some(&binding), true);
+        assert_eq!(ui.working_pacing, MotionPacing::Source);
+        assert_eq!(ui.working.as_ref(), Some(&binding));
+        ui.sync_selection(None, Some(1), Some(&binding), false);
+        assert_eq!(ui.working_pacing, MotionPacing::LayerLength);
+        ui.sync_selection(None, Some(1), Some(&binding), true);
+        assert_eq!(ui.working_pacing, MotionPacing::Source);
+        ui.use_profile(profile.clone(), None);
+        assert_eq!(ui.working_pacing, MotionPacing::LayerLength);
+        assert_eq!(ui.working.as_ref().unwrap().profile, profile);
+        ui.working_pacing = MotionPacing::Source;
+        ui.sync_selection(None, Some(2), Some(&binding), false);
+        assert_eq!(ui.working_pacing, MotionPacing::LayerLength);
+        assert_eq!(ui.working.as_ref().unwrap().profile, profile);
+        ui.copy_attached();
+        assert_eq!(ui.working.as_ref(), Some(&binding));
+        assert_eq!(ui.working_pacing, MotionPacing::LayerLength);
+        MotionPacing::Source.validate(&profile)?;
+        let old_profile = self::profile(0.25);
+        assert!(MotionPacing::Source.validate(&old_profile).is_err());
+        MotionPacing::LayerLength.validate(&old_profile)?;
+        let mut unmeasured = profile;
+        unmeasured.samples[1].confidence = 0.0;
+        assert!(MotionPacing::Source.validate(&unmeasured).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn source_pace_tail_uses_visible_frame_and_relative_pts() {
+        let profile = observed_profile();
+        let clock = source_clock(&profile).unwrap();
+        let target = |duration_ms| Target {
+            id: 1,
+            path: "preview-target.mp4".into(),
+            start_ms: 250,
+            duration_ms,
+        };
+        assert_eq!(
+            source_pace_end(clock, &target(10), 24),
+            Some(SourcePaceEnd::AnchorOnly)
+        );
+        assert_eq!(
+            source_pace_end(clock, &target(500), 24),
+            Some(SourcePaceEnd::Prefix)
+        );
+        assert_eq!(
+            source_pace_end(clock, &target(1000), 24),
+            Some(SourcePaceEnd::Prefix)
+        );
+        assert_eq!(
+            source_pace_end(clock, &target(1042), 24),
+            Some(SourcePaceEnd::AtLast)
+        );
+        assert_eq!(
+            source_pace_end(clock, &target(2000), 24),
+            Some(SourcePaceEnd::Hold)
+        );
+        let mut fractional = clock.clone();
+        fractional.time_base_den = 25_001;
+        fractional.first_pts = 98_764;
+        fractional.ticks[1] = 25_000;
+        assert_eq!(
+            source_pace_end(&fractional, &target(1042), 24),
+            Some(SourcePaceEnd::Hold)
+        );
     }
 
     fn aspect_test_source(dir: &Path, basename: &str) -> Result<(PathBuf, AspectSourceStamp)> {

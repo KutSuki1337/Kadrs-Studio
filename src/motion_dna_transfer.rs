@@ -121,11 +121,79 @@ pub(crate) fn component_expr(binding: &MotionBinding, axis: usize, progress_expr
     )
 }
 
+/// Convert a trusted, crate-generated integer target-local output ordinal
+/// to the observed profile's *relative* ticks at the source's original pace.
+/// The exact FFmpeg output rate is the denominator's FPS, not the authored
+/// project setting if a caller rendered at another rate. No source path,
+/// first PTS or displayed millisecond label enters the expression.
+pub(crate) fn source_elapsed_ticks_expr(
+    binding: &MotionBinding,
+    ordinal_expr: &str,
+    fps: u32,
+) -> anyhow::Result<String> {
+    use anyhow::{ensure, Context};
+    ensure!(
+        (1..=240).contains(&fps),
+        "Invalid Motion DNA output frame rate"
+    );
+    binding.validate()?;
+    let clock = binding
+        .profile
+        .source_clock()
+        .context("Original Motion DNA pace requires measured source PTS")?;
+    let last_tick = *clock.ticks.last().expect("validated nonempty source clock");
+    let source_den = u64::from(clock.time_base_den);
+    let output_den = u64::from(fps) * u64::from(clock.time_base_num);
+    let hold_from =
+        (u128::from(last_tick) * u128::from(output_den)).div_ceil(u128::from(source_den));
+    // The certified range is <=8 s, so the inner limit is <=1920 and
+    // the integer product preceding division is well under f64's 2^53
+    // exact range. The outer clamp keeps the final authored tick even
+    // when the first held output frame extends past the source endpoint.
+    Ok(format!(
+        "clip(clip(({ordinal_expr}),0,{hold_from})*{source_den}/{output_den},0,{last_tick})"
+    ))
+}
+
+/// Sample one enabled signed axis at the supplied trusted relative tick
+/// expression, using the same interpolation as the normalized path.
+pub(crate) fn component_expr_at_source_ticks(
+    binding: &MotionBinding,
+    axis: usize,
+    ticks_expr: &str,
+) -> String {
+    assert!(axis < 2, "Motion DNA axis must be x or y");
+    let Some((profile, strength)) = usable(binding) else {
+        return "0".into();
+    };
+    curve_expr_with_time(
+        profile,
+        |i| value(&profile.samples[i], axis),
+        strength,
+        |_| format!("({ticks_expr})"),
+    )
+}
+
+fn normalized_time_expr(progress_expr: &str, last_tick: u64) -> String {
+    format!("(({progress_expr})*{last_tick})")
+}
+
 fn curve_expr(
     profile: &MotionProfile,
     value: impl Fn(usize) -> f64,
     strength: f64,
     progress_expr: &str,
+) -> String {
+    curve_expr_with_time(profile, value, strength, |last_tick| {
+        normalized_time_expr(progress_expr, last_tick)
+    })
+}
+
+fn curve_expr_with_time(
+    profile: &MotionProfile,
+    value: impl Fn(usize) -> f64,
+    strength: f64,
+    make_time: impl FnOnce(u64) -> String,
 ) -> String {
     let first = value(0);
     if (0..profile.samples.len()).all(|i| value(i) == first) {
@@ -133,7 +201,7 @@ fn curve_expr(
     }
     let last = profile.samples.len() - 1;
     let last_tick = profile.curve_tick(last);
-    let time = format!("(({progress_expr})*{last_tick})");
+    let time = make_time(last_tick);
     let mut expression = format!(
         "(if(gte({time},{last_tick}),{},if(gt({time},0),",
         number(value(last))
@@ -234,6 +302,15 @@ impl<'a> SimilarityGeometry<'a> {
     }
 
     pub(crate) fn expressions(&self, progress_expr: &str) -> (String, String) {
+        self.expressions_with_time(|last_tick| normalized_time_expr(progress_expr, last_tick))
+    }
+
+    /// The same centered affine channels, evaluated at source-relative ticks.
+    pub(crate) fn expressions_at_source_ticks(&self, ticks_expr: &str) -> (String, String) {
+        self.expressions_with_time(|_| format!("({ticks_expr})"))
+    }
+
+    fn expressions_with_time(&self, make_time: impl Fn(u64) -> String) -> (String, String) {
         let binding = self.binding;
         let layer = binding
             .profile
@@ -241,7 +318,7 @@ impl<'a> SimilarityGeometry<'a> {
             .as_ref()
             .expect("validated similarity");
         let curve = |axis| {
-            curve_expr(
+            curve_expr_with_time(
                 &binding.profile,
                 |i| {
                     f64::from(if axis == 0 {
@@ -251,7 +328,7 @@ impl<'a> SimilarityGeometry<'a> {
                     })
                 },
                 f64::from(binding.strength),
-                progress_expr,
+                &make_time,
             )
         };
         let scale = if self.zoom_active {
@@ -589,5 +666,283 @@ mod tests {
                 usize::from((0..2).any(|i| (exact[i] - approximate[i]).abs() > 3.0));
         }
         assert!(distinguishing_frames >= 6);
+    }
+    // Real times are irregular and neither the output tick nor the observed
+    // knot times admit conversion to exact whole milliseconds.
+    const PACE_TB_DEN: u64 = 119_999;
+    const PACE_TICKS: [u64; 12] = [
+        0, 10010, 21980, 31820, 45325, 56021, 67387, 79600, 90535, 102400, 111350, 120120,
+    ];
+    // XY, log scale, clockwise degrees. Signed motion and abrupt slope
+    // changes distinguish the physical and normalized clocks in all axes.
+    const PACE_POSE: [[f32; 4]; 12] = [
+        [0.0, 0.0, 0.0, 0.0],
+        [0.64, -0.23, -0.125, 17.0],
+        [-0.75, 0.64, 0.375, -34.0],
+        [0.87, -0.42, 0.225, 28.0],
+        [-0.28, 0.33, -0.275, -27.0],
+        [0.53, -0.64, 0.45, 37.0],
+        [-0.53, 0.21, -0.23, -15.0],
+        [0.42, -0.28, 0.53, 43.0],
+        [-0.14, 0.34, 0.24, -23.0],
+        [0.61, -0.53, -0.15, 32.0],
+        [-0.49, 0.64, -0.37, -43.0],
+        [0.8, -0.33, 0.37, 39.0],
+    ];
+    const PACE_STRENGTH: f32 = 1.125;
+
+    fn paced_binding() -> MotionBinding {
+        use crate::motion_dna::{MotionSimilarity, MotionSourceClock, SimilaritySample};
+        MotionBinding {
+            profile: MotionProfile {
+                samples: PACE_TICKS
+                    .into_iter()
+                    .zip(PACE_POSE)
+                    .enumerate()
+                    .map(|(i, (tick, [x, y, ..]))| {
+                        point(
+                            ((tick * 1000 + PACE_TB_DEN / 2) / PACE_TB_DEN) as u32,
+                            x,
+                            y,
+                            if i == 0 {
+                                MotionQuality::Anchor
+                            } else {
+                                MotionQuality::Measured
+                            },
+                        )
+                    })
+                    .collect(),
+                similarity: Some(MotionSimilarity {
+                    samples: PACE_POSE
+                        .into_iter()
+                        .map(|[_, _, log2_zoom, roll_deg]| SimilaritySample {
+                            log2_zoom,
+                            roll_deg,
+                        })
+                        .collect(),
+                    translation_enabled: true,
+                    zoom_enabled: true,
+                    roll_enabled: true,
+                    source_clock: Some(MotionSourceClock {
+                        time_base_num: 1,
+                        time_base_den: PACE_TB_DEN as u32,
+                        first_pts: 149,
+                        ticks: PACE_TICKS.to_vec(),
+                    }),
+                }),
+            },
+            strength: PACE_STRENGTH,
+        }
+    }
+
+    fn oracle_pose(tick_num: u64, tick_den: u64, ticks: [u64; 12]) -> [f64; 4] {
+        let sample = tick_num.min(ticks[11] * tick_den);
+        let right = (1..=11).find(|&i| ticks[i] * tick_den >= sample).unwrap();
+        let a = ticks[right - 1] * tick_den;
+        let b = ticks[right] * tick_den;
+        let pose = std::array::from_fn::<_, 4, _>(|axis| {
+            let at_a = f64::from(PACE_POSE[right - 1][axis]) * (b - sample) as f64;
+            let at_b = f64::from(PACE_POSE[right][axis]) * (sample - a) as f64;
+            (at_a + at_b) / (b - a) as f64 * f64::from(PACE_STRENGTH)
+        });
+        [
+            32768.0 + 10000.0 * pose[0],
+            32768.0 + 10000.0 * pose[1],
+            6000.0 + 14000.0 * pose[2].exp2(),
+            32768.0 + 400.0 * pose[3],
+        ]
+    }
+
+    fn measured_pace_codes(
+        tools: &MediaTools,
+        binding: &MotionBinding,
+        fps: u32,
+        frames: usize,
+        ordinal: &str,
+    ) -> Vec<[u16; 4]> {
+        let ticks = source_elapsed_ticks_expr(binding, ordinal, fps).unwrap();
+        let x = component_expr_at_source_ticks(binding, 0, &ticks);
+        let y = component_expr_at_source_ticks(binding, 1, &ticks);
+        let (zoom, roll) = SimilarityGeometry::new(binding, 2)
+            .unwrap()
+            .expressions_at_source_ticks(&ticks);
+        // FFmpeg is the actual AVExpr engine used by composition. Two
+        // spatial quadrants put signed X/Y in different luma cells.
+        let graph = format!(
+            "color=black:s=4x2:r={fps},format=yuv444p16le,geq=\
+             lum='if(lt(X,2),32768+10000*({x}),32768+10000*({y}))':\
+             cb='6000+14000*({zoom})':cr='32768+400*({roll})'"
+        );
+        let output = command(tools.ffmpeg())
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-filter_threads",
+                "1",
+                "-f",
+                "lavfi",
+                "-i",
+                &graph,
+                "-frames:v",
+                &frames.to_string(),
+                "-threads:v",
+                "1",
+                "-pix_fmt",
+                "yuv444p16le",
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ])
+            .output()
+            .expect("FFmpeg test process starts");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout.len(), frames * 48);
+        output
+            .stdout
+            .chunks_exact(48)
+            .map(|p| [0, 4, 16, 32].map(|i| u16::from_le_bytes([p[i], p[i + 1]])))
+            .collect()
+    }
+
+    #[test]
+    fn actual_avexpr_original_pace_shares_prefix_and_holds_true_terminal_pose() {
+        let tools = MediaTools::discover().expect("FFmpeg/FFprobe");
+        let binding = paced_binding();
+        binding.validate().unwrap();
+        let display = PACE_TICKS.map(|tick| (tick * 1000 + PACE_TB_DEN / 2) / PACE_TB_DEN);
+        for (fps, first_held) in [(24, 25), (60, 61), (120, 121)] {
+            let short = fps as usize / 2;
+            let long = fps as usize * 2;
+            let long_codes = measured_pace_codes(&tools, &binding, fps, long + 2, "N-2");
+            let short_codes = measured_pace_codes(&tools, &binding, fps, short, "N");
+            assert_eq!(short_codes, long_codes[2..2 + short]);
+            assert_eq!(long_codes[..2], [[32768, 32768, 20000, 32768]; 2]);
+            let mut distinguishing = 0;
+            for k in 0..long {
+                let elapsed = k as u64 * PACE_TB_DEN;
+                let wanted = oracle_pose(elapsed, u64::from(fps), PACE_TICKS);
+                for (i, code) in long_codes[k + 2].into_iter().enumerate() {
+                    assert!(
+                        (f64::from(code) - wanted[i]).abs() <= 1.01,
+                        "fps {fps}, local {k}, channel {i}: got {code} expected {}",
+                        wanted[i],
+                    );
+                }
+                let rounded = oracle_pose(k as u64 * 1000, u64::from(fps), display);
+                distinguishing +=
+                    usize::from(wanted.iter().zip(rounded).any(|(a, b)| (a - b).abs() > 2.0));
+            }
+            assert!(distinguishing >= 8, "{fps}fps: {distinguishing}");
+            let terminal = long_codes[first_held + 2];
+            assert_ne!(long_codes[first_held + 1], terminal);
+            assert!(long_codes[first_held + 2..]
+                .iter()
+                .all(|&row| row == terminal));
+            assert_ne!(short_codes.last().copied(), Some(terminal));
+
+            let quarter = fps as usize / 4;
+            let tail = PACE_TICKS[11];
+            // Reproduce the incumbent fit for each authored length without
+            // consulting the shared renderer's progress/clock code.
+            for length in [short, long] {
+                let fit = oracle_pose(quarter as u64 * tail, (length - 1) as u64, PACE_TICKS);
+                assert!(short_codes[quarter]
+                    .into_iter()
+                    .zip(fit)
+                    .all(|(code, fit)| (f64::from(code) - fit).abs() > 10.0));
+            }
+        }
+        let invalid = measured_pace_codes(&tools, &binding, 24, 1, "0/0");
+        assert_eq!(invalid[0], [32768, 32768, 20000, 32768]);
+    }
+
+    #[test]
+    fn source_clock_validation_flags_and_exact_legacy_expression() {
+        let paced = paced_binding();
+        let affine = SimilarityGeometry::new(&paced, 2).unwrap();
+        let ticks = source_elapsed_ticks_expr(&paced, "on-1", 120).unwrap();
+        assert_eq!(ticks, "clip(clip((on-1),0,121)*119999/120,0,120120)");
+        let mut shifted_pts = paced.clone();
+        fn clock_mut(b: &mut MotionBinding) -> &mut crate::motion_dna::MotionSourceClock {
+            b.profile
+                .similarity
+                .as_mut()
+                .unwrap()
+                .source_clock
+                .as_mut()
+                .unwrap()
+        }
+        clock_mut(&mut shifted_pts).first_pts = 1298;
+        assert_eq!(
+            source_elapsed_ticks_expr(&shifted_pts, "on-1", 120).unwrap(),
+            ticks
+        );
+        // A non-unit time base changes the integer ratio exactly.
+        let clock = clock_mut(&mut shifted_pts);
+        clock.time_base_num = 2;
+        clock.time_base_den *= 2;
+        assert_eq!(
+            source_elapsed_ticks_expr(&shifted_pts, "on-1", 120).unwrap(),
+            "clip(clip((on-1),0,121)*239998/240,0,120120)"
+        );
+        assert!(source_elapsed_ticks_expr(&paced, "N", 0).is_err());
+        assert!(source_elapsed_ticks_expr(&paced, "N", 241).is_err());
+        assert!(source_elapsed_ticks_expr(&paced, "N", 240).is_ok());
+        let mut bad_display = paced.clone();
+        bad_display.profile.samples[2].at_ms += 1;
+        assert!(source_elapsed_ticks_expr(&bad_display, "N", 24).is_err());
+        let mut no_v3 = paced.clone();
+        no_v3.profile.similarity.as_mut().unwrap().source_clock = None;
+        assert!(source_elapsed_ticks_expr(&no_v3, "N", 24)
+            .unwrap_err()
+            .to_string()
+            .contains("source PTS"));
+        let mut no_measurement = paced.clone();
+        for row in &mut no_measurement.profile.samples[1..] {
+            row.quality = MotionQuality::Unreliable;
+            row.confidence = 0.0;
+        }
+        assert!(source_elapsed_ticks_expr(&no_measurement, "N", 24).is_err());
+
+        let mut rotation_only = paced.clone();
+        let similarity = rotation_only.profile.similarity.as_mut().unwrap();
+        similarity.translation_enabled = false;
+        similarity.zoom_enabled = false;
+        assert_eq!(
+            component_expr_at_source_ticks(&rotation_only, 0, &ticks),
+            "0"
+        );
+        let (zoom, roll) = SimilarityGeometry::new(&rotation_only, 2)
+            .unwrap()
+            .expressions_at_source_ticks(&ticks);
+        assert_eq!(zoom, "1");
+        assert_eq!(roll, affine.expressions_at_source_ticks(&ticks).1);
+        assert!(SimilarityGeometry::new(&paced, 1).is_none());
+        let mut no_strength = paced;
+        no_strength.strength = 0.0;
+        assert_eq!(component_expr_at_source_ticks(&no_strength, 0, &ticks), "0");
+        assert!(SimilarityGeometry::new(&no_strength, 9).is_none());
+
+        let old = MotionBinding {
+            profile: MotionProfile {
+                samples: vec![
+                    point(0, 0.0, 0.0, MotionQuality::Anchor),
+                    point(250, 0.25, -0.125, MotionQuality::Measured),
+                ],
+                similarity: None,
+            },
+            strength: 1.0,
+        };
+        assert_eq!(
+            component_expr(&old, 0, "P"),
+            "(if(gte(((P)*250),250),2.5e-1,if(gt(((P)*250),0),(0+(2.5e-1)*((((P)*250)-0)/250)),0)))*1e0"
+        );
+        assert!(source_elapsed_ticks_expr(&old, "N", 24).is_err());
     }
 }
