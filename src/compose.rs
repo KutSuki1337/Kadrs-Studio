@@ -202,6 +202,17 @@ pub(crate) fn motion_transition_overlap_frames(
         .then_some((right.start, right.incoming))
 }
 
+/// Test the same mathematical zero-displacement gate as the actual
+/// compositor at the review raster. This alone is not source or render proof.
+pub(crate) fn motion_transition_has_drift_at_raster(
+    motion: &crate::motion_transition::MotionTransition,
+    frames: u64,
+    width: u32,
+    height: u32,
+) -> bool {
+    transition_lab_render::Drift::new(motion, frames, width, height).is_some()
+}
+
 /// The original-preset catalog replaces one existing overlap at its
 /// exact planned ordinal. Dissolve is a valid pre-graph baseline; older
 /// Graph-only callers continue to use motion_transition_overlap_frames.
@@ -2733,6 +2744,39 @@ pub fn render_with_settings_cancelable(
     cancel: &AtomicBool,
     on_progress: impl FnMut(f32),
 ) -> Result<()> {
+    render_configured(tools, timeline, out, settings, cancel, on_progress, None)
+}
+
+/// A paired A/B comparison must not silently become the ordinary graph
+/// between source checks. Verify that this exact seam compiled with drift.
+pub(crate) fn render_twin_review_cancelable(
+    tools: &MediaTools,
+    timeline: &Timeline,
+    out: &Path,
+    settings: &ExportSettings,
+    after_id: u64,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    render_configured(
+        tools,
+        timeline,
+        out,
+        settings,
+        cancel,
+        |_| {},
+        Some(after_id),
+    )
+}
+
+fn render_configured(
+    tools: &MediaTools,
+    timeline: &Timeline,
+    out: &Path,
+    settings: &ExportSettings,
+    cancel: &AtomicBool,
+    on_progress: impl FnMut(f32),
+    required_twin: Option<u64>,
+) -> Result<()> {
     check_cancel(cancel)?;
     ensure!(
         timeline.native_v1.is_none() || settings.fps == timeline.base.fps,
@@ -2900,6 +2944,11 @@ pub fn render_with_settings_cancelable(
     snapshot.base.width = settings.width;
     snapshot.base.height = settings.height;
     snapshot.base.fps = settings.fps;
+    let authored_raster = (timeline.base.width, timeline.base.height);
+    let route = match required_twin {
+        Some(after_id) => RenderRaster::AuthoredWithTwinProof(authored_raster, after_id),
+        None => RenderRaster::Authored(authored_raster),
+    };
     render_timeline(
         tools,
         &snapshot,
@@ -2909,7 +2958,7 @@ pub fn render_with_settings_cancelable(
         on_progress,
         None,
         timeline.base.fps,
-        RenderRaster::Authored((timeline.base.width, timeline.base.height)),
+        route,
     )
     .map(drop)
 }
@@ -3318,6 +3367,7 @@ fn program_frame_count(timeline: &Timeline, base_end: u64) -> u64 {
 
 enum RenderRaster {
     Authored((u32, u32)),
+    AuthoredWithTwinProof((u32, u32), u64),
     OriginalDraft((u32, u32)),
     // Both proxy attempts receive a working canvas, not the authored raster.
     ProxyContext,
@@ -3326,7 +3376,9 @@ enum RenderRaster {
 impl RenderRaster {
     fn authored(&self) -> Option<(u32, u32)> {
         match *self {
-            Self::Authored(raster) | Self::OriginalDraft(raster) => Some(raster),
+            Self::Authored(raster)
+            | Self::AuthoredWithTwinProof(raster, _)
+            | Self::OriginalDraft(raster) => Some(raster),
             Self::ProxyContext => None,
         }
     }
@@ -3559,6 +3611,12 @@ fn render_timeline(
     let native = native_v1_render::Plan::new(timeline)?;
     let spans = rendered_base_spans(timeline, native.as_ref());
     let graph_seams = graph_transitions(timeline, &spans, cancel)?;
+    if let RenderRaster::AuthoredWithTwinProof(_, after_id) = raster {
+        ensure!(
+            graph_seams.active_after.contains(&after_id),
+            "Twin Drift на проверяемом стыке больше не активен. Сверьте исходники и повторите A/B."
+        );
+    }
     let projective_frames = projective_budget(timeline, &spans)?;
     reverse_budget(timeline, &spans)?;
     let vector_frames = vector_frame_budget(timeline, &spans)?;

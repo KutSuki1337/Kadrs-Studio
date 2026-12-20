@@ -4,6 +4,9 @@
 //! project nor drawing the editor starts a decoder or reads its sources.
 
 use crate::catalog_assets::Sha256;
+use crate::foundation::graph::{
+    PublishedField, TransitionPreset, ANIMATED_CONSTANT_PRESET_VERSION,
+};
 use crate::media::local_file;
 use crate::model::Clip;
 use crate::motion_dna::MotionSourceClock;
@@ -416,6 +419,32 @@ fn review_clip(t: &Timeline, clip: &Clip) -> Result<()> {
     Ok(())
 }
 
+/// Only the validated, published Constant curve on a direct root A/B
+/// Crossfade is a supported animated Twin Drift graph. No source probing.
+pub fn is_twin_mix_curve(preset: &TransitionPreset) -> bool {
+    twin_mix_curve_shape(preset) && preset.validate().is_ok()
+}
+
+fn twin_mix_curve_shape(preset: &TransitionPreset) -> bool {
+    preset.version == ANIMATED_CONSTANT_PRESET_VERSION
+        && preset.outgoing_hold.is_none()
+        && preset.animation.as_ref().is_some_and(|animation| {
+            animation.field == PublishedField::ConstantValue
+                && preset.can_animate_published(animation.node, animation.field)
+        })
+}
+
+/// The validated ordinary static graphs retain their old eligibility.
+/// Weight Combine and a frozen outgoing picture are never Twin Drift.
+pub fn supports_twin_drift_graph(preset: &TransitionPreset) -> bool {
+    if preset.animation.is_some() {
+        return is_twin_mix_curve(preset);
+    }
+    preset.outgoing_hold.is_none()
+        && preset.validate().is_ok()
+        && !preset.graph.has_weight_combine()
+}
+
 /// Pure structural review for the live typed Graph seam. Source file reads
 /// and observed-confidence checks belong to the analysis worker, not here.
 /// V1 edit locks are enforced by Apply, not by playback or matching.
@@ -453,10 +482,15 @@ pub fn review_pair(t: &Timeline, after_id: u64) -> Result<ReviewPair<'_>> {
         .iter()
         .find(|seam| seam.after_id == after_id && seam.kind == TransitionKind::Graph)
         .context("Install an ordinary Transition Lab Graph at this seam first")?;
-    t.transition_graph(after_id)
-        .context("Twin Drift needs the live typed Transition Lab Graph preset")?
-        .validate()
-        .context("Twin Drift needs a valid typed Graph")?;
+    let preset = t
+        .transition_graph(after_id)
+        .context("Twin Drift needs the live typed Transition Lab Graph preset")?;
+    if !supports_twin_drift_graph(preset) {
+        preset
+            .validate()
+            .context("Twin Drift needs a valid typed Graph")?;
+        anyhow::bail!("Twin Drift работает с обычным статическим графом или прямой кривой Mix A/B; Перо, Weight Combine и удержание A не поддерживаются");
+    }
     let overlap_ms = seam.duration_ms;
     ensure!(
         (MIN_MOTION_TRANSITION_MS..=MAX_MOTION_TRANSITION_MS).contains(&overlap_ms),
@@ -542,7 +576,10 @@ pub fn review_pair(t: &Timeline, after_id: u64) -> Result<ReviewPair<'_>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::foundation::graph::TransitionPreset;
+    use crate::foundation::graph::{
+        GraphEase, GraphNodeKind, HoldRect, NodeId, OutgoingHold, PublishedCurveKey,
+        PublishedParameter, WeightCombineOp,
+    };
     use crate::model::Media;
     use crate::retime::Retime;
     use serde_json::{json, Value};
@@ -605,6 +642,99 @@ mod tests {
                 &clip.media.path,
                 format!("local original {} bytes", clip.id),
             )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_valid_direct_mix_curve_can_add_animation_to_twin_drift() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut cut, seam) = fixture(dir.path())?;
+        let keys = || {
+            vec![
+                PublishedCurveKey {
+                    at_permille: 0,
+                    value: 0.0,
+                },
+                PublishedCurveKey {
+                    at_permille: 510,
+                    value: 0.8,
+                },
+                PublishedCurveKey {
+                    at_permille: 1_000,
+                    value: 1.0,
+                },
+            ]
+        };
+        let mut mix = TransitionPreset::keyframed_mix();
+        for static_graph in [
+            TransitionPreset::twin_drift(),
+            TransitionPreset::sweep(),
+            mix.clone(),
+        ] {
+            assert!(supports_twin_drift_graph(&static_graph));
+            assert!(!is_twin_mix_curve(&static_graph));
+        }
+        mix.set_published_animation(NodeId(3), PublishedField::ConstantValue, Some(keys()))?;
+        assert!(is_twin_mix_curve(&mix));
+        assert!(supports_twin_drift_graph(&mix));
+        cut.set_transition_graph(seam, 750, mix.clone())?;
+        assert_eq!(review_pair(&cut, seam)?.review_ms, 1708);
+        assert!(!cut.base.clips[0].media.path.exists()); // pure before analysis
+
+        let mut bad_keys = mix.clone();
+        bad_keys.animation.as_mut().unwrap().keys[1].at_permille = 0;
+        let mut bad_endpoints = mix.clone();
+        bad_endpoints.animation.as_mut().unwrap().keys[0].value = 0.1;
+        let mut wrong_envelope = mix.clone();
+        wrong_envelope.version = crate::foundation::graph::PARAMETRIC_PRESET_VERSION;
+        let mut wrong_port = mix;
+        wrong_port.graph.nodes[2].kind = GraphNodeKind::Progress {
+            ease: GraphEase::Linear,
+        };
+        for invalid in [bad_keys, bad_endpoints, wrong_envelope, wrong_port] {
+            assert!(!supports_twin_drift_graph(&invalid));
+            assert!(!is_twin_mix_curve(&invalid));
+            // Deliberately malformed in-memory entry, not editor Apply.
+            cut.transition_graphs.insert(seam, invalid);
+            assert!(review_pair(&cut, seam).is_err());
+        }
+
+        let mut feather = TransitionPreset::sweep();
+        feather.publish_parameter(PublishedParameter {
+            node: NodeId(5),
+            field: PublishedField::RevealFeather,
+            label: "Feather".into(),
+        })?;
+        let feather_keys = keys()
+            .into_iter()
+            .map(|mut key| {
+                key.value /= 4.0;
+                key
+            })
+            .collect();
+        feather.set_published_animation(
+            NodeId(5),
+            PublishedField::RevealFeather,
+            Some(feather_keys),
+        )?;
+        let weight = TransitionPreset::weight_combine(WeightCombineOp::Min);
+        let mut hold = TransitionPreset::twin_drift();
+        hold.graph.version = 1;
+        hold.set_outgoing_hold(Some(OutgoingHold::FirstOverlapA {
+            rect: HoldRect {
+                x0: 1_000,
+                y0: 2_000,
+                x1: 7_000,
+                y1: 8_000,
+            },
+        }))?;
+        for unsupported in [feather, weight, hold] {
+            unsupported.validate()?;
+            assert!(!supports_twin_drift_graph(&unsupported));
+            assert!(!is_twin_mix_curve(&unsupported));
+            cut.transition_graphs.insert(seam, unsupported);
+            assert!(review_pair(&cut, seam).is_err());
         }
         Ok(())
     }

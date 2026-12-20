@@ -190,7 +190,10 @@ fn split_and_twin_conflicts_refuse_atomically_without_removing_sources_or_curves
     assert_eq!(t, frozen);
     let mut forged = t.clone();
     forged.motion_transitions.insert(1, drift);
-    assert!(format!("{:#}", forged.validate().unwrap_err()).contains("cannot share V1 seam"));
+    assert!(
+        format!("{:#}", forged.validate().unwrap_err())
+            .contains("Twin Drift requires a compatible static graph or direct A/B Mix curve on V1 seam 1")
+    );
 
     // Test at the two exact source overlap edges, and a millisecond to
     // either side: this first cut policy explicitly refuses the whole pair.

@@ -7,7 +7,7 @@ use crate::foundation::graph::{
     GraphEase, GraphNodeKind, NodeId, PublishedAnimation, PublishedField, RevealShape,
     TransitionPreset, WeightCombineOp, WEIGHT_COMBINE_PRESET_VERSION,
 };
-use crate::motion_transition::{MotionTransition, MotionTransitionSide};
+use crate::motion_transition::{is_twin_mix_curve, MotionTransition, MotionTransitionSide};
 use anyhow::{ensure, Context, Result};
 use std::{
     collections::BTreeMap,
@@ -25,11 +25,18 @@ const EXPRESSION_TOO_LONG: &str =
 /// also bound its formatting buffer. Repeated shared children cannot
 /// temporarily build a string larger than the final per-node/graph cap.
 fn bounded_text(parts: fmt::Arguments<'_>) -> Result<String> {
-    #[derive(Default)]
-    struct Text(String);
+    bounded_text_with_limit(parts, MAX_EXPRESSION_BYTES, EXPRESSION_TOO_LONG)
+}
+
+fn bounded_text_with_limit(
+    parts: fmt::Arguments<'_>,
+    limit: usize,
+    too_long: &'static str,
+) -> Result<String> {
+    struct Text(String, usize);
     impl fmt::Write for Text {
         fn write_str(&mut self, text: &str) -> fmt::Result {
-            if text.len() > MAX_EXPRESSION_BYTES - self.0.len() {
+            if text.len() > self.1 - self.0.len() {
                 return Err(fmt::Error);
             }
             self.0.reserve_exact(text.len());
@@ -37,8 +44,8 @@ fn bounded_text(parts: fmt::Arguments<'_>) -> Result<String> {
             Ok(())
         }
     }
-    let mut output = Text::default();
-    output.write_fmt(parts).context(EXPRESSION_TOO_LONG)?;
+    let mut output = Text(String::new(), limit);
+    output.write_fmt(parts).context(too_long)?;
     Ok(output.0)
 }
 // The existing programme limits are a 60 s seam and 240 output FPS.
@@ -49,6 +56,8 @@ pub(crate) const MAX_DRIFT_FRAME_PIXELS: u128 = 3_686_400;
 pub(crate) const MAX_DRIFT_PIXEL_FRAMES: u128 = 64_000_000;
 const DRIFT_COMPLEXITY: u32 = 64;
 const MAX_DRIFT_EXPRESSION_BYTES: usize = 24 * 1024;
+const DRIFT_EXPRESSION_TOO_LONG: &str =
+    "Motion transition expression exceeds 24 KiB; simplify the reachable graph";
 
 pub(crate) struct CompiledTransition {
     /// This string is assembled exclusively from fixed tokens and validated
@@ -74,10 +83,14 @@ pub(crate) fn compile_with_drift(
         preset.version != WEIGHT_COMBINE_PRESET_VERSION || drift.is_none(),
         "Transition Lab Weight Combine cannot be combined with Twin Drift"
     );
+    ensure!(
+        preset.outgoing_hold.is_none() || drift.is_none(),
+        "Transition Lab Hold cannot be combined with Twin Drift"
+    );
     if preset.animation.is_some() {
         ensure!(
-            drift.is_none(),
-            "Transition Lab animation cannot be combined with Twin Drift"
+            drift.is_none() || is_twin_mix_curve(preset),
+            "Only a direct published Mix A/B curve can be combined with Twin Drift"
         );
         ensure!(
             frames <= MAX_ANIMATED_OVERLAP_FRAMES,
@@ -124,13 +137,13 @@ pub(crate) fn compile_with_drift(
         bounded_text(format_args!("round(lerp(A,B,{alpha}))"))?
     };
     let expression = if let Some(drift) = drift {
-        drift.expression(&clock, &alpha)
+        drift.expression(&clock, &alpha, ordinal.as_deref().map(|i| (i, frames)))?
     } else {
         ordinary
     };
     ensure!(
         expression.len() <= MAX_DRIFT_EXPRESSION_BYTES,
-        "Motion transition expression exceeds 24 KiB; simplify the reachable graph"
+        "{DRIFT_EXPRESSION_TOO_LONG}"
     );
     debug_assert!(expression
         .bytes()
@@ -183,7 +196,12 @@ impl Drift {
             .then_some(Self { axes })
     }
 
-    fn expression(self, p: &str, alpha: &str) -> String {
+    fn expression(
+        self,
+        p: &str,
+        alpha: &str,
+        animated_clock: Option<(&str, u64)>,
+    ) -> Result<String> {
         let g = format!("pow(({p})*(1-({p})),2)");
         let coordinate = |axis: usize, opposite: bool| {
             let (position, bound) = [("X", "W"), ("Y", "H")][axis];
@@ -211,7 +229,24 @@ impl Drift {
         };
         let a = fetch('a', false);
         let b = fetch('b', true);
-        format!("round(lerp({a},{b},{alpha}))")
+        // Static Twin keeps its original expression. An animated Mix shares
+        // the plain Mix's integer clock and hard endpoints, but its interior
+        // lerps the same nearest-pixel A/B fetches as ordinary Twin Drift.
+        if let Some((i, frames)) = animated_clock {
+            bounded_text_with_limit(
+                format_args!(
+                    "if(lte({i},0),A,if(gte({i},{frames}),B,round(lerp({a},{b},{alpha}))))"
+                ),
+                MAX_DRIFT_EXPRESSION_BYTES,
+                DRIFT_EXPRESSION_TOO_LONG,
+            )
+        } else {
+            bounded_text_with_limit(
+                format_args!("round(lerp({a},{b},{alpha}))"),
+                MAX_DRIFT_EXPRESSION_BYTES,
+                DRIFT_EXPRESSION_TOO_LONG,
+            )
+        }
     }
 }
 
@@ -472,22 +507,18 @@ mod tests {
         f64::from(sample)
     }
 
-    fn ffmpeg_compare_pair(
+    fn ffmpeg_render_expression(
         tools: &MediaTools,
         fps: u32,
-        preset: &TransitionPreset,
+        expression: &str,
         overlap: u64,
-        weight: &dyn Fn(u64, u32, u32) -> f64,
-    ) {
+    ) -> Vec<u8> {
         let clip_frames = overlap + OFFSET;
         let timebase =
             format!("settb=expr=1/{fps},setpts=N,fps=fps={fps}:start_time=0:eof_action=pass");
-        let compiled = compile(preset, overlap).unwrap();
-        assert!(!compiled.expression.contains("sidecar"));
         let filter = format!(
             "[0:v]{timebase}[a];[1:v]{timebase}[b];\
-             [a][b]xfade=transition=custom:expr='{}':duration={}:offset={},settb=expr=1/{fps},setpts=N",
-            compiled.expression,
+             [a][b]xfade=transition=custom:expr='{expression}':duration={}:offset={},settb=expr=1/{fps},setpts=N",
             micros(overlap, fps),
             micros(OFFSET, fps)
         );
@@ -536,7 +567,22 @@ mod tests {
             stride * (clip_frames + OFFSET) as usize,
             "no lost, duplicated, or synthetic tail frames ({fps} FPS)"
         );
-        for (frame, bytes) in output.stdout.chunks_exact(stride).enumerate() {
+        output.stdout
+    }
+
+    fn ffmpeg_compare_pair(
+        tools: &MediaTools,
+        fps: u32,
+        preset: &TransitionPreset,
+        overlap: u64,
+        weight: &dyn Fn(u64, u32, u32) -> f64,
+    ) {
+        let clip_frames = overlap + OFFSET;
+        let compiled = compile(preset, overlap).unwrap();
+        assert!(!compiled.expression.contains("sidecar"));
+        let bytes = ffmpeg_render_expression(tools, fps, &compiled.expression, overlap);
+        let stride = (WIDTH * HEIGHT * 3) as usize;
+        for (frame, bytes) in bytes.chunks_exact(stride).enumerate() {
             let frame = frame as u64;
             for plane in 0..3 {
                 for y in 0..HEIGHT {
@@ -744,6 +790,196 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(reason.contains("Twin Drift"));
+    }
+
+    fn nonlinear_mix() -> TransitionPreset {
+        use crate::foundation::graph::PublishedCurveKey;
+
+        let mut preset = TransitionPreset::keyframed_mix();
+        preset
+            .set_published_animation(
+                NodeId(3),
+                PublishedField::ConstantValue,
+                Some(
+                    [(0, 0.0), (200, 0.875), (600, 0.125), (1000, 1.0)]
+                        .into_iter()
+                        .map(|(at_permille, value)| PublishedCurveKey { at_permille, value })
+                        .collect(),
+                ),
+            )
+            .unwrap();
+        preset
+    }
+
+    #[test]
+    fn animated_twin_uses_bounded_integer_mix_without_changing_static_twin() {
+        use crate::foundation::graph::{HoldRect, OutgoingHold};
+
+        let static_mix = TransitionPreset::keyframed_mix();
+        let x_only = Drift {
+            axes: [(1.0, 0.0), (0.0, 0.0)],
+        };
+        let motion_only = compile_with_drift(&static_mix, 7, Some(x_only)).unwrap();
+        let p = "(round((1-P)*7)/7)";
+        let g = format!("pow(({p})*(1-({p})),2)");
+        let a = format!("clip(floor(X+0.5-((16)*{g})),0,W-1)");
+        let b = format!("clip(floor(X+0.5+((16)*{g})),0,W-1)");
+        assert_eq!(
+            motion_only.expression,
+            format!(
+                "round(lerp(if(eq(PLANE,0),a0({a},Y),if(eq(PLANE,1),a1({a},Y),a2({a},Y))),if(eq(PLANE,0),b0({b},Y),if(eq(PLANE,1),b1({b},Y),b2({b},Y))),0.5))"
+            ),
+        );
+        assert_eq!(
+            compile(&static_mix, 7).unwrap().expression,
+            "round(lerp(A,B,0.5))"
+        );
+
+        let active = nonlinear_mix();
+        let standalone = compile(&active, 15).unwrap();
+        let combined = compile_with_drift(&active, 15, Some(x_only)).unwrap();
+        let prefix =
+            "if(lte(clip(round((1-P)*15),0,15),0),A,if(gte(clip(round((1-P)*15),0,15),15),B,";
+        assert!(combined.expression.starts_with(prefix));
+        assert!(standalone.expression.starts_with(prefix));
+        assert!(combined.expression.contains("a0(") && combined.expression.contains("b2("));
+        assert!(!standalone.expression.contains("a0(") && !standalone.expression.contains("b2("));
+        assert!(!combined.expression.contains("st(") && !combined.expression.contains("ld("));
+        assert_eq!(
+            combined.complexity,
+            standalone.complexity + DRIFT_COMPLEXITY
+        );
+        assert!(compile_with_drift(&active, MAX_ANIMATED_OVERLAP_FRAMES, Some(x_only)).is_ok());
+        assert!(
+            compile_with_drift(&active, MAX_ANIMATED_OVERLAP_FRAMES + 1, Some(x_only)).is_err()
+        );
+        let too_large = "0".repeat(MAX_DRIFT_EXPRESSION_BYTES);
+        assert!(x_only.expression(p, &too_large, Some(("N", 7))).is_err());
+
+        // Public in-memory DTOs may be changed without going through the
+        // setters. A forged weight/source direction must still fail closed.
+        let mut swapped = active.clone();
+        if let GraphNodeKind::Crossfade { a, b, .. } = &mut swapped.graph.nodes[3].kind {
+            std::mem::swap(a, b);
+        } else {
+            panic!("expected direct A/B");
+        }
+        assert!(compile_with_drift(&swapped, 15, Some(x_only)).is_err());
+        let mut hold = static_mix;
+        hold.set_outgoing_hold(Some(OutgoingHold::FirstOverlapA {
+            rect: HoldRect {
+                x0: 2_500,
+                y0: 2_500,
+                x1: 7_500,
+                y1: 7_500,
+            },
+        }))
+        .unwrap();
+        assert_eq!(
+            compile(&hold, 7).unwrap().expression,
+            "round(lerp(A,B,0.5))"
+        );
+        let reason = compile_with_drift(&hold, 7, Some(x_only))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(reason.contains("Hold") && reason.contains("Twin Drift"));
+    }
+
+    #[test]
+    fn actual_ffmpeg_blends_both_drifted_samples_with_exact_authored_mix() {
+        let tools = MediaTools::discover().expect("FFmpeg/FFprobe for animated Twin Drift");
+        let preset = nonlinear_mix();
+        const N: u64 = 15;
+        // Independent expected coordinates: polynomial envelope and exact
+        // signed flat+velocity displacements, away from nearest half-ties.
+        let axes = [(2.73, 2.10), (-1.41, 1.30)];
+        let drift = Drift { axes };
+        let mix_only = compile(&preset, N).unwrap();
+        let both = compile_with_drift(&preset, N, Some(drift)).unwrap();
+        let twin_only =
+            compile_with_drift(&TransitionPreset::twin_drift(), N, Some(drift)).unwrap();
+        let shape = |i| match i {
+            // Knots at 3 and 9 are independently known for N=15; the
+            // second segment intentionally decreases, unlike static Twin.
+            0..=3 => 0.875 * i as f64 / 3.0,
+            4..=9 => 0.875 - 0.75 * (i - 3) as f64 / 6.0,
+            _ => 0.125 + 0.875 * (i - 9) as f64 / 6.0,
+        };
+        for fps in [24, 60, 120] {
+            let runs = [&both, &mix_only, &twin_only]
+                .map(|path| ffmpeg_render_expression(&tools, fps, &path.expression, N));
+            let [actual, mix, twin] = &runs;
+            let stride = (WIDTH * HEIGHT * 3) as usize;
+            for (route, raw) in runs.iter().enumerate() {
+                for (frame, bytes) in raw.chunks_exact(stride).enumerate() {
+                    let frame = frame as u64;
+                    for plane in 0..3 {
+                        for y in 0..HEIGHT {
+                            for x in 0..WIDTH {
+                                let (code, tolerance) = if frame <= OFFSET {
+                                    (component(false, frame, plane, x, y), 0)
+                                } else if frame >= OFFSET + N {
+                                    (component(true, frame - OFFSET, plane, x, y), 0)
+                                } else {
+                                    let i = frame - OFFSET;
+                                    let p = i as f64 / N as f64;
+                                    let envelope = 16.0 * p.powi(2) * (1.0 - p).powi(2);
+                                    let lookup =
+                                        |position: u32, bound: u32, axis: usize, side: f64| {
+                                            let (offset, slope) = axes[axis];
+                                            let d = if route == 1 {
+                                                0.0
+                                            } else {
+                                                envelope * (offset + slope * (p - 0.5))
+                                            };
+                                            (f64::from(position) + side * d)
+                                                .round()
+                                                .clamp(0.0, f64::from(bound - 1))
+                                                as u32
+                                        };
+                                    let a = component(
+                                        false,
+                                        frame,
+                                        plane,
+                                        lookup(x, WIDTH, 0, -1.0),
+                                        lookup(y, HEIGHT, 1, -1.0),
+                                    );
+                                    let b = component(
+                                        true,
+                                        i,
+                                        plane,
+                                        lookup(x, WIDTH, 0, 1.0),
+                                        lookup(y, HEIGHT, 1, 1.0),
+                                    );
+                                    let w = if route == 2 {
+                                        p * p * (3.0 - 2.0 * p)
+                                    } else {
+                                        shape(i)
+                                    };
+                                    (a * (1.0 - w) + b * w, 1)
+                                };
+                                let at = ((plane * HEIGHT + y) * WIDTH + x) as usize;
+                                assert!(
+                                    bytes[at].abs_diff(code.round() as u8) <= tolerance,
+                                    "{fps}fps route{route} ordinal{frame} plane{plane} ({x},{y}): got {} expected {code}",
+                                    bytes[at],
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            let different =
+                |other: &[u8]| actual.iter().zip(other).filter(|&(a, b)| a != b).count();
+            let against_mix = different(mix);
+            let against_twin = different(twin);
+            assert!(against_mix > 100 && against_twin > 100);
+            eprintln!(
+                "{fps}fps: {} physical samples per route, combined vs plain Mix {against_mix}, combined vs static Twin {against_twin}; exact opaque/exterior",
+                actual.len()
+            );
+        }
     }
 
     #[test]

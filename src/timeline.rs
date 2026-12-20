@@ -32,7 +32,9 @@ use crate::model::{Clip, Media, Project};
 use crate::motion_blur::MotionBlur;
 use crate::motion_dna::MotionBinding;
 use crate::motion_stabilize::{self, StabilizeBinding};
-use crate::motion_transition::{review_pair, MotionTransition};
+use crate::motion_transition::{
+    is_twin_mix_curve, review_pair, supports_twin_drift_graph, MotionTransition,
+};
 use crate::native_v1::{NativeSpan, NativeV1};
 use crate::pip_chroma::PipChromaKey;
 use crate::projection_settings::TransitionProjection;
@@ -71,7 +73,10 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 
-pub(crate) const PROJECT_VERSION: u32 = ANGLE_ALIGNMENT_VERSION;
+pub(crate) const PROJECT_VERSION: u32 = TWIN_MIX_CURVE_VERSION;
+const TWIN_MIX_CURVE_VERSION: u32 = 64;
+const TWIN_MIX_CURVE_VERSION_ERROR: &str =
+    "Совмещение Twin Drift и прямой кривой Mix A/B требует версии проекта 64; эта версия допустима только с такой парой";
 const ANGLE_ALIGNMENT_VERSION: u32 = 63;
 const ANGLE_ALIGNMENT_LOCATION_ERROR: &str =
     "Связь ракурсов должна находиться в timeline.angle_alignment версии 63";
@@ -5373,9 +5378,28 @@ impl Timeline {
             .any(|preset| preset.version == WEIGHT_COMBINE_PRESET_VERSION)
     }
 
+    /// The envelope is determined by the actual typed same-seam pair,
+    /// not two independent features and not current access to the originals.
+    fn twin_mix_curve_count(&self) -> usize {
+        self.motion_transitions
+            .keys()
+            .filter(|&&id| self.transition_graph(id).is_some_and(is_twin_mix_curve))
+            .take(2)
+            .count()
+    }
+
     /// Keep vanilla saves readable by Kadrs 0.12/0.13; older applications
     /// refuse variant data they cannot correctly render rather than drop it.
     pub(crate) fn project_schema_version(&self) -> u32 {
+        if self.twin_mix_curve_count() != 0 {
+            TWIN_MIX_CURVE_VERSION
+        } else {
+            self.prior_project_schema_version()
+        }
+    }
+
+    /// The complete v1–63 selection, also needed inside the v64 envelope.
+    fn prior_project_schema_version(&self) -> u32 {
         if self.angle_alignment.is_some() {
             ANGLE_ALIGNMENT_VERSION
         } else if !self.motion_source_paced.is_empty() {
@@ -6286,6 +6310,21 @@ impl Timeline {
         after_id: u64,
         binding: Option<MotionTransition>,
     ) -> Result<()> {
+        if binding.is_some()
+            && self.transition_graph(after_id).is_some_and(is_twin_mix_curve)
+        {
+            return self.with_validated_edit(|next| {
+                next.set_motion_transition_model(after_id, binding)
+            });
+        }
+        self.set_motion_transition_model(after_id, binding)
+    }
+
+    fn set_motion_transition_model(
+        &mut self,
+        after_id: u64,
+        binding: Option<MotionTransition>,
+    ) -> Result<()> {
         if binding.is_none() && !self.motion_transitions.contains_key(&after_id) {
             return Ok(());
         }
@@ -6297,14 +6336,12 @@ impl Timeline {
                 "Сначала снимите стоп-кадр A: Twin Drift нельзя применить на том же стыке"
             );
             ensure!(
-                !self
-                    .transition_graph(after_id)
-                    .is_some_and(|preset| preset.animation.is_some()),
-                "Сначала снимите анимацию ручки Transition Lab: Twin Drift пока не поддерживает её на том же стыке"
-            );
-            ensure!(
                 !self.transition_graph(after_id).is_some_and(|preset| preset.version == WEIGHT_COMBINE_PRESET_VERSION),
                 "Twin Drift пока не поддерживает комбинирование масок на том же стыке Transition Lab"
+            );
+            ensure!(
+                self.transition_graph(after_id).is_none_or(supports_twin_drift_graph),
+                "На одном стыке Twin Drift поддерживает только статический граф или прямую кривую Mix A/B"
             );
             binding
                 .validate()
@@ -6384,11 +6421,62 @@ impl Timeline {
         choice: Option<(TransitionKind, u64, TransitionProjection)>,
         preset: Option<TransitionPreset>,
     ) -> Result<()> {
-        if preset.as_ref().is_some_and(|p| p.outgoing_hold.is_some()) {
+        let edits_twin_mix = preset.as_ref().is_some_and(|preset| {
+            self.motion_transitions.contains_key(&after_id)
+                && (is_twin_mix_curve(preset)
+                    || self.transition_graph(after_id).is_some_and(is_twin_mix_curve))
+        });
+        if edits_twin_mix || preset.as_ref().is_some_and(|p| p.outgoing_hold.is_some()) {
             self.with_validated_edit(|next| next.commit_transition_model(after_id, choice, preset))
         } else {
             self.with_sync_guard(|next| next.commit_transition_model(after_id, choice, preset))
         }
+    }
+
+    fn check_twin_mix_curve_edit(
+        &self,
+        after_id: u64,
+        duration_ms: u64,
+        installed: &TransitionPreset,
+        preset: &TransitionPreset,
+        binding: &MotionTransition,
+    ) -> Result<()> {
+        if !is_twin_mix_curve(installed) && !is_twin_mix_curve(preset) {
+            return Ok(());
+        }
+        ensure!(
+            self.transitions.iter().any(|seam| seam.after_id == after_id
+                && seam.kind == TransitionKind::Graph
+                && seam.duration_ms == duration_ms),
+            "При правке Mix A/B с Twin Drift оставьте прежнюю длительность стыка"
+        );
+
+        let target = preset.animation.as_ref().or(installed.animation.as_ref())
+            .context("Не найдена прямая кривая Mix A/B")?;
+        let mut curve_only = installed.clone();
+        let keys = preset.animation.as_ref().map(|curve| curve.keys.clone());
+        curve_only.set_published_animation(target.node, target.field, keys)?;
+        let proposed = serde_json::to_vec(preset)?;
+        ensure!(
+            serde_json::to_vec(&curve_only)? == proposed,
+            "При правке Mix A/B с Twin Drift измените только кривую сохранённого графа"
+        );
+
+        // A no-op doesn't revive motion; explicit curve-only removal is an
+        // independent clear, even if the remaining binding is now dormant.
+        if preset.animation.is_none() || serde_json::to_vec(installed)? == proposed {
+            return Ok(());
+        }
+        let pair = review_pair(self, after_id)?;
+        ensure!(
+            binding.matches_timeline(self, after_id),
+            "Привязка Twin Drift устарела. Повторите анализ стыка перед изменением Mix A/B."
+        );
+        ensure!(
+            binding.sources_match(&pair),
+            "Локальный исходник Twin Drift изменился. Повторите анализ стыка перед изменением Mix A/B."
+        );
+        Ok(())
     }
 
     fn commit_transition_model(
@@ -6398,6 +6486,17 @@ impl Timeline {
         preset: Option<TransitionPreset>,
     ) -> Result<()> {
         self.require_legacy_v1()?;
+        if preset.is_none()
+            && self.motion_transitions.contains_key(&after_id)
+            && self.transition_graph(after_id).is_some_and(is_twin_mix_curve)
+        {
+            ensure!(
+                choice.is_some_and(|(kind, duration, _)| kind == TransitionKind::Graph
+                    && self.transitions.iter().any(|seam| seam.after_id == after_id
+                        && seam.kind == kind && seam.duration_ms == duration)),
+                "Перед изменением стыка снимите Twin Drift или уберите кривую Mix A/B"
+            );
+        }
         let mut candidate = self.transitions.clone();
         let mut graphs = self.transition_graphs.clone();
         let mut projection = None;
@@ -6414,13 +6513,18 @@ impl Timeline {
                         "Сначала снимите Twin Drift: его нельзя совместить со стоп-кадром A"
                     );
                     ensure!(
-                        preset.animation.is_none() || !self.motion_transitions.contains_key(&after_id),
-                        "Сначала снимите Twin Drift: его совмещение с анимацией ручки Transition Lab пока не поддерживается"
-                    );
-                    ensure!(
                         preset.version != WEIGHT_COMBINE_PRESET_VERSION || !self.motion_transitions.contains_key(&after_id),
                         "Сначала снимите Twin Drift: его совмещение с комбинированием масок Transition Lab пока не поддерживается"
                     );
+                    if let Some(binding) = self.motion_transitions.get(&after_id) {
+                        ensure!(
+                            supports_twin_drift_graph(&preset),
+                            "На одном стыке Twin Drift поддерживает только статический граф или прямую кривую Mix A/B"
+                        );
+                        let installed = self.transition_graph(after_id)
+                            .context("Twin Drift требует сохранённый граф на том же стыке")?;
+                        self.check_twin_mix_curve_edit(after_id, duration_ms, installed, &preset, binding)?;
+                    }
                     graphs.insert(after_id, preset);
                 }
             } else {
@@ -6730,8 +6834,8 @@ impl Timeline {
             ensure!(
                 self.transition_graphs
                     .get(&id)
-                    .is_some_and(|preset| preset.animation.is_none()),
-                "Measured motion and animated Transition Lab parameters cannot share V1 seam {id}"
+                    .is_some_and(supports_twin_drift_graph),
+                "Twin Drift requires a compatible static graph or direct A/B Mix curve on V1 seam {id}"
             );
             ensure!(
                 self.transition_graphs
@@ -6745,6 +6849,11 @@ impl Timeline {
             motion.validate().with_context(|| {
                 format!("Invalid measured motion transition after V1 clip {id}")
             })?;
+        }
+        if self.twin_mix_curve_count() != 0 {
+            // Validate v64 in-memory too: a successful mutation or save
+            // must not create data the underlying prior envelope refuses.
+            self.check_timeline_schema(TWIN_MIX_CURVE_VERSION)?;
         }
         if !self.transition_projections.is_empty() {
             let ids = self.projective_seam_ids();
@@ -7426,6 +7535,18 @@ impl Timeline {
     }
 
     pub(crate) fn check_timeline_schema(&self, version: u32) -> Result<()> {
+        let combined = version == TWIN_MIX_CURVE_VERSION;
+        let pairs = self.twin_mix_curve_count();
+        ensure!(pairs <= 1, "Twin Drift и кривая Mix A/B могут совпадать только на одном стыке проекта");
+        ensure!(combined == (pairs == 1), "{TWIN_MIX_CURVE_VERSION_ERROR}");
+        self.check_prior_timeline_schema(if combined {
+            self.prior_project_schema_version()
+        } else {
+            version
+        })
+    }
+
+    fn check_prior_timeline_schema(&self, version: u32) -> Result<()> {
         ensure!(
             (version == ANGLE_ALIGNMENT_VERSION) == self.angle_alignment.is_some(),
             "{ANGLE_ALIGNMENT_LOCATION_ERROR}; версия {ANGLE_ALIGNMENT_VERSION} требует одну сохранённую пару"
@@ -11213,6 +11334,10 @@ mod transition_weight_timeline_tests {
     }
 
     fn stored_twin(cut: &Timeline) -> Result<MotionTransition> {
+        stored_twin_at(cut, 0)
+    }
+
+    fn stored_twin_at(cut: &Timeline, first: usize) -> Result<MotionTransition> {
         let side = |index: usize| -> Result<MotionTransitionSide> {
             let clip = &cut.base.clips[index];
             fs::write(&clip.media.path, [4, 8, 15, 16, 23, 42])?;
@@ -11220,7 +11345,7 @@ mod transition_weight_timeline_tests {
                 clip_id: clip.id,
                 in_ms: 0,
                 out_ms: 2000,
-                seek_ms: if index == 0 { 1400 } else { 0 },
+                seek_ms: if index == first { 1400 } else { 0 },
                 window_ms: 600,
                 fit_width: 320,
                 fit_height: 180,
@@ -11240,14 +11365,176 @@ mod transition_weight_timeline_tests {
         let binding = MotionTransition {
             fps: 60,
             overlap_ms: 600,
-            a: side(0)?,
-            b: side(1)?,
+            a: side(first)?,
+            b: side(first + 1)?,
             strength: 0.0,
             phase_x: 0.0,
             phase_y: 0.0,
         };
         binding.validate()?;
         Ok(binding)
+    }
+
+    fn mix_curve(center: f32) -> Result<TransitionPreset> {
+        let mut preset = TransitionPreset::keyframed_mix();
+        preset.set_published_animation(
+            NodeId(3),
+            PublishedField::ConstantValue,
+            Some(vec![
+                PublishedCurveKey { at_permille: 0, value: 0.0 },
+                PublishedCurveKey { at_permille: 333, value: center },
+                PublishedCurveKey { at_permille: 1000, value: 1.0 },
+            ]),
+        )?;
+        Ok(preset)
+    }
+
+    #[test]
+    fn twin_mix_v64_is_same_seam_only_and_each_effect_clears_independently() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut cut, [left, _, other, _]) = model(dir.path())?;
+        let path = dir.path().join("mix-twin.kadrs");
+        let curved = mix_curve(0.73)?;
+        let static_mix = TransitionPreset::keyframed_mix();
+        cut.set_transition_graph(left, 600, curved.clone())?;
+        let mut motion = stored_twin(&cut)?;
+        motion.strength = 0.72;
+        let mix_only = cut.clone();
+        assert_eq!(mix_only.project_schema_version(), ANIMATED_CONSTANT_TRANSITION_VERSION);
+
+        cut.set_motion_transition(left, Some(motion.clone()))?;
+        assert_eq!(cut.project_schema_version(), TWIN_MIX_CURVE_VERSION);
+        assert_eq!(cut.video_spans(), mix_only.video_spans());
+        assert_eq!(cut.transition_graph(left), Some(&curved));
+        cut.save(&path)?;
+        let current: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        assert_eq!(current["version"], 64);
+        assert_eq!(Timeline::load(&path)?, cut);
+
+        let mut forged = current;
+        forged["version"] = 53.into();
+        fs::write(&path, serde_json::to_vec(&forged)?)?;
+        assert!(Timeline::load(&path).is_err());
+        let installed = cut.clone();
+        cut.set_motion_transition(left, None)?;
+        assert_eq!(cut, mix_only);
+        cut.save(&path)?;
+        let mut forged: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        forged["version"] = 64.into();
+        fs::write(&path, serde_json::to_vec(&forged)?)?;
+        assert!(Timeline::load(&path).is_err());
+
+        let mut legacy_twin = mix_only.clone();
+        legacy_twin.set_transition_graph(left, 600, TransitionPreset::twin_drift())?;
+        legacy_twin.set_motion_transition(left, Some(motion.clone()))?;
+        assert_eq!(legacy_twin.project_schema_version(), MOTION_TRANSITION_VERSION);
+        legacy_twin.save(&path)?;
+        let saved_legacy_twin: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        assert_eq!(saved_legacy_twin["version"], 28);
+        assert_eq!(Timeline::load(&path)?, legacy_twin);
+
+        let mut twin_only = mix_only.clone();
+        twin_only.set_transition_graph(left, 600, static_mix.clone())?;
+        twin_only.set_motion_transition(left, Some(motion.clone()))?;
+        // Clearing animation retains the saved static Mix alias (v31).
+        assert_eq!(twin_only.project_schema_version(), PUBLISHED_TRANSITION_VERSION);
+        twin_only.save(&path)?;
+        let before = fs::read(&path)?;
+        twin_only.set_transition_graph(left, 600, curved)?;
+        assert_eq!(twin_only, installed);
+        twin_only.set_transition_graph(left, 600, static_mix)?;
+        twin_only.save(&path)?;
+        assert_eq!(fs::read(&path)?, before);
+
+        twin_only.set_transition_graph(other, 600, mix_curve(0.52)?)?;
+        assert_eq!(twin_only.project_schema_version(), ANIMATED_CONSTANT_TRANSITION_VERSION);
+        twin_only.save(&path)?;
+        assert_eq!(Timeline::load(&path)?, twin_only);
+        Ok(())
+    }
+
+    #[test]
+    fn paired_mix_change_is_exactly_one_curve_same_geometry_and_fresh_sources() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut cut, [left, _, other, _]) = model(dir.path())?;
+        cut.set_transition_graph(left, 600, mix_curve(0.75)?)?;
+        let motion = stored_twin(&cut)?;
+        cut.set_motion_transition(left, Some(motion.clone()))?;
+        let pair = cut.clone();
+        let other_curve = mix_curve(0.22)?;
+
+        assert!(cut.set_transition_graph(left, 650, other_curve.clone()).is_err());
+        assert!(cut.set_transition(left, Some((TransitionKind::Graph, 650))).is_err());
+        assert!(cut.set_transition(left, Some((TransitionKind::Dissolve, 600))).is_err());
+        assert!(cut.set_transition(left, None).is_err());
+        let mut wrong_static = other_curve.clone();
+        wrong_static.set_published_value(NodeId(3), PublishedField::ConstantValue, 0.7)?;
+        assert!(cut.set_transition_graph(left, 600, wrong_static).is_err());
+        assert!(cut.set_transition_graph(left, 600, TransitionPreset::sweep()).is_err());
+        assert_eq!(cut, pair);
+
+        cut.set_transition_graph(left, 600, other_curve.clone())?;
+        assert_eq!(cut.motion_transition(left), Some(&motion));
+        assert_eq!(cut.video_spans(), pair.video_spans());
+        assert_eq!(cut.base, pair.base);
+        assert_eq!(cut.audio, pair.audio);
+
+        // A separate curve is fine; the second same-seam pair is not.
+        cut.set_transition_graph(other, 600, mix_curve(0.35)?)?;
+        let other_motion = stored_twin_at(&cut, 2)?;
+        let before_second = cut.clone();
+        assert!(cut.set_motion_transition(other, Some(other_motion)).is_err());
+        assert_eq!(cut, before_second);
+        cut.set_edit_lock(Lane::V1, true)?;
+        let locked = cut.clone();
+        assert!(cut.set_transition_graph(left, 600, mix_curve(0.7)?).is_err());
+        assert!(cut.set_motion_transition(left, None).is_err());
+        assert_eq!(cut, locked);
+        cut.set_edit_lock(Lane::V1, false)?;
+
+        let original = cut.base.clips[0].media.path.clone();
+        fs::remove_file(&original)?;
+        let path = dir.path().join("dormant-pair.kadrs");
+        cut.save(&path)?;
+        let dormant = Timeline::load(&path)?;
+        assert_eq!(dormant, cut);
+        assert!(cut.set_transition_graph(left, 600, mix_curve(0.6)?).is_err());
+        assert_eq!(cut, dormant);
+
+        cut.set_transition_graph(left, 600, other_curve)?;
+        assert_eq!(cut, dormant); // exact no-op needs no new approval
+        cut.set_transition_graph(left, 600, TransitionPreset::keyframed_mix())?;
+        assert_eq!(cut.motion_transition(left), Some(&motion)); // clear one, keep the other
+        assert_eq!(cut.project_schema_version(), ANIMATED_CONSTANT_TRANSITION_VERSION);
+        Ok(())
+    }
+
+    #[test]
+    fn twin_mix_v64_keeps_a_real_higher_prior_envelope() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut cut, [left, _, _, _]) = model(dir.path())?;
+        cut.set_transition_graph(left, 600, mix_curve(0.2)?)?;
+        let pulse = ImpactPulse::from_preset(8, 4000, crate::impact::ImpactPreset::default())?;
+        cut.set_impact_state_with_offsets(
+            vec![pulse],
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::from([(8, ImpactFlashOffset::new(19)?)]),
+        )?;
+        let path = dir.path().join("higher-envelope.kadrs");
+        cut.save(&path)?;
+        let prior = fs::read(&path)?;
+        assert_eq!(cut.project_schema_version(), IMPACT_FLASH_OFFSET_VERSION);
+        let motion = stored_twin(&cut)?;
+        cut.set_motion_transition(left, Some(motion))?;
+        assert_eq!(cut.prior_project_schema_version(), IMPACT_FLASH_OFFSET_VERSION);
+        assert_eq!(cut.project_schema_version(), TWIN_MIX_CURVE_VERSION);
+        cut.save(&path)?;
+        assert_eq!(Timeline::load(&path)?, cut);
+        cut.set_motion_transition(left, None)?;
+        cut.save(&path)?;
+        assert_eq!(fs::read(&path)?, prior);
+        Ok(())
     }
 
     #[test]

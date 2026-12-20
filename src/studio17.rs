@@ -10,7 +10,11 @@ use kadrs::impact_preview::{
     render_motion_transition_ab, render_transition_catalog_ab, render_transition_curve_ab,
     render_transition_hold_ab, render_transition_parameter_ab, ImpactAbFrame, TransitionHoldAb,
 };
-use kadrs::motion_transition::{review_pair, MotionTransition, MotionTransitionSide, SourceStamp};
+use kadrs::media_source_witness::MediaSourceWitness;
+use kadrs::motion_transition::{
+    is_twin_mix_curve, review_pair, supports_twin_drift_graph, MotionTransition,
+    MotionTransitionSide, SourceStamp,
+};
 use kadrs::motion_transition_fit::analyze_motion_transition;
 use kadrs::timeline::Transition;
 use kadrs::transition_catalog::{get as get_catalog, CATALOG, FEATHER_NODE};
@@ -560,13 +564,34 @@ impl QuickUi {
         self.notice = Some((text.into(), error));
     }
 }
+struct PairedReviewSources([MediaSourceWitness; 2]);
+
+impl PairedReviewSources {
+    fn capture(a: &Path, b: &Path) -> Result<Self> {
+        Ok(Self([
+            MediaSourceWitness::capture(a)?,
+            MediaSourceWitness::capture(b)?,
+        ]))
+    }
+
+    fn revalidate(&self) -> Result<()> {
+        for source in &self.0 {
+            source.revalidate().context(
+                "Исходник Twin Drift изменился после кадра A/B. Проверьте стык заново.",
+            )?;
+        }
+        Ok(())
+    }
+}
+
 struct QuickJob {
     scope: QuickScope,
     cancel: Arc<AtomicBool>,
-    rx: mpsc::Receiver<Result<ImpactAbFrame>>,
+    rx: mpsc::Receiver<Result<(ImpactAbFrame, Option<Arc<PairedReviewSources>>)>>,
 }
 struct QuickReview {
     scope: QuickScope,
+    originals: Option<Arc<PairedReviewSources>>,
     before: egui::TextureHandle,
     after: egui::TextureHandle,
     frame: u64,
@@ -575,6 +600,7 @@ struct QuickReview {
 struct QuickView {
     comparison: Option<QuickCompare>,
     can_apply: bool,
+    needs_twin_mix_review: bool,
     other_worker: bool,
     twin_installed: bool,
 }
@@ -639,11 +665,13 @@ enum TwinOutcome {
     Pair {
         candidate: MotionTransition,
         frame: ImpactAbFrame,
+        originals: Option<Arc<PairedReviewSources>>,
     },
     Verified(MotionTransition),
 }
 struct TwinFrame {
     candidate: MotionTransition,
+    originals: Option<Arc<PairedReviewSources>>,
     frame: u64,
     fps: u32,
     before: egui::TextureHandle,
@@ -891,7 +919,16 @@ impl Studio {
     }
 
     pub(super) fn transition_lab_window(&mut self, ctx: &egui::Context) {
-        self.poll_transition_twin(ctx);
+        let paired_authoring = self.transition17.open
+            && self.transition17.draft.as_ref().is_some_and(|draft| {
+                (is_twin_mix_curve(&draft.preset)
+                    || draft.original_preset.as_ref().is_some_and(is_twin_mix_curve))
+                    && (self.transition17.view == LabView::Twin
+                        || self.cut.motion_transition(draft.seam).is_some())
+            });
+        if !paired_authoring {
+            self.poll_transition_twin(ctx);
+        }
         self.poll_quick_review(ctx);
         if !self.transition17.open {
             return;
@@ -1005,7 +1042,8 @@ impl Studio {
             });
         let should_close = response.should_close();
         let action = if should_close
-            && (matches!(self.transition17.view, LabView::Catalog | LabView::Hold)
+            && (paired_authoring
+                || matches!(self.transition17.view, LabView::Catalog | LabView::Hold)
                 || block_ui::close_wins(self.transition17.wires.block_pending(), response.inner)
                 || self.transition17.inspect.active()
                 || matches!(response.inner, Some(Action::InspectNode(_) | Action::DismissNodeInspection)))
@@ -1017,6 +1055,11 @@ impl Studio {
         if let Some(action) = action {
             self.transition_lab_action(ctx, action);
             ctx.request_repaint();
+        }
+        // An Apply result can arrive on the same tick as Escape, backdrop
+        // close, or Cancel. Process the modal action first for paired edits.
+        if paired_authoring {
+            self.poll_transition_twin(ctx);
         }
         self.publish_transition_catalog(ctx);
     }
@@ -1233,12 +1276,34 @@ impl Studio {
                     );
                     return;
                 }
-                if draft.preset.animation.is_some() && self.cut.motion_transition(id).is_some() {
-                    self.transition17.status(lang.t(
-                        "На стыке включён Twin Drift. Сначала снимите его, чтобы применить кривую.",
-                        "Twin Drift is installed on this seam. Remove it before applying a curve.",
-                    ), true);
+                let twin_installed = self.cut.motion_transition(id).is_some();
+                if twin_installed
+                    && draft.preset.animation.is_some()
+                    && !is_twin_mix_curve(&draft.preset)
+                {
+                    self.transition17.status(
+                        lang.t(
+                            "С Twin Drift совместима только прямая кривая Mix A/B.",
+                            "Only a direct A/B Mix curve can be combined with Twin Drift.",
+                        ),
+                        true,
+                    );
                     return;
+                }
+                let mut reviewed_originals = None;
+                if requires_twin_mix_review(draft, twin_installed) {
+                    if !self.has_current_twin_mix_review() {
+                        self.transition17.status(lang.t(
+                            "Перед применением проверьте текущую кривую Mix и Twin Drift в A/B.",
+                            "Review this Mix curve with Twin Drift in A/B before applying.",
+                        ), true);
+                        return;
+                    }
+                    reviewed_originals = self.transition17.quick.review.as_ref()
+                        .and_then(|review| review.originals.clone());
+                    if reviewed_originals.is_none() {
+                        return;
+                    }
                 }
                 if draft.preset.graph.has_weight_combine()
                     && self.cut.motion_transition(id).is_some()
@@ -1250,14 +1315,23 @@ impl Studio {
                     return;
                 }
                 let duration = draft.duration_ms;
+                let paired_edit = twin_installed
+                    && (is_twin_mix_curve(&draft.preset)
+                        || draft.original_preset.as_ref().is_some_and(is_twin_mix_curve));
                 let preset = draft.preset.clone();
                 self.transition17.quick.invalidate();
                 self.transition17.quick.rename = None;
                 self.transition17.quick.notice = None;
-                if self
-                    .mutate(|cut| cut.set_transition_graph(id, duration, preset))
-                    .is_some()
-                {
+                let edit = |cut: &mut Timeline| cut.set_transition_graph(id, duration, preset);
+                let applied = if paired_edit {
+                    self.commit_exact_paired_transition(edit, reviewed_originals.as_deref())
+                } else {
+                    self.mutate(edit).is_some()
+                };
+                if !applied && paired_edit {
+                    self.transition17.quick.notice(self.note.0.clone(), true);
+                }
+                if applied {
                     let original = self
                         .cut
                         .transitions
@@ -2075,15 +2149,12 @@ impl Studio {
                 "Twin Drift не работает с двумя масками. Сначала примените граф без узла «Две маски».",
                 "Twin Drift is unavailable with two masks. Apply a graph without Two masks first.",
             ).into());
-        } else if self
-            .transition17
-            .draft
-            .as_ref()
-            .is_some_and(|draft| draft.preset.animation.is_some())
-        {
+        } else if self.transition17.draft.as_ref().is_some_and(|draft| {
+            draft.preset.animation.is_some() && !is_twin_mix_curve(&draft.preset)
+        }) {
             issue = Some(lang.t(
-                "На этом графе есть кривая. Сначала уберите анимацию и примените граф: Twin Drift и кривая не совмещаются.",
-                "This graph has a curve. Clear and apply it first: a curve and Twin Drift cannot share the seam.",
+                "Twin Drift работает только с прямой кривой Mix A/B. Этот параметр пока не поддерживается.",
+                "Twin Drift only supports a direct A/B Mix curve. This animated parameter is not supported.",
             ).into());
         } else if !saved {
             issue = Some(lang.t(
@@ -2218,13 +2289,25 @@ impl Studio {
                         TwinWork::Compare => {
                             let candidate =
                                 candidate.context("Missing reviewed Twin Drift draft")?;
+                            let originals = if current
+                                .transition_graph(seam)
+                                .is_some_and(is_twin_mix_curve)
+                            {
+                                let pair = review_pair(&current, seam)?;
+                                Some(Arc::new(PairedReviewSources::capture(&pair.a.media.path, &pair.b.media.path)?))
+                            } else {
+                                None
+                            };
                             let mut before = current;
                             before.set_motion_transition(seam, None)?;
                             let mut after = before.clone();
                             after.set_motion_transition(seam, Some(candidate.clone()))?;
                             let frame =
                                 render_motion_transition_ab(&tools, &before, &after, seam, &token)?;
-                            Ok(TwinOutcome::Pair { candidate, frame })
+                            if let Some(originals) = &originals {
+                                originals.revalidate()?;
+                            }
+                            Ok(TwinOutcome::Pair { candidate, frame, originals })
                         }
                         TwinWork::VerifyApply => {
                             let candidate =
@@ -2309,12 +2392,15 @@ impl Studio {
                     false,
                 );
             }
-            Ok(TwinOutcome::Pair { candidate, frame }) => {
+            Ok(TwinOutcome::Pair { candidate, frame, originals }) => {
                 if self.transition17.twin.working.as_ref() != Some(&candidate) {
                     return;
                 }
                 match twin_textures(ctx, candidate, frame) {
-                    Ok(frame) => self.transition17.twin.reviewed = Some(frame),
+                    Ok(mut frame) => {
+                        frame.originals = originals;
+                        self.transition17.twin.reviewed = Some(frame);
+                    }
                     Err(error) => self.transition17.twin.status(format!("{error:#}"), true),
                 }
             }
@@ -2366,10 +2452,33 @@ impl Studio {
             );
             return;
         }
-        if self
-            .mutate(|cut| cut.set_motion_transition(seam, working))
-            .is_some()
-        {
+        let paired_edit = self.cut.transition_graph(seam).is_some_and(is_twin_mix_curve);
+        let reviewed_originals = if paired_edit && !remove {
+            let Some(originals) = self.transition17.twin.reviewed.as_ref()
+                .and_then(|review| review.originals.clone())
+            else {
+                self.transition17.twin.status(
+                    "Не найдена проверка исходников Mix с Twin Drift. Повторите A/B.",
+                    true,
+                );
+                return;
+            };
+            Some(originals)
+        } else {
+            None
+        };
+        let edit = |cut: &mut Timeline| cut.set_motion_transition(seam, working);
+        let committed = if paired_edit {
+            let applied = self.commit_exact_paired_transition(edit, reviewed_originals.as_deref());
+            if !applied {
+                self.transition17.twin.reviewed = None;
+                self.transition17.twin.status(self.note.0.clone(), true);
+            }
+            applied
+        } else {
+            self.mutate(edit).is_some()
+        };
+        if committed {
             self.transition_lab_load_twin(seam);
             let message = if remove {
                 lang.t(
@@ -2390,6 +2499,55 @@ impl Studio {
         }
     }
 
+    /// The new paired authoring routes are single-field transactions
+    /// validated by the model. Do not repair unrelated dormant tracks/FX
+    /// during the user’s one atomic Apply/Undo.
+    fn commit_exact_paired_transition(
+        &mut self,
+        edit: impl FnOnce(&mut Timeline) -> Result<()>,
+        reviewed_originals: Option<&PairedReviewSources>,
+    ) -> bool {
+        let mut candidate = self.cut.clone();
+        let checked = edit(&mut candidate).and_then(|()| -> Result<()> {
+            candidate.validate()?;
+            authorize_edit(&self.cut, &candidate)?;
+            if let Some(reviewed) = reviewed_originals {
+                reviewed.revalidate()?;
+            }
+            Ok(())
+        });
+        if let Err(error) = checked {
+            self.err(format!("{error:#}"));
+            return false;
+        }
+        if self.cut != candidate {
+            let previous = std::mem::replace(&mut self.cut, candidate);
+            push(&mut self.history, previous);
+            self.redo.clear();
+            self.invalidate();
+        }
+        true
+    }
+
+    fn has_current_twin_mix_review(&self) -> bool {
+        self.transition17
+            .quick
+            .review
+            .as_ref()
+            .is_some_and(|review| {
+                matches!(
+                    review.scope.comparison,
+                    QuickCompare::Curve(
+                        Knob {
+                            field: PublishedField::ConstantValue,
+                            ..
+                        },
+                        _
+                    )
+                ) && review.originals.is_some() && review.scope.matches(self)
+            })
+    }
+
     fn quick_view(&self, seam: Option<&Seam>) -> QuickView {
         let idle = !self.transition17.motion_preview_busy() && self.progress.is_none();
         let unlocked = !self.cut.track_locks.is_edit_locked(EditLane::V1);
@@ -2397,6 +2555,7 @@ impl Studio {
             return QuickView {
                 comparison: None,
                 can_apply: false,
+                needs_twin_mix_review: false,
                 other_worker: !idle,
                 twin_installed: false,
             };
@@ -2415,13 +2574,15 @@ impl Studio {
             && current
             && unlocked
             && idle
-            && (!twin_installed
-                || (draft.preset.animation.is_none() && !draft.preset.graph.has_weight_combine()));
+            && (!twin_installed || supports_twin_drift_graph(&draft.preset));
+        let needs_twin_mix_review =
+            requires_twin_mix_review(draft, twin_installed) && !self.has_current_twin_mix_review();
         QuickView {
             comparison: valid
                 .then(|| quick_comparison(draft, self.transition17.quick.review_at))
                 .flatten(),
-            can_apply: valid && !draft.is_saved(),
+            can_apply: valid && !draft.is_saved() && !needs_twin_mix_review,
+            needs_twin_mix_review,
             other_worker: !idle && self.transition17.quick.job.is_none(),
             twin_installed,
         }
@@ -2517,6 +2678,7 @@ impl Studio {
             duration_ms: draft.duration_ms,
             comparison,
         };
+        let paired_edit = requires_twin_mix_review(draft, self.cut.motion_transition(seam).is_some());
         let before = self.cut.clone();
         let candidate = scope.candidate.clone();
         let duration = scope.duration_ms;
@@ -2537,6 +2699,9 @@ impl Studio {
                 let result = (|| {
                     let _held = twin_gate(&gate, &token)?;
                     let [a, b] = paths;
+                    let originals = paired_edit
+                        .then(|| PairedReviewSources::capture(&a, &b).map(Arc::new))
+                        .transpose()?;
                     let seals = [SourceStamp::read(&a)?, SourceStamp::read(&b)?];
                     let mut after = before.clone();
                     after.set_transition_graph(seam, duration, candidate)?;
@@ -2556,7 +2721,10 @@ impl Studio {
                         [SourceStamp::read(&a)?, SourceStamp::read(&b)?] == seals,
                         "An original changed during the quick parameter review"
                     );
-                    Ok(frame)
+                    if let Some(originals) = &originals {
+                        originals.revalidate()?;
+                    }
+                    Ok((frame, originals))
                 })();
                 let _ = tx.send(result);
                 wake.request_repaint();
@@ -2609,15 +2777,29 @@ impl Studio {
             );
             return;
         }
-        match result.and_then(|frame| quick_textures(ctx, job.scope, frame)) {
+        let requires_review = self.transition17.draft.as_ref().is_some_and(|draft| {
+            requires_twin_mix_review(draft, self.cut.motion_transition(draft.seam).is_some())
+        });
+        match result.and_then(|(frame, originals)| {
+            let mut review = quick_textures(ctx, job.scope, frame)?;
+            review.originals = originals;
+            Ok(review)
+        }) {
             Ok(review) => self.transition17.quick.review = Some(review),
             Err(error) => self.transition17.quick.notice(
                 format!(
                     "{}: {error:#}",
-                    lang.t(
-                        "Кадр A/B не готов; черновик можно применить отдельно",
-                        "A/B was unavailable; you can apply the draft separately"
-                    )
+                    if requires_review {
+                        lang.t(
+                            "Кадр A/B не готов; без него связку Mix и Twin Drift применить нельзя",
+                            "A/B was unavailable; review is required for Mix with Twin Drift",
+                        )
+                    } else {
+                        lang.t(
+                            "Кадр A/B не готов; черновик можно применить отдельно",
+                            "A/B was unavailable; you can apply the draft separately",
+                        )
+                    }
                 ),
                 true,
             ),
@@ -2723,6 +2905,7 @@ fn twin_textures(
     };
     Ok(TwinFrame {
         candidate,
+        originals: None,
         frame: frame.frame,
         fps: frame.fps,
         before: load("Twin Drift / Graph", &frame.before),
@@ -2753,6 +2936,7 @@ fn quick_textures(
     };
     Ok(QuickReview {
         scope,
+        originals: None,
         before: make("Quick / current", &frame.before),
         after: make("Quick / draft", &frame.after),
         frame: frame.frame,
@@ -2980,6 +3164,10 @@ fn paint_curve(
     }
 }
 
+fn requires_twin_mix_review(draft: &Draft, twin_installed: bool) -> bool {
+    twin_installed && !draft.is_saved() && is_twin_mix_curve(&draft.preset)
+}
+
 fn curve_issue(
     preset: &TransitionPreset,
     knob: Knob,
@@ -2996,10 +3184,10 @@ fn curve_issue(
             "В этом графе уже есть другая кривая. Сначала уберите её.",
             "This graph already has another curve. Remove it first.",
         ))
-    } else if twin_installed {
+    } else if twin_installed && knob.field != PublishedField::ConstantValue {
         Some(lang.t(
-            "Сначала снимите Twin Drift на этом стыке: режимы не совмещаются.",
-            "Remove Twin Drift from this seam first: these modes cannot be combined.",
+            "С Twin Drift можно анимировать только прямой Mix A/B.",
+            "Only a direct A/B Mix can be animated with Twin Drift.",
         ))
     } else if !preset.can_animate_published(knob.node, knob.field) {
         Some(match knob.field {
@@ -3528,11 +3716,18 @@ fn form(
             } else if state
                 .draft
                 .as_ref()
-                .is_some_and(|draft| draft.preset.animation.is_some())
+                .is_some_and(|draft| {
+                    draft.preset.animation.is_some() && !is_twin_mix_curve(&draft.preset)
+                })
             {
                 ui.weak(lang.t(
-                    "Этот стык уже использует Twin Drift; кривая не будет применена.",
-                    "This seam already uses Twin Drift; the curve cannot be applied.",
+                    "Twin Drift на этом стыке работает только с прямой кривой Mix A/B.",
+                    "Twin Drift on this seam supports only a direct A/B Mix curve.",
+                ));
+            } else if quick.needs_twin_mix_review {
+                ui.weak(lang.t(
+                    "Откройте «Быстрые параметры» и проверьте кадр A/B этой кривой перед применением.",
+                    "Open Quick parameters and review an A/B frame of this curve before applying.",
                 ));
             }
         }
@@ -4137,8 +4332,15 @@ fn quick_panel(
         } else {
             program_panel(ui,texture,at,draft.is_saved(),lang,130.0);
         }
-        ui.weak(lang.t("A/B необязателен: один кадр внутри перехода, до 30 секунд проекта. Иногда оба кадра совпадают.",
-            "A/B is optional: one frame inside the transition, for projects up to 30 seconds. The stills can be identical."));
+        if gate.twin_installed && is_twin_mix_curve(&draft.preset) {
+            ui.weak(lang.t(
+                "Для правки Mix с Twin Drift нужен кадр A/B (проект до 30 секунд). Если уменьшенный предпросмотр скрывает дрейф, сравнение недоступно.",
+                "Editing Mix with Twin Drift requires an A/B still (projects up to 30 seconds). Review is unavailable if the smaller canvas hides the drift.",
+            ));
+        } else {
+            ui.weak(lang.t("A/B необязателен: один кадр внутри перехода, до 30 секунд проекта. Иногда оба кадра совпадают.",
+                "A/B is optional: one frame inside the transition, for projects up to 30 seconds. The stills can be identical."));
+        }
     });
     if let Some((message, error)) = state.quick.notice.as_ref().or(state.status.as_ref()) {
         ui.label(Rich::new(message).small().color(if *error {
@@ -4175,6 +4377,10 @@ fn quick_panel(
         }
         let animated_field = state.draft.as_ref().and_then(|draft| draft.preset.animation.as_ref()).map(|curve| curve.field);
         ui.weak(match animated_field {
+            Some(PublishedField::ConstantValue) if gate.twin_installed => lang.t(
+                "Mix с Twin Drift: проект v64. В .ktransition v5 сохраняется только граф и кривая, без измерений.",
+                "Mix with Twin Drift uses project v64. A .ktransition v5 file stores the graph and curve, not measurements.",
+            ),
             Some(PublishedField::ConstantValue) => lang.t(
                 "Кривая Mix: проект v53 и .ktransition v5. Применение отменяется одним шагом.",
                 "Mix curve: project v53 and .ktransition v5. Applying is a single Undo step.",
@@ -4270,6 +4476,10 @@ fn twin_panel(
     body: f32,
 ) -> Option<Action> {
     let mut action = None;
+    let paired_mix = state
+        .draft
+        .as_ref()
+        .is_some_and(|draft| is_twin_mix_curve(&draft.preset));
     let twin = &mut state.twin;
     let Some(available) = available else {
         return None;
@@ -4286,6 +4496,12 @@ fn twin_panel(
                     ui.label(Rich::new(lang.t("Сохранён на стыке", "Stored on this seam")).small().color(design::TITLE));
                 }
             });
+            if paired_mix {
+                ui.weak(lang.t(
+                    "Twin Drift смещает кадры A и B. Сохранённая кривая Mix по-прежнему задаёт долю B.",
+                    "Twin Drift shifts A and B. The saved Mix curve still controls the amount of B."
+                ));
+            }
             ui.weak(lang.t(
                 "Измеряется только общий сдвиг XY в кадре A и B. Фаза между разными исходниками не измеряется; её можно задать вручную. Граф, длина и звук не меняются.",
                 "Only global XY drift is measured in A and B. Phase between distinct sources is not measured; set it manually if desired. The graph, overlap and audio are unchanged."
@@ -5484,6 +5700,25 @@ mod tests {
     }
 
     #[test]
+    fn paired_ui_sources_do_not_authorize_a_replacement_after_review() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let a = dir.path().join("A.mov");
+        let b = dir.path().join("B.mov");
+        let replacement = dir.path().join("same bytes.mov");
+        std::fs::write(&a, b"authored A")?;
+        std::fs::write(&b, b"authored B")?;
+        std::fs::write(&replacement, b"authored B")?;
+        let review = PairedReviewSources::capture(&a, &b)?;
+        review.revalidate()?;
+        let stamp = SourceStamp::read(&b)?;
+        std::fs::rename(&b, dir.path().join("retired B.mov"))?;
+        std::fs::rename(&replacement, &b)?;
+        assert_eq!(SourceStamp::read(&b)?, stamp);
+        assert!(review.revalidate().is_err());
+        Ok(())
+    }
+
+    #[test]
     fn catalog_feather_is_exact_and_only_the_editable_copy_changes() -> Result<()> {
         let entry = get_catalog("ember-rise").context("missing registry entry")?;
         let before = entry.preset()?;
@@ -5710,7 +5945,18 @@ mod tests {
         let (mut draft, knob) = saved_mix_draft();
         assert_eq!(draft.preset.version, 2);
         assert!(curve_issue(&draft.preset, knob, false, Language::Ru).is_none());
-        assert!(curve_issue(&draft.preset, knob, true, Language::Ru).is_some());
+        assert!(curve_issue(&draft.preset, knob, true, Language::Ru).is_none());
+        assert!(!requires_twin_mix_review(&draft, true));
+        assert!(curve_issue(
+            &TransitionPreset::sweep(),
+            Knob {
+                node: NodeId(3),
+                field: PublishedField::RevealFeather
+            },
+            true,
+            Language::En,
+        )
+        .is_some());
         assert!(curve_issue(
             &TransitionPreset::weight_combine(WeightCombineOp::Min),
             knob,
@@ -5731,6 +5977,8 @@ mod tests {
             .preset
             .set_published_animation(knob.node, knob.field, Some(keys))?;
         assert_eq!(draft.preset.version, 5);
+        assert!(requires_twin_mix_review(&draft, true));
+        assert!(!requires_twin_mix_review(&draft, false));
         assert!(quick_comparison(&draft, 333) == Some(QuickCompare::Curve(knob, 333)));
         assert_eq!(
             draft.preset.published_value(knob.node, knob.field),

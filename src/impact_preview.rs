@@ -12,7 +12,8 @@ use crate::impact_catalog_draft::{
 use crate::impact_render::{impact_chroma_changes, impact_flash_weight_at_frame};
 use crate::impact_v2::{ImpactPresetFx, MAX_CHROMA_AMOUNT};
 use crate::media::MediaTools;
-use crate::motion_transition::review_pair;
+use crate::media_source_witness::MediaSourceWitness;
+use crate::motion_transition::{is_twin_mix_curve, review_pair, MotionTransition, ReviewPair};
 use crate::native_v1::supports_native_rate;
 use crate::timeline::Timeline;
 use crate::transition_catalog_draft::TransitionCatalogDraft;
@@ -458,6 +459,29 @@ pub fn render_motion_transition_ab(
         frame == checked_frame,
         "Кадр сравнения Twin Drift за пределами программы"
     );
+    if after
+        .transition_graph(after_id)
+        .is_some_and(is_twin_mix_curve)
+        && twin_mix_drift_reviewable(motion, overlap, after, &settings, cancel)?
+    {
+        ensure!(
+            impact_catalog_same_timeline(&only_motion, after)?,
+            "Сравнение Twin Drift с кривой Mix допускает только одну точную привязку"
+        );
+        let review = TwinMixReview::hold(motion, pair, cancel)?;
+        return review.render_stills(
+            tools,
+            before,
+            &only_motion,
+            settings,
+            frame,
+            StillReviewKind::TwinMix {
+                seam: after_id,
+                both_sides: false,
+            },
+            cancel,
+        );
+    }
     let result = render_ab_stills(tools, before, after, settings, frame, cancel)?;
     ensure!(
         motion.sources_match(&pair),
@@ -767,8 +791,176 @@ pub fn render_transition_curve_ab(
     );
     let (candidate, settings, frame) =
         transition_curve_comparison(before, after, seam, node, field, at_permille)?;
-    render_ab_stills(tools, before, &candidate, settings, frame, cancel)
-        .context("Не удалось сравнить анимацию Transition Lab")
+    let Some(review) = TwinMixReview::capture(before, &candidate, seam, &settings, cancel)? else {
+        return render_ab_stills(tools, before, &candidate, settings, frame, cancel)
+            .context("Не удалось сравнить анимацию Transition Lab");
+    };
+    review.render_stills(
+        tools,
+        before,
+        &candidate,
+        settings,
+        frame,
+        StillReviewKind::TwinMix {
+            seam,
+            both_sides: true,
+        },
+        cancel,
+    )
+}
+
+/// A scaled review must not silently add or remove the authored Twin map.
+/// Compare the compositor's geometric activity gate at both rasters; this
+/// is not a promise of identical pixel displacements after downscaling.
+fn twin_mix_drift_reviewable(
+    motion: &MotionTransition,
+    overlap: u64,
+    cut: &Timeline,
+    settings: &ExportSettings,
+    cancel: &AtomicBool,
+) -> Result<bool> {
+    check_cancel(cancel)?;
+    let authored = compose::motion_transition_has_drift_at_raster(
+        motion,
+        overlap,
+        cut.base.width,
+        cut.base.height,
+    );
+    let preview = compose::motion_transition_has_drift_at_raster(
+        motion,
+        overlap,
+        settings.width,
+        settings.height,
+    );
+    ensure!(
+        authored == preview,
+        "Уменьшенный растр A/B меняет активность Twin Drift относительно Program. Сравнение Mix отменено."
+    );
+    Ok(authored)
+}
+
+/// The saved measurement's portable sampled stamps and real file identity
+/// do different jobs. Match the first before and after the bakes, and hold
+/// the latter across both programs, so even a same-byte replacement fails
+/// an in-flight review. Other A/B sources retain the old generic seals.
+struct TwinMixReview<'a> {
+    motion: &'a MotionTransition,
+    pair: ReviewPair<'a>,
+    originals: [MediaSourceWitness; 2],
+}
+
+impl<'a> TwinMixReview<'a> {
+    fn capture(
+        before: &'a Timeline,
+        after: &Timeline,
+        seam: u64,
+        settings: &ExportSettings,
+        cancel: &AtomicBool,
+    ) -> Result<Option<Self>> {
+        let Some(motion) = before.motion_transition(seam) else {
+            return Ok(None);
+        };
+        let is_mix = |t: &Timeline| t.transition_graph(seam).is_some_and(is_twin_mix_curve);
+        if motion.strength == 0.0 || !(is_mix(before) || is_mix(after)) {
+            return Ok(None);
+        }
+        check_cancel(cancel)?;
+        motion.validate()?;
+        let (_, overlap) = compose::motion_transition_overlap_frames(before, seam)
+            .context("Кривая Mix с Twin Drift требует действующего стыка Graph")?;
+        if !twin_mix_drift_reviewable(motion, overlap, before, settings, cancel)? {
+            return Ok(None);
+        }
+        ensure!(
+            after.motion_transition(seam) == Some(motion)
+                && motion.matches_timeline(before, seam)
+                && motion.matches_timeline(after, seam),
+            "Для сравнения кривой Mix нужен тот же действующий Twin Drift; повторите анализ стыка"
+        );
+        let pair = review_pair(before, seam)?;
+        let draft_pair = review_pair(after, seam)?;
+        let paths = [&pair.a.media.path, &pair.b.media.path];
+        ensure!(
+            paths[0].as_os_str() == draft_pair.a.media.path.as_os_str()
+                && paths[1].as_os_str() == draft_pair.b.media.path.as_os_str(),
+            "В сравнении кривой Mix изменились пути исходников Twin Drift"
+        );
+        Ok(Some(Self::hold(motion, pair, cancel)?))
+    }
+
+    fn hold(
+        motion: &'a MotionTransition,
+        pair: ReviewPair<'a>,
+        cancel: &AtomicBool,
+    ) -> Result<Self> {
+        let capture = |path: &Path| -> Result<MediaSourceWitness> {
+            check_cancel(cancel)?;
+            MediaSourceWitness::capture(path)
+                .context("Для сравнения кривой Mix нужен тот же локальный исходник Twin Drift")
+        };
+        let review = Self {
+            motion,
+            originals: [capture(&pair.a.media.path)?, capture(&pair.b.media.path)?],
+            pair,
+        };
+        review.check_stamps(cancel)?;
+        Ok(review)
+    }
+
+    fn render_stills(
+        &self,
+        tools: &MediaTools,
+        before: &Timeline,
+        after: &Timeline,
+        settings: ExportSettings,
+        frame: u64,
+        kind: StillReviewKind,
+        cancel: &AtomicBool,
+    ) -> Result<ImpactAbFrame> {
+        let frames = compose::canonical_program_frames(before)?;
+        ensure!(
+            frame < frames && compose::canonical_program_frames(after)? == frames,
+            "Сравнение Mix с Twin Drift изменило кадровые границы Program"
+        );
+        let revalidate = || self.revalidate(cancel);
+        let result = render_ab_stills_with_clock_for(
+            tools,
+            before,
+            after,
+            settings,
+            frame,
+            Some((
+                frames,
+                &revalidate,
+                "Сравнение Mix с Twin Drift изменило число кадров Program",
+            )),
+            cancel,
+            kind,
+        )
+        .context("Не удалось сравнить кривую Mix с Twin Drift")?;
+        self.check_stamps(cancel)?;
+        Ok(result)
+    }
+
+    fn revalidate(&self, cancel: &AtomicBool) -> Result<()> {
+        check_cancel(cancel)?;
+        for (original, clip) in self.originals.iter().zip([self.pair.a, self.pair.b]) {
+            original.revalidate_at(&clip.media.path).context(
+                "Исходник Twin Drift изменился во время сравнения кривой Mix; повторите анализ",
+            )?;
+            check_cancel(cancel)?;
+        }
+        Ok(())
+    }
+
+    fn check_stamps(&self, cancel: &AtomicBool) -> Result<()> {
+        self.revalidate(cancel)?;
+        ensure!(
+            self.motion.sources_match(&self.pair),
+            "Исходник не совпадает с сохранённым анализом Twin Drift; повторите анализ стыка"
+        );
+        self.revalidate(cancel)
+    }
 }
 
 fn transition_curve_comparison(
@@ -816,8 +1008,14 @@ fn transition_curve_comparison(
     preset.set_published_animation(node, field, new.map(|curve| curve.keys.clone()))?;
     let mut candidate = before.clone();
     candidate.set_transition_graph(seam, duration_ms, preset)?;
+    let paired_mix = before.motion_transition(seam).is_some()
+        && (is_twin_mix_curve(installed) || is_twin_mix_curve(draft));
     ensure!(
-        candidate == *after,
+        if paired_mix {
+            impact_catalog_same_timeline(&candidate, after)?
+        } else {
+            candidate == *after
+        },
         "Сравнение A/B допускает изменение только одной кривой выбранного стыка"
     );
 
@@ -1011,12 +1209,13 @@ pub(crate) fn render_branch_visual_stills(
 enum StillReviewKind {
     Legacy,
     Branches,
+    TwinMix { seam: u64, both_sides: bool },
 }
 
 impl StillReviewKind {
     fn text<'a>(self, legacy: &'a str, branches: &'a str) -> &'a str {
         match self {
-            Self::Legacy => legacy,
+            Self::Legacy | Self::TwinMix { .. } => legacy,
             Self::Branches => branches,
         }
     }
@@ -1059,7 +1258,9 @@ fn render_ab_stills_with_clock_for(
     };
     revalidate()?;
     let sources = match kind {
-        StillReviewKind::Legacy => Some(source_seals(before, cancel)?),
+        StillReviewKind::Legacy | StillReviewKind::TwinMix { .. } => {
+            Some(source_seals(before, cancel)?)
+        }
         // Branch Visual has already proved both snapshots use exactly the
         // same held original and rechecks it in the exact callback.
         StillReviewKind::Branches => None,
@@ -1075,7 +1276,7 @@ fn render_ab_stills_with_clock_for(
         "Cannot reserve Impact review directory",
         "Не удалось создать временную папку сравнения ревизий",
     ))?;
-    let render_still = |source: &Timeline, name: &str| -> Result<Vec<u8>> {
+    let render_still = |source: &Timeline, name: &str, first: bool| -> Result<Vec<u8>> {
         check_cancel(cancel)?;
         revalidate()?;
         let file = dir.path().join(name);
@@ -1083,8 +1284,22 @@ fn render_ab_stills_with_clock_for(
             "Cannot render an Impact A/B still through the ordinary compositor",
             "Не удалось отрисовать ревизию штатным способом",
         );
-        compose::render_with_settings_cancelable(tools, source, &file, &settings, cancel, |_| {})
-            .context(render_error)?;
+        match kind {
+            StillReviewKind::TwinMix { seam, both_sides } if both_sides || !first => {
+                compose::render_twin_review_cancelable(
+                    tools, source, &file, &settings, seam, cancel,
+                )
+            }
+            _ => compose::render_with_settings_cancelable(
+                tools,
+                source,
+                &file,
+                &settings,
+                cancel,
+                |_| {},
+            ),
+        }
+        .context(render_error)?;
         check_cancel(cancel)?;
         revalidate()?;
         let size = fs::symlink_metadata(&file)?;
@@ -1098,10 +1313,7 @@ fn render_ab_stills_with_clock_for(
         );
         let rgba = if let Some((frames, _, frame_count_error)) = exact {
             let (media, clock) = tools.probe_baked_program(&file, settings.fps)?;
-            ensure!(
-                clock.frames() == frames,
-                "{frame_count_error}"
-            );
+            ensure!(clock.frames() == frames, "{frame_count_error}");
             tools.preview_baked_program_frame(
                 &media,
                 clock,
@@ -1136,9 +1348,9 @@ fn render_ab_stills_with_clock_for(
         }
         Ok(())
     };
-    let before_frame = render_still(before, "before.mp4")?;
+    let before_frame = render_still(before, "before.mp4", true)?;
     revalidate_legacy_sources()?;
-    let after_frame = render_still(after, "after.mp4")?;
+    let after_frame = render_still(after, "after.mp4", false)?;
     revalidate_legacy_sources()?;
     check_cancel(cancel)?;
     Ok(ImpactAbFrame {
@@ -2014,6 +2226,292 @@ mod tests {
             500,
         )
         .is_err());
+    }
+
+    fn twin_curve_fixture(a: &Path, b: &Path) -> Result<(Timeline, Timeline, u64)> {
+        use crate::foundation::graph::{PublishedCurveKey, TransitionPreset};
+        use crate::motion_dna::MotionSourceClock;
+        use crate::motion_transition::{MotionTransitionSide, SourceStamp};
+
+        let mut before = Timeline::default();
+        (before.base.width, before.base.height, before.base.fps) = (96, 64, 24);
+        let source = |path: &Path| Media {
+            path: path.to_path_buf(),
+            duration_ms: 2_000,
+            has_audio: false,
+        };
+        let seam = before.append_video(source(a))?;
+        before.append_video(source(b))?;
+        let mut preset = TransitionPreset::keyframed_mix();
+        before.set_transition_graph(seam, 750, preset.clone())?;
+        let pair = review_pair(&before, seam)?;
+        let side = |clip: &Clip, seek_ms, vx| -> Result<_> {
+            Ok(MotionTransitionSide {
+                clip_id: clip.id,
+                in_ms: clip.in_ms,
+                out_ms: clip.out_ms,
+                seek_ms,
+                window_ms: pair.overlap_ms,
+                fit_width: 270,
+                fit_height: 180,
+                vx,
+                vy: 0.0,
+                confidence: 0.9,
+                residual: 0.001,
+                observed: MotionSourceClock {
+                    time_base_num: 1,
+                    time_base_den: 24_000,
+                    first_pts: 0,
+                    ticks: (0..9).map(|i| i * 2_000).collect(),
+                },
+                stamp: SourceStamp::read(&clip.media.path)?,
+            })
+        };
+        let motion = MotionTransition {
+            fps: 24,
+            overlap_ms: 750,
+            a: side(pair.a, 1_250, 0.3)?,
+            b: side(pair.b, 0, -0.3)?,
+            strength: 0.8,
+            phase_x: 0.04,
+            phase_y: 0.0,
+        };
+        before.set_motion_transition(seam, Some(motion))?;
+        preset.set_published_animation(
+            NodeId(3),
+            PublishedField::ConstantValue,
+            Some(vec![
+                PublishedCurveKey {
+                    at_permille: 0,
+                    value: 0.0,
+                },
+                PublishedCurveKey {
+                    at_permille: 333,
+                    value: 0.86,
+                },
+                PublishedCurveKey {
+                    at_permille: 1_000,
+                    value: 1.0,
+                },
+            ]),
+        )?;
+        let mut after = before.clone();
+        after.set_transition_graph(seam, 750, preset)?;
+        Ok((before, after, seam))
+    }
+
+    #[test]
+    fn paired_mix_curve_seals_exact_draft_binding_and_same_originals() -> Result<()> {
+        use crate::motion_transition::SourceStamp;
+        use std::{io::Write, sync::atomic::Ordering};
+        let dir = tempfile::tempdir()?;
+        let a = dir.path().join("source-a.mp4");
+        let b = dir.path().join("source-b.mp4");
+        fs::write(&a, b"small local A original for model-only proof")?;
+        fs::write(&b, b"small local B original for model-only proof")?;
+        let (before, after, seam) = twin_curve_fixture(&a, &b)?;
+        let field = PublishedField::ConstantValue;
+        let (rebuilt, settings, ordinal) =
+            transition_curve_comparison(&before, &after, seam, NodeId(3), field, 333)?;
+        assert_eq!(rebuilt, after);
+        assert_eq!((settings.fps, ordinal), (24, 36));
+
+        let mut forged = after.clone();
+        forged.motion_transitions.get_mut(&seam).unwrap().phase_y = -0.0;
+        assert_eq!(after, forged); // structural float equality misses this edit
+        assert!(
+            transition_curve_comparison(&before, &forged, seam, NodeId(3), field, 333).is_err()
+        );
+        let cancel = AtomicBool::new(false);
+        let review = TwinMixReview::capture(&before, &after, seam, &settings, &cancel)?
+            .context("expected active Twin Drift")?;
+        review.check_stamps(&cancel)?;
+        cancel.store(true, Ordering::Relaxed);
+        assert!(review.revalidate(&cancel).is_err());
+        cancel.store(false, Ordering::Relaxed);
+
+        // The sampled stamp intentionally survives a portable byte-copy.
+        // It must not excuse replacement during this already held review.
+        let original = fs::read(&a)?;
+        let mut copy = tempfile::NamedTempFile::new_in(dir.path())?;
+        copy.write_all(&original)?;
+        copy.as_file().set_modified(fs::metadata(&a)?.modified()?)?;
+        copy.persist(&a)?;
+        assert_eq!(SourceStamp::read(&a)?, review.motion.a.stamp);
+        assert!(review.revalidate(&cancel).is_err());
+        assert!(TwinMixReview::capture(&before, &after, seam, &settings, &cancel)?.is_some());
+        fs::write(&b, b"changed source")?;
+        assert!(TwinMixReview::capture(&before, &after, seam, &settings, &cancel).is_err());
+
+        let dormant = |mut t: Timeline| {
+            t.motion_transitions.get_mut(&seam).unwrap().strength = 0.0;
+            t
+        };
+        assert!(TwinMixReview::capture(
+            &dormant(before),
+            &dormant(after),
+            seam,
+            &settings,
+            &cancel,
+        )?
+        .is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn paired_mix_review_never_loses_or_adds_drift_when_reducing_raster() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let a = dir.path().join("only-fit-a.mp4");
+        let b = dir.path().join("only-fit-b.mp4");
+        fs::write(&a, b"fit-model a")?;
+        fs::write(&b, b"fit-model b")?;
+        let (before, after, seam) = twin_curve_fixture(&a, &b)?;
+        let configure = |cut: &Timeline, raster, widths: [u32; 2]| {
+            let mut cut = cut.clone();
+            (cut.base.width, cut.base.height) = raster;
+            let motion = cut.motion_transitions.get_mut(&seam).unwrap();
+            (motion.a.fit_width, motion.b.fit_width) = (widths[0], widths[1]);
+            (motion.a.vx, motion.b.vx) = (0.75, 0.75);
+            (motion.phase_x, motion.phase_y) = (0.0, 0.0);
+            cut
+        };
+        let cancel = AtomicBool::new(false);
+        for (raster, reduced, widths, expected) in [
+            ((2560, 860), (480, 162), [69, 71], (true, false)),
+            ((640, 240), (480, 180), [69, 70], (false, true)),
+        ] {
+            let baseline = configure(&before, raster, widths);
+            let draft = configure(&after, raster, widths);
+            let settings = review_settings(&baseline)?;
+            let motion = baseline.motion_transition(seam).unwrap();
+            motion.validate()?;
+            assert_eq!((settings.width, settings.height), reduced);
+            let (_, overlap) = compose::motion_transition_overlap_frames(&baseline, seam).unwrap();
+            let active =
+                |(w, h)| compose::motion_transition_has_drift_at_raster(motion, overlap, w, h);
+            assert_eq!((active(raster), active(reduced)), expected);
+            // Same pure gate shared by Measure→Review and curve editing.
+            assert!(
+                twin_mix_drift_reviewable(motion, overlap, &baseline, &settings, &cancel).is_err()
+            );
+            let error = TwinMixReview::capture(&baseline, &draft, seam, &settings, &cancel)
+                .err()
+                .context("geometric mismatch should refuse A/B")?;
+            assert!(error.to_string().contains("растр A/B"));
+        }
+        let baseline = configure(&before, (640, 240), [69, 90]);
+        let draft = configure(&after, (640, 240), [69, 90]);
+        let settings = review_settings(&baseline)?;
+        cancel.store(true, Ordering::Relaxed);
+        let error = TwinMixReview::capture(&baseline, &draft, seam, &settings, &cancel)
+            .err()
+            .context("expected canceled comparison")?;
+        assert!(error.to_string().contains("отменено"));
+        cancel.store(false, Ordering::Relaxed);
+        assert!(TwinMixReview::capture(&baseline, &draft, seam, &settings, &cancel)?.is_some());
+
+        // A nonzero author strength can still produce genuine zero in both
+        // rasters. Retain the old plain path; don't open a drift witness.
+        let baseline = configure(&before, (2560, 860), [69, 69]);
+        let draft = configure(&after, (2560, 860), [69, 69]);
+        let settings = review_settings(&baseline)?;
+        fs::remove_file(a)?;
+        fs::remove_file(b)?;
+        assert!(TwinMixReview::capture(&baseline, &draft, seam, &settings, &cancel)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn paired_mix_curve_ab_uses_both_actual_preserved_drift_bakes() -> Result<()> {
+        let tools = MediaTools::discover().context("FFmpeg/FFprobe for paired Mix review")?;
+        let dir = tempfile::tempdir()?;
+        let a = dir.path().join("a.mp4");
+        let b = dir.path().join("b.mp4");
+        for (path, luma) in [(&a, 44), (&b, 184)] {
+            let input =
+                format!("nullsrc=s=96x64:r=24:d=2,geq=lum='{luma}+2*mod(X+N,8)':cb=128:cr=128");
+            let rendered = crate::media::command(tools.ffmpeg())
+                .args([
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-filter_threads",
+                    "1",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &input,
+                    "-c:v",
+                    "libx264",
+                    "-threads",
+                    "1",
+                    "-pix_fmt",
+                    "yuv420p",
+                ])
+                .arg(path)
+                .output()?;
+            ensure!(
+                rendered.status.success(),
+                "{}",
+                String::from_utf8_lossy(&rendered.stderr)
+            );
+        }
+        let (before, after, seam) = twin_curve_fixture(&a, &b)?;
+        let snapshots = [before.clone(), after.clone()];
+        let cancel = AtomicBool::new(false);
+        let still = render_transition_curve_ab(
+            &tools,
+            &before,
+            &after,
+            seam,
+            NodeId(3),
+            PublishedField::ConstantValue,
+            333,
+            &cancel,
+        )?;
+        assert_eq!(
+            (still.width, still.height, still.fps, still.frame),
+            (96, 64, 24, 36)
+        );
+        assert_eq!(still.before.len(), 96 * 64 * 4);
+        assert_eq!(still.after.len(), still.before.len());
+        let i = (32 * 96 + 48) * 4;
+        assert!(i16::from(still.after[i]) - i16::from(still.before[i]) > 32);
+        assert_eq!([before.clone(), after.clone()], snapshots);
+        let mut mix_only = after.clone();
+        mix_only.set_motion_transition(seam, None)?;
+        let motion_ab = render_motion_transition_ab(&tools, &mix_only, &after, seam, &cancel)?;
+        assert_eq!(
+            (
+                motion_ab.width,
+                motion_ab.height,
+                motion_ab.fps,
+                motion_ab.frame
+            ),
+            (96, 64, 24, 35)
+        );
+        assert_eq!(motion_ab.before.len(), still.before.len());
+        assert_eq!(motion_ab.after.len(), motion_ab.before.len());
+        let render = |stop| {
+            render_transition_curve_ab(
+                &tools,
+                &before,
+                &after,
+                seam,
+                NodeId(3),
+                PublishedField::ConstantValue,
+                333,
+                stop,
+            )
+        };
+        let canceled = AtomicBool::new(true);
+        assert!(render(&canceled)
+            .unwrap_err()
+            .to_string()
+            .contains("отменено"));
+        fs::write(&b, b"now stale before the next review")?;
+        assert!(render(&cancel).is_err());
+        Ok(())
     }
 
     #[test]
