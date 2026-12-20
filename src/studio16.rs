@@ -23,6 +23,10 @@ use kadrs::temporal_follow::{request_for, TemporalFollow};
 use kadrs::temporal_follow_fit::analyze_temporal_follow;
 use kadrs::temporal_impact::TemporalImpactBinding;
 
+#[path = "studio_temporal_subject_ui.rs"]
+mod subject_follow;
+use subject_follow::{Output as FollowOutput, SubjectFollow, Work as FollowWork};
+
 #[path = "studio_temporal_freeze_map.rs"]
 mod freeze_map;
 
@@ -254,6 +258,7 @@ struct FollowUi {
     origin: Option<FollowStamp>,
     reference_ms: Option<u64>,
     working: Option<TemporalFollow>,
+    subject: SubjectFollow,
     job: Option<FollowJob>,
     status: Option<(String, bool)>,
 }
@@ -273,6 +278,7 @@ impl FollowUi {
         self.origin = None;
         self.reference_ms = None;
         self.working = None;
+        self.subject = SubjectFollow::default();
         self.status = None;
     }
     fn reference(&mut self, value: u64) {
@@ -280,10 +286,32 @@ impl FollowUi {
             self.cancel();
             self.reference_ms = Some(value);
             self.working = None;
+            self.subject.retire_anchor();
+            self.subject.sync(None);
             self.status = Some((
                 "Опорный кадр изменён. Измерьте движение заново.".into(),
                 false,
             ));
+        }
+    }
+    fn subject_busy(&self) -> bool {
+        self.job.as_ref().is_some_and(|job| job.work.subject())
+    }
+    fn reject_subject(&mut self) {
+        self.cancel();
+        self.subject.reject();
+        self.working = None;
+    }
+    fn subject_changed(&mut self) {
+        let retired = self.subject.retire_moved_review();
+        let pending = self.job.as_ref().is_some_and(|job| {
+            job.work.subject()
+                && !job.cancel.load(Ordering::Acquire)
+                && !self.subject.current(&job.work)
+        });
+        if retired || pending {
+            self.reject_subject();
+            self.status("Область изменена. Измерьте движение заново; монтаж не изменён.", false);
         }
     }
     fn status(&mut self, message: impl Into<String>, error: bool) {
@@ -293,14 +321,17 @@ impl FollowUi {
 struct FollowJob {
     stamp: FollowStamp,
     reference_ms: u64,
+    work: FollowWork,
     cancel: Arc<AtomicBool>,
-    rx: mpsc::Receiver<Result<TemporalFollow>>,
+    rx: mpsc::Receiver<Result<FollowOutput>>,
 }
 
 struct FollowView {
     saved: bool,
     reference_bounds: Option<(u64, u64)>,
     analysis_window: Option<(u64, u64)>,
+    subject_available: bool,
+    subject_scope: Option<crate::studio_motion_roi::Scope>,
     installed: bool,
     structural_stale: bool,
     working_stale: bool,
@@ -846,6 +877,9 @@ enum Action {
     Apply,
     Remove,
     AnalyzeFollow,
+    LoadSubjectFollow,
+    ChooseSubjectFollow(bool),
+    RejectSubjectFollow,
     CancelFollow,
     ApplyFollow,
     ClearFollow,
@@ -1170,7 +1204,7 @@ impl Studio {
     }
 
     pub(super) fn temporal_window(&mut self, ctx: &egui::Context) {
-        self.poll_temporal_follow();
+        self.poll_temporal_follow(ctx);
         self.poll_brush_impact(ctx);
         self.guard_freeze_map_ui();
         if !self.temporal16.open {
@@ -1202,6 +1236,9 @@ impl Studio {
         self.sync_temporal_follow(target);
         let follow =
             (self.temporal16.section == Section::Follow).then(|| self.temporal_follow_view(target));
+        if self.temporal16.follow.subject.active {
+            self.sync_temporal_subject(ctx, follow.as_ref().and_then(|view| view.subject_scope.clone()));
+        }
         if self.temporal16.section == Section::Impact {
             self.sync_brush_impact(target);
         }
@@ -1280,7 +1317,8 @@ impl Studio {
             || self.temporal16.points.active
             || self.temporal16.points.edited
             || self.temporal16.points.stale_file
-            || self.temporal16.freeze_map.engaged();
+            || self.temporal16.freeze_map.engaged()
+            || self.temporal16.follow.subject.active;
         let should_close = response.should_close();
         let action = settle_temporal_modal_action(
             response.inner,
@@ -1295,12 +1333,15 @@ impl Studio {
     }
 
     pub(super) fn temporal_reverse_busy(&self) -> bool {
-        self.temporal16.reverse.job.is_some() || self.temporal16.freeze_map.busy()
+        self.temporal16.reverse.job.is_some()
+            || self.temporal16.freeze_map.busy()
+            || self.temporal16.follow.subject_busy()
     }
 
     pub(super) fn temporal_reverse_abort(&mut self) {
         if self.temporal16.exact_brush_selected()
             || self.temporal16.freeze_map.engaged()
+            || self.temporal16.follow.subject.active
             || self.temporal_reverse_busy()
         {
             self.temporal16.close();
@@ -1450,6 +1491,11 @@ impl Studio {
     }
 
     pub(super) fn temporal_reverse_tick(&mut self, ctx: &egui::Context) {
+        // The same early drain used by other reviewed proofs survives
+        // New/Open/Quit even when the editor modal is no longer painted.
+        if self.temporal16.follow.subject_busy() {
+            self.poll_temporal_follow(ctx);
+        }
         self.tick_freeze_map(ctx);
         let rev = &self.temporal16.reverse;
         if rev.job.is_none() && rev.checked.is_none() {
@@ -1598,6 +1644,8 @@ impl Studio {
             saved: false,
             reference_bounds: None,
             analysis_window: None,
+            subject_available: false,
+            subject_scope: None,
             installed: false,
             structural_stale: false,
             working_stale: false,
@@ -1630,6 +1678,7 @@ impl Studio {
         };
         let installed = self.cut.temporal_follow(target.id, stroke.id);
         view.saved = draft.is_some_and(|draft| &draft.stroke == stroke);
+        view.subject_available = view.saved && target.eligible && matches!(stroke.mode, TemporalMode::Freeze { .. });
         view.reference_bounds = target.visible(stroke);
         view.installed = installed.is_some();
         view.structural_stale =
@@ -1659,6 +1708,14 @@ impl Studio {
                         request.seek_ms,
                         request.seek_ms.saturating_add(request.window_ms),
                     ));
+                    if view.subject_available && self.temporal_subject_allowed() {
+                        view.subject_scope = Some(crate::studio_motion_roi::Scope {
+                            project: self.file.clone(),
+                            media: request.clip.media.clone(),
+                            start_ms: request.seek_ms,
+                            duration_ms: request.window_ms,
+                        });
+                    }
                     None
                 }
                 Err(error) => Some(format!("Опорный кадр недоступен: {error:#}")),
@@ -1669,7 +1726,64 @@ impl Studio {
         view
     }
 
-    fn start_temporal_follow(&mut self, ctx: &egui::Context) {
+    fn temporal_subject_allowed(&self) -> bool {
+        self.temporal16.open
+            && self.temporal16.section == Section::Follow
+            && self.pending.is_none()
+            && self.media_proof_switch.is_none()
+            && !self.closing
+            && !self.exiting
+            && !self.importing
+            && self.stream.is_none()
+            && !self.autoplay
+            && self.progress.is_none()
+            && !self.export13.is_open()
+            && !self.recovery_blocks_editor()
+            && !self.branch_busy()
+            && !self.merge18.is_open()
+            && !self.autocut_write_busy()
+            && !self.cut.track_locks.is_edit_locked(EditLane::V1)
+    }
+
+    fn sync_temporal_subject(
+        &mut self,
+        ctx: &egui::Context,
+        scope: Option<crate::studio_motion_roi::Scope>,
+    ) {
+        let follow = &mut self.temporal16.follow;
+        follow.subject.sync(scope);
+        follow.subject_changed();
+        if let Err(error) = follow.subject.watch_source(ctx) {
+            follow.subject.retire_anchor();
+            follow.reject_subject();
+            follow.status(format!("Исходник изменился. Загрузите кадр области заново: {error:#}"), true);
+        }
+    }
+
+    fn choose_temporal_subject(&mut self, active: bool) {
+        let Some(stamp) = self.temporal16.follow.origin.clone().filter(|stamp| stamp.matches(self))
+        else { return; };
+        let target = targets(&self.cut).into_iter().find(|item| item.id == stamp.clip);
+        let available = self.temporal_follow_view(target.as_ref());
+        if active && available.subject_scope.is_none() {
+            return;
+        }
+        let installed = (!active)
+            .then(|| self.cut.temporal_follow(stamp.clip, stamp.stroke).cloned())
+            .flatten();
+        let follow = &mut self.temporal16.follow;
+        if active == follow.subject.active {
+            return;
+        }
+        follow.cancel();
+        follow.subject = SubjectFollow::default();
+        follow.subject.active = active;
+        follow.subject.sync(active.then_some(available.subject_scope).flatten());
+        follow.working = installed;
+        follow.status = None;
+    }
+
+    fn start_temporal_follow(&mut self, ctx: &egui::Context, load_subject: bool) {
         if self.temporal16.follow_busy() {
             return;
         }
@@ -1693,6 +1807,25 @@ impl Studio {
         let Some(reference_ms) = self.temporal16.follow.reference_ms else {
             return;
         };
+        let follow = &mut self.temporal16.follow;
+        let work = if follow.subject.active {
+            let Some(scope) = view.subject_scope else { return; };
+            follow.working = None;
+            follow.subject.sync(Some(scope));
+            match follow.subject.work(load_subject) {
+                Ok(Some(work)) => work,
+                Ok(None) => return,
+                Err(error) => {
+                    follow.subject.retire_anchor();
+                    follow.status(format!("Исходник не подтверждён: {error:#}. Загрузите кадр области заново."), true);
+                    return;
+                }
+            }
+        } else if load_subject {
+            return;
+        } else {
+            FollowWork::Global
+        };
         let tools = match self.tools() {
             Ok(tools) => tools,
             Err(error) => {
@@ -1712,12 +1845,13 @@ impl Studio {
         let (tx, rx) = mpsc::channel();
         let (clip, stroke) = (stamp.clip, stamp.stroke);
         self.temporal16.follow.status = None;
+        let worker = work.clone();
         match thread::Builder::new()
             .name("kadrs-temporal-follow".into())
             .spawn(move || {
                 let result = (|| {
                     let _held = follow_render_gate(&gate, &token)?;
-                    analyze_temporal_follow(&tools, &cut, clip, stroke, reference_ms, &token)
+                    worker.run(&tools, &cut, clip, stroke, reference_ms, &token)
                 })();
                 let _ = tx.send(result);
                 wake.request_repaint();
@@ -1726,6 +1860,7 @@ impl Studio {
                 self.temporal16.follow.job = Some(FollowJob {
                     stamp,
                     reference_ms,
+                    work,
                     cancel,
                     rx,
                 })
@@ -1737,7 +1872,7 @@ impl Studio {
         }
     }
 
-    fn poll_temporal_follow(&mut self) {
+    fn poll_temporal_follow(&mut self, ctx: &egui::Context) {
         let Some(job) = &self.temporal16.follow.job else {
             return;
         };
@@ -1756,6 +1891,8 @@ impl Studio {
             .expect("polled follow result");
         if !self.temporal16.open
             || !job.stamp.matches(self)
+            || (job.work.subject() && !self.temporal_subject_allowed())
+            || !self.temporal16.follow.subject.current(&job.work)
             || self.temporal16.follow.reference_ms != Some(job.reference_ms)
             || self
                 .temporal16
@@ -1771,24 +1908,49 @@ impl Studio {
                 .status("Анализ отменён. Монтаж не изменён.", false);
             return;
         }
-        match result {
-            Ok(motion)
+        let result = match (job.work, result) {
+            (FollowWork::Anchor(ticket), Ok(FollowOutput::Anchor(anchor))) => {
+                self.temporal16
+                    .follow
+                    .subject
+                    .install_frame(ctx, &ticket, *anchor)
+                    .map(|()| None)
+            }
+            (work @ (FollowWork::Global | FollowWork::Measure(_)), Ok(FollowOutput::Motion(motion)))
                 if motion.matches_timeline(&self.cut, job.stamp.clip, job.stamp.stroke)
                     && motion.reference_ms == job.reference_ms =>
             {
-                self.temporal16.follow.working = Some(motion);
-                self.temporal16.follow.status(
-                    "Движение измерено. Направляющая не является рендером; после применения проверьте кадр программы.", false
+                if let FollowWork::Measure(receipt) = work {
+                    self.temporal16.follow.subject.review(receipt).map(|()| Some(*motion))
+                } else {
+                    Ok(Some(*motion))
+                }
+            }
+            (_, Ok(_)) => Err(anyhow::anyhow!("Измерение больше не соответствует мазку.")),
+            (_, Err(error)) => Err(error),
+        };
+        let follow = &mut self.temporal16.follow;
+        match result {
+            Ok(Some(motion)) => {
+                follow.working = Some(motion);
+                follow.status(
+                    if follow.subject.active {
+                        "Путь области измерен. Проверьте параметры; проект ещё не изменён."
+                    } else {
+                        "Движение измерено. Направляющая не является рендером; после применения проверьте кадр программы."
+                    },
+                    false,
                 );
             }
-            Ok(_) => self.temporal16.follow.status(
-                "Измерение больше не соответствует мазку. Монтаж не изменён.",
-                true,
+            Ok(None) => follow.status(
+                "Показан первый реальный кадр окна. Выделите фактурную область и измерьте движение.",
+                false,
             ),
             Err(error) => {
                 // An old, still-applied attachment stays in the project.
-                self.temporal16.follow.working = None;
-                self.temporal16.follow.status(
+                follow.working = None;
+                follow.subject.reject();
+                follow.status(
                     format!("Надёжное следование не подготовлено: {error:#}. Монтаж не изменён.",),
                     true,
                 );
@@ -1835,10 +1997,40 @@ impl Studio {
             Some(binding)
         };
         let (clip, stroke) = (stamp.clip, stamp.stroke);
+        let receipt = if !clear && self.temporal16.follow.subject.active {
+            let Some(witness) = self.temporal16.follow.subject.reviewed().cloned() else { return; };
+            let current = view.subject_scope.as_ref() == Some(&witness.ticket.scope);
+            if !current || witness.revalidate().is_err() {
+                let follow = &mut self.temporal16.follow;
+                follow.subject.retire_anchor();
+                follow.reject_subject();
+                follow.status("Исходник или область изменились. Загрузите кадр заново; монтаж не изменён.", true);
+                return;
+            }
+            Some(witness)
+        } else {
+            None
+        };
         if self
-            .mutate(|cut| cut.set_temporal_follow(clip, stroke, candidate))
+            .mutate(|cut| {
+                cut.set_temporal_follow(clip, stroke, candidate)?;
+                if let Some(witness) = &receipt {
+                    // In this mode an Apply may only change this attachment;
+                    // a routine repair must not fold in another old edit.
+                    let mut repaired = cut.clone();
+                    repaired.repair_tracks_fx();
+                    repaired.repair_transitions();
+                    anyhow::ensure!(repaired == *cut, "Проект требует других изменений. Следование не записано.");
+                    witness.revalidate()?;
+                }
+                Ok(())
+            })
             .is_none()
         {
+            if receipt.as_ref().is_some_and(|witness| witness.revalidate().is_err()) {
+                self.temporal16.follow.subject.retire_anchor();
+                self.temporal16.follow.reject_subject();
+            }
             self.temporal16.follow.status(self.note.0.clone(), true);
             return;
         }
@@ -2265,8 +2457,18 @@ impl Studio {
                     .note("Черновик отклонён. Монтаж не изменён.", false);
                 return;
             }
-            Action::AnalyzeFollow => {
-                self.start_temporal_follow(ctx);
+            Action::AnalyzeFollow | Action::LoadSubjectFollow => {
+                self.start_temporal_follow(ctx, matches!(action, Action::LoadSubjectFollow));
+                return;
+            }
+            Action::ChooseSubjectFollow(active) => {
+                self.choose_temporal_subject(active);
+                return;
+            }
+            Action::RejectSubjectFollow => {
+                let follow = &mut self.temporal16.follow;
+                follow.reject_subject();
+                follow.status("Просмотр области отклонён. Монтаж не изменён.", false);
                 return;
             }
             Action::CancelFollow => {
@@ -2501,6 +2703,21 @@ struct View<'a> {
     freeze_map_available: bool,
 }
 
+// Preserve target/canvas intent if a second click is coalesced with
+// a local review action during this same egui pass.
+fn subject_follow_keeps_prior_action(
+    state: &TemporalUi,
+    current: Option<Action>,
+    proposed: Action,
+) -> bool {
+    state.follow.subject.active && current.is_some()
+        && matches!(
+            proposed,
+            Action::AnalyzeFollow | Action::LoadSubjectFollow | Action::ApplyFollow
+                | Action::ClearFollow
+        )
+}
+
 fn show_editor(ui: &mut egui::Ui, state: &mut TemporalUi, view: View<'_>) -> Option<Action> {
     let mut action = None;
     ui.horizontal(|ui| {
@@ -2577,7 +2794,11 @@ fn show_editor(ui: &mut egui::Ui, state: &mut TemporalUi, view: View<'_>) -> Opt
             state.impact.discard();
         }
         if previous == Section::Follow {
-            state.follow.cancel();
+            if state.follow.subject.active {
+                state.follow.discard();
+            } else {
+                state.follow.cancel();
+            }
         }
     }
     ui.separator();
@@ -2607,7 +2828,9 @@ fn show_editor(ui: &mut egui::Ui, state: &mut TemporalUi, view: View<'_>) -> Opt
                         ui.vertical(|ui| {
                             ui.set_width(width - left - 12.0);
                             if let Some(a) = temporal_properties(ui, state, &view, target) {
-                                action = Some(a);
+                                if !subject_follow_keeps_prior_action(state, action, a) {
+                                    action = Some(a);
+                                }
                             }
                         });
                     });
@@ -2617,7 +2840,9 @@ fn show_editor(ui: &mut egui::Ui, state: &mut TemporalUi, view: View<'_>) -> Opt
                     }
                     ui.separator();
                     if let Some(a) = temporal_properties(ui, state, &view, target) {
-                        action = Some(a);
+                        if !subject_follow_keeps_prior_action(state, action, a) {
+                            action = Some(a);
+                        }
                     }
                 }
                 ui.add_space(4.0);
@@ -3688,7 +3913,30 @@ fn follow_panel(
             .strong()
             .color(design::MINT),
     );
-    ui.weak("Общий сдвиг в пределах этого исходника. Не трекинг объекта, не зум и не поворот.");
+    let local = state.follow.subject.active;
+    if available.subject_available || local {
+        ui.horizontal_wrapped(|ui| {
+            if ui.selectable_label(!local, "По всему кадру").clicked() && local {
+                action = Some(Action::ChooseSubjectFollow(false));
+            }
+            if ui.add_enabled(
+                available.subject_scope.is_some(),
+                egui::Button::new("По области").selected(local),
+            ).on_disabled_hover_text("Нужен сохранённый обычный Freeze и доступная опора внутри мазка.")
+                .clicked() && !local
+            {
+                action = Some(Action::ChooseSubjectFollow(true));
+            }
+        });
+        if action.is_some() {
+            return action;
+        }
+    }
+    if local {
+        ui.weak("Измеряется только сдвиг XY выделенной области. Рамка не меняет контур заморозки.");
+    } else {
+        ui.weak("Общий сдвиг в пределах этого исходника. Не трекинг объекта, не зум и не поворот.");
+    }
     if let Some(original) = state
         .draft
         .as_ref()
@@ -3768,9 +4016,40 @@ fn follow_panel(
     let idle = follow.job.is_none();
     let busy = !idle;
     let can_analyze = available.saved && available.error.is_none() && idle;
+    if local {
+        ui.weak("Первый реальный кадр окна анализа. PTS отсчитывается от начала окна, а не от опоры мазка.");
+        let load = if follow.subject.has_frame() {
+            "Перезагрузить кадр области"
+        } else {
+            "Загрузить кадр области"
+        };
+        if ui.add_enabled(
+            can_analyze && available.subject_scope.is_some() && follow.subject.can_load(),
+            egui::Button::new(load),
+        ).clicked() {
+            action = Some(Action::LoadSubjectFollow);
+        }
+        let issue = follow.subject.draw(ui);
+        follow.subject_changed();
+        if let Some(issue) = issue {
+            follow.status(issue, true);
+        }
+        if !follow.subject.can_measure() {
+            ui.weak("От 24×24 px, до половины кадра, с отступом от краёв.");
+        }
+    }
     ui.horizontal_wrapped(|ui| {
-        if ui.add_enabled(can_analyze, egui::Button::new("Измерить движение"))
-            .on_disabled_hover_text("Нужен сохранённый мазок на подходящем клипе и опора внутри его видимого интервала.")
+        let local_ready = !local
+            || (action.is_none() && available.subject_scope.is_some() && follow.subject.can_measure());
+        if ui.add_enabled(
+            can_analyze && local_ready,
+            egui::Button::new(if local { "Измерить движение области" } else { "Измерить движение" }),
+        )
+            .on_disabled_hover_text(if local {
+                "Сначала загрузите реальный кадр и выделите допустимую фактурную область."
+            } else {
+                "Нужен сохранённый мазок на подходящем клипе и опора внутри его видимого интервала."
+            })
             .clicked()
         {
             action = Some(Action::AnalyzeFollow);
@@ -3778,17 +4057,31 @@ fn follow_panel(
         if let Some(job) = &follow.job {
             let cancelled = job.cancel.load(Ordering::Acquire);
             ui.spinner();
-            ui.weak(if cancelled { "Останавливаем…" } else { "Анализируем исходник…" });
+            ui.weak(if cancelled {
+                "Останавливаем…"
+            } else {
+                match job.work {
+                    FollowWork::Global => "Анализируем исходник…",
+                    FollowWork::Anchor(_) => "Читаем первый кадр окна…",
+                    FollowWork::Measure(_) => "Измеряем сдвиг области…",
+                }
+            });
             if ui.add_enabled(!cancelled, egui::Button::new("Отменить анализ")).clicked() {
                 action = Some(Action::CancelFollow);
             }
         }
     });
+    let local_reviewed = local && follow.subject.reviewed().is_some();
     if let Some(working) = &mut follow.working {
         ui.separator();
+        if local_reviewed {
+            ui.label(Rich::new("Просмотр пути XY").strong().color(design::MINT));
+            subject_follow::draw_measured_path(ui, working);
+        }
         follow_evidence(ui, working);
         ui.add_enabled_ui(
-            !busy && available.saved && !available.working_stale && available.error.is_none(),
+            !busy && available.saved && !available.working_stale && available.error.is_none()
+                && (!local || (local_reviewed && available.subject_scope.is_some())),
             |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Сила следования, %");
@@ -3814,7 +4107,8 @@ fn follow_panel(
             && available.changed
             && !available.working_stale
             && available.error.is_none()
-            && follow.reference_ms == Some(working.reference_ms);
+            && follow.reference_ms == Some(working.reference_ms)
+            && (!local || (local_reviewed && action.is_none() && available.subject_scope.is_some()));
         ui.horizontal_wrapped(|ui| {
             if ui.add_enabled(can_commit, egui::Button::new(Rich::new("Применить следование").strong().color(design::MINT)).fill(design::MINT_DARK))
                 .on_disabled_hover_text("Измерьте движение для текущей опоры или измените силу сохранённого следования.")
@@ -3822,13 +4116,16 @@ fn follow_panel(
             {
                 action = Some(Action::ApplyFollow);
             }
+            if local_reviewed && ui.button("Отклонить просмотр").clicked() {
+                action = Some(Action::RejectSubjectFollow);
+            }
         });
     }
     ui.horizontal_wrapped(|ui| {
         if available.installed
             && ui
                 .add_enabled(
-                    idle && available.can_clear,
+                    idle && available.can_clear && (!local || (action.is_none() && available.subject_scope.is_some())),
                     egui::Button::new("Убрать следование"),
                 )
                 .on_hover_text("Удаляет только следование. Мазок, заморозка или задержка остаются.")
@@ -3836,7 +4133,7 @@ fn follow_panel(
         {
             action = Some(Action::ClearFollow);
         }
-        if (available.changed || busy || follow.working.is_none() && available.installed)
+        if !local && (available.changed || busy || follow.working.is_none() && available.installed)
             && ui.small_button("Сбросить черновик").clicked()
         {
             action = Some(Action::ReloadFollow);
@@ -3845,6 +4142,10 @@ fn follow_panel(
     ui.weak("Кадр программы показывает только применённый результат. Новый профиль требует формат проекта v29.");
     if available.installed && !available.structural_stale {
         ui.weak("Исходник проверяется при применении и рендере. При несовпадении остаётся обычный неподвижный мазок.");
+    }
+    if local {
+        ui.weak("Сохраняется только измеренный путь XY; рамка и способ анализа не записываются.");
+        ui.weak("Файл не блокируется. Зум, поворот и перекрытие не отслеживаются.");
     }
     action
 }

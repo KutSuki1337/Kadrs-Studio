@@ -1,4 +1,5 @@
 use super::*;
+use crate::studio_motion_roi as subject_roi;
 use kadrs::motion_dna::{
     self, MotionBinding, MotionProfile, MotionQuality, MotionSample, MotionSourceClock,
 };
@@ -6,9 +7,6 @@ use kadrs::motion_dna_aspect::{fit_xy_factors, fit_xy_to_canvas};
 use kadrs::motion_dna_roi::{self, SubjectRoi, SubjectRoiAnchor};
 use kadrs::timeline::MAX_MOTION_BINDINGS;
 use kadrs::transform::{TransformFx, MAX_ROTATION_DEG, MAX_SCALE, MIN_SCALE};
-
-#[path = "studio_motion_roi.rs"]
-mod subject_roi;
 
 const MAX_RANGE_MS: u64 = motion_dna::MAX_MOTION_MS as u64;
 const MIN_RANGE_MS: u64 = 167;

@@ -34,6 +34,7 @@ mod studio_high_rate;
 mod studio_killfeed;
 mod studio_matte;
 mod studio_media_relink;
+mod studio_motion_roi;
 mod studio_motion_stabilize;
 mod studio_pip_chroma;
 mod studio_program_scope;
