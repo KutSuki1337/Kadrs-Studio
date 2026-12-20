@@ -21,6 +21,9 @@ use kadrs::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+#[path = "studio_branches_visual.rs"]
+mod visual_ui;
+
 const MODAL: &str = "kadrs.selective-merge.v18";
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -47,6 +50,7 @@ enum MergeMode {
     WeightMode,
     EchoEnd,
     ImpactX,
+    VisualFrame,
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -102,6 +106,7 @@ pub(super) struct BranchMergeUi {
     x_choice: Option<ImpactXChoice>,
     x_parent: Option<RevisionId>,
     x_name: String,
+    visual: visual_ui::VisualUi,
     selected: BTreeSet<usize>,
     decisions: BTreeMap<usize, MergeChoice>,
     confirm: bool,
@@ -115,6 +120,7 @@ impl BranchMergeUi {
     }
 
     fn clear_review(&mut self) {
+        self.visual.retire();
         self.review = None;
         self.native_review = None;
         self.native_choice = None;
@@ -163,6 +169,7 @@ impl BranchMergeUi {
 
     fn can_commit(&self) -> bool {
         match self.mode {
+            MergeMode::VisualFrame => false,
             MergeMode::Legacy => !self.selection().is_empty(),
             MergeMode::Siblings => self.sibling_selection().0.ready(),
             MergeMode::NativeSlip => self.native_review.is_some() && self.native_choice.is_some(),
@@ -391,6 +398,7 @@ enum Stage {
     XRead,
     XCommit,
     XSave,
+    VisualFrame,
 }
 struct Pending {
     stage: Stage,
@@ -399,6 +407,7 @@ struct Pending {
 }
 type MergeAndList = (Merged, Result<Vec<RevisionRow>>);
 enum Reply {
+    VisualFrame(visual_ui::VisualStamp, Result<kadrs::branches_visual_frame::BranchVisualFrame>),
     Prepared(Arc<Stamp>, Result<PreparedMerge>),
     Committed(Arc<Stamp>, usize, Result<MergeAndList>),
     NativePrepared(Arc<Stamp>, NativePair, Result<NativeChecked>),
@@ -444,6 +453,8 @@ enum Action {
     CancelProof,
     SaveEchoChild,
     SaveXChild,
+    RenderVisualFrame,
+    HideVisualFrame,
 }
 fn row_enabled(based: bool, row: &MergeRow) -> bool {
     based
@@ -531,17 +542,19 @@ impl Studio {
                         | Stage::XRead
                         | Stage::XCommit
                         | Stage::XSave
+                        | Stage::VisualFrame
                 )
             })
     }
 
     pub(super) fn branch_native_tick(&mut self, ctx: &egui::Context) {
+        self.tick_branch_visual(ctx);
         let Some(stage) = self.branch_special_pending() else {
             return;
         };
         if matches!(
             stage,
-            Stage::NativeRead | Stage::WeightRead | Stage::EchoRead | Stage::XRead
+            Stage::NativeRead | Stage::WeightRead | Stage::EchoRead | Stage::XRead | Stage::VisualFrame
         ) && (self.closing
             || self.exiting
             || self.pending.is_some()
@@ -613,6 +626,8 @@ impl Studio {
             .stroke(Stroke::new(1.0_f32, design::LINE))
             .corner_radius(6_u8)
             .inner_margin(16);
+        let was_visual = self.merge18.mode == MergeMode::VisualFrame;
+        let visual_available = self.branch_visual_available();
         let response = egui::Modal::new(egui::Id::new(MODAL))
             .backdrop_color(C::from_black_alpha(155))
             .frame(frame)
@@ -626,6 +641,7 @@ impl Studio {
                     &weight_target,
                     &echo_target,
                     &x_target,
+                    visual_available,
                 )
             });
         let close = response.should_close();
@@ -634,9 +650,13 @@ impl Studio {
             .job
             .as_ref()
             .is_some_and(|job| job.cancel.is_some());
-        if let Some(action) = response.inner.or_else(|| {
-            ((!self.branch_merge_busy() || cancelable) && close).then_some(Action::Close)
-        }) {
+        if let Some(action) = visual_ui::modal_action(
+            was_visual,
+            self.merge18.mode == MergeMode::VisualFrame,
+            close,
+            !self.branch_merge_busy() || cancelable,
+            response.inner,
+        ) {
             self.branch_merge_action(ctx, action);
             ctx.request_repaint();
         }
@@ -646,6 +666,18 @@ impl Studio {
         if self.branch_merge_busy() {
             if matches!(action, Action::CancelProof | Action::Close) {
                 self.branch_cancel_proof(matches!(action, Action::Close));
+            }
+            return;
+        }
+        if self.merge18.mode == MergeMode::VisualFrame {
+            match action {
+                Action::RenderVisualFrame => self.start_branch_visual(ctx),
+                Action::HideVisualFrame => self.merge18.visual.retire(),
+                Action::Close => {
+                    self.merge18.open = false;
+                    self.merge18.clear_review();
+                }
+                _ => {} // This pane cannot dispatch prepare, merge, or save.
             }
             return;
         }
@@ -699,7 +731,11 @@ impl Studio {
             }
             Action::Confirm => self.merge18.confirm = self.merge18.can_commit(),
             Action::CancelConfirm => self.merge18.confirm = false,
-            Action::CancelProof | Action::SaveEchoChild | Action::SaveXChild => {}
+            Action::CancelProof
+            | Action::SaveEchoChild
+            | Action::SaveXChild
+            | Action::RenderVisualFrame
+            | Action::HideVisualFrame => {}
             Action::Reject => {
                 self.merge18.clear_review();
                 self.merge18.message(
@@ -753,7 +789,8 @@ impl Studio {
                     MergeMode::NativeSlip
                     | MergeMode::WeightMode
                     | MergeMode::EchoEnd
-                    | MergeMode::ImpactX => return,
+                    | MergeMode::ImpactX
+                    | MergeMode::VisualFrame => return,
                 };
                 self.merge18.clear_review();
                 let stamp = Arc::new(Stamp {
@@ -806,7 +843,8 @@ impl Studio {
                     MergeMode::NativeSlip
                     | MergeMode::WeightMode
                     | MergeMode::EchoEnd
-                    | MergeMode::ImpactX => return,
+                    | MergeMode::ImpactX
+                    | MergeMode::VisualFrame => return,
                 };
                 if !review
                     .stamp
@@ -2072,6 +2110,9 @@ impl Studio {
             Ok(reply) => reply,
             Err(mpsc::TryRecvError::Empty) => return,
             Err(mpsc::TryRecvError::Disconnected) => {
+                if matches!(pending.stage, Stage::VisualFrame) {
+                    self.merge18.visual.retire();
+                }
                 self.merge18.job = None;
                 self.merge18.message(
                     lang.t(
@@ -2092,6 +2133,7 @@ impl Studio {
             return;
         }
         match reply {
+            Reply::VisualFrame(stamp, result) => self.finish_branch_visual(ctx, stamp, result),
             Reply::Prepared(stamp, result) => {
                 if !stamp.matches(self.file.as_deref(), self.rev, &self.cut) {
                     self.branch_merge_stale();
@@ -2295,6 +2337,7 @@ fn show_merge(
     weight_target: &Result<u64, String>,
     echo_target: &Result<u64, String>,
     x_target: &Result<u64, String>,
+    visual_available: bool,
 ) -> Option<Action> {
     let mut action = None;
     let busy = state.job.is_some();
@@ -2347,9 +2390,17 @@ fn show_merge(
                 MergeMode::ImpactX,
                 lang.t("Смещение X", "Impact X"),
             );
+            ui.selectable_value(
+                &mut state.mode,
+                MergeMode::VisualFrame,
+                lang.t("Кадр двух ревизий", "Frame from two revisions"),
+            );
         });
     });
     state.after_mode_choice(old_mode);
+    if state.mode == MergeMode::VisualFrame {
+        return visual_ui::panel(ui, state, rows_h, visual_available);
+    }
     if state.mode == MergeMode::NativeSlip {
         return show_native_slip(ui, state, native_target);
     }
@@ -2476,7 +2527,8 @@ fn show_merge(
                 | Stage::EchoSave
                 | Stage::XRead
                 | Stage::XCommit
-                | Stage::XSave => {
+                | Stage::XSave
+                | Stage::VisualFrame => {
                     unreachable!("Specialized reviews have a separate view")
                 }
             });

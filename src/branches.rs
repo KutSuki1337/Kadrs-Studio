@@ -21,6 +21,10 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+#[path = "branches_visual_store.rs"]
+mod visual_store;
+pub use visual_store::PreparedBranchVisualPair;
+
 pub const BRANCH_VERSION: u32 = 1;
 pub const ANCHORED_BRANCH_VERSION: u32 = 2;
 pub const MAX_REVISIONS: u32 = 48;

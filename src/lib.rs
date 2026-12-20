@@ -22,6 +22,7 @@ pub mod branches_echo_end;
 pub mod branches_echo_end_source;
 pub mod branches_impact_x;
 pub mod branches_impact_x_source;
+pub mod branches_visual_frame;
 pub mod branches_weight_mode;
 pub mod branches_weight_mode_source;
 pub mod caption_model;

@@ -963,6 +963,65 @@ pub(crate) fn render_graph_topology_stills(
     .context("Не удалось сравнить исходный и новый граф в штатном Program")
 }
 
+/// Compare a pair of saved snapshots already qualified by the Branches
+/// workflow. The callback owns the exact project, branch and common source
+/// identity checks; the same configured compositor supplies both stills.
+pub(crate) fn render_branch_visual_stills(
+    tools: &MediaTools,
+    before: &Timeline,
+    after: &Timeline,
+    frame: u64,
+    frames: u64,
+    cancel: &AtomicBool,
+    still_current: impl Fn() -> Result<()>,
+) -> Result<ImpactAbFrame> {
+    let settings = ExportSettings::from_timeline(before);
+    settings.validate()?;
+    ensure!(
+        matches!(settings.fps, 24 | 60 | 120)
+            && (80..=640).contains(&settings.width)
+            && (80..=360).contains(&settings.height)
+            && settings.width % 2 == 0
+            && settings.height % 2 == 0
+            && (1..=6_000).contains(&before.duration_ms())
+            && before.duration_ms() == after.duration_ms()
+            && settings == ExportSettings::from_timeline(after)
+            && frame < frames
+            && compose::canonical_program_frames(before)? == frames
+            && compose::canonical_program_frames(after)? == frames,
+        "Кадр двух ревизий требует общий точный Program и одинаковый исходный растр"
+    );
+    render_ab_stills_with_clock_for(
+        tools,
+        before,
+        after,
+        settings,
+        frame,
+        Some((
+            frames,
+            &still_current,
+            "При сравнении ревизий изменилось физическое число кадров Program",
+        )),
+        cancel,
+        StillReviewKind::Branches,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum StillReviewKind {
+    Legacy,
+    Branches,
+}
+
+impl StillReviewKind {
+    fn text<'a>(self, legacy: &'a str, branches: &'a str) -> &'a str {
+        match self {
+            Self::Legacy => legacy,
+            Self::Branches => branches,
+        }
+    }
+}
+
 fn render_ab_stills_with_clock(
     tools: &MediaTools,
     before: &Timeline,
@@ -972,34 +1031,70 @@ fn render_ab_stills_with_clock(
     exact: Option<(u64, &dyn Fn() -> Result<()>, &str)>,
     cancel: &AtomicBool,
 ) -> Result<ImpactAbFrame> {
+    render_ab_stills_with_clock_for(
+        tools,
+        before,
+        after,
+        settings,
+        frame,
+        exact,
+        cancel,
+        StillReviewKind::Legacy,
+    )
+}
+
+fn render_ab_stills_with_clock_for(
+    tools: &MediaTools,
+    before: &Timeline,
+    after: &Timeline,
+    settings: ExportSettings,
+    frame: u64,
+    exact: Option<(u64, &dyn Fn() -> Result<()>, &str)>,
+    cancel: &AtomicBool,
+    kind: StillReviewKind,
+) -> Result<ImpactAbFrame> {
     let revalidate = || match exact {
         Some((_, check, _)) => check(),
         None => Ok(()),
     };
     revalidate()?;
-    let sources = source_seals(before, cancel)?;
+    let sources = match kind {
+        StillReviewKind::Legacy => Some(source_seals(before, cancel)?),
+        // Branch Visual has already proved both snapshots use exactly the
+        // same held original and rechecks it in the exact callback.
+        StillReviewKind::Branches => None,
+    };
     let mut builder = tempfile::Builder::new();
-    builder.prefix("kadrs-impact-ab-");
+    builder.prefix(kind.text("kadrs-impact-ab-", "kadrs-branches-ab-"));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         builder.permissions(fs::Permissions::from_mode(0o700));
     }
-    let dir = builder
-        .tempdir()
-        .context("Cannot reserve Impact review directory")?;
+    let dir = builder.tempdir().context(kind.text(
+        "Cannot reserve Impact review directory",
+        "Не удалось создать временную папку сравнения ревизий",
+    ))?;
     let render_still = |source: &Timeline, name: &str| -> Result<Vec<u8>> {
         check_cancel(cancel)?;
         revalidate()?;
         let file = dir.path().join(name);
+        let render_error = kind.text(
+            "Cannot render an Impact A/B still through the ordinary compositor",
+            "Не удалось отрисовать ревизию штатным способом",
+        );
         compose::render_with_settings_cancelable(tools, source, &file, &settings, cancel, |_| {})
-            .context("Cannot render an Impact A/B still through the ordinary compositor")?;
+            .context(render_error)?;
         check_cancel(cancel)?;
         revalidate()?;
         let size = fs::symlink_metadata(&file)?;
         ensure!(
             size.is_file() && (1..=MAX_REVIEW_FILE_BYTES).contains(&size.len()),
-            "Временный файл сравнения Impact превышает 8 МиБ"
+            "{}",
+            kind.text(
+                "Временный файл сравнения Impact превышает 8 МиБ",
+                "Временный MP4 сравнения ревизий должен быть непустым и не больше 8 МиБ",
+            )
         );
         let rgba = if let Some((frames, _, frame_count_error)) = exact {
             let (media, clock) = tools.probe_baked_program(&file, settings.fps)?;
@@ -1026,19 +1121,25 @@ fn render_ab_stills_with_clock(
         };
         check_cancel(cancel)?;
         revalidate()?;
-        fs::remove_file(file).context("Cannot remove temporary Impact review MP4")?;
+        fs::remove_file(file).context(kind.text(
+            "Cannot remove temporary Impact review MP4",
+            "Не удалось удалить временный MP4 сравнения ревизий",
+        ))?;
         Ok(rgba)
     };
+    let revalidate_legacy_sources = || -> Result<()> {
+        if let Some(sources) = &sources {
+            ensure!(
+                &source_seals(before, cancel)? == sources,
+                "Исходное медиа изменилось во время сравнения A/B"
+            );
+        }
+        Ok(())
+    };
     let before_frame = render_still(before, "before.mp4")?;
-    ensure!(
-        source_seals(before, cancel)? == sources,
-        "Исходное медиа изменилось во время сравнения A/B"
-    );
+    revalidate_legacy_sources()?;
     let after_frame = render_still(after, "after.mp4")?;
-    ensure!(
-        source_seals(before, cancel)? == sources,
-        "Исходное медиа изменилось во время сравнения A/B"
-    );
+    revalidate_legacy_sources()?;
     check_cancel(cancel)?;
     Ok(ImpactAbFrame {
         width: settings.width,
